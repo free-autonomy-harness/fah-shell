@@ -8,12 +8,16 @@ Python/bash-оболочка рекурсии и анализа вокруг Fre
 
 - `scripts/harness2_lab.sh` — воспроизводимый Harness² JobBench lab;
 - `scripts/harness2_report.py` — machine-readable отчёт с redaction секретов;
+- `scripts/ab_report.py` — агрегаты по режимам памяти, парные сравнения и
+  baseline-проверки;
+- `scripts/probe_budget.py` — подсчёт экспериментальных probe-прогонов и их
+  стоимости;
 - `.github/workflows/harness2-lab.yml` — ручной setup/check/run;
 - `tests/` — offline unit tests и проверки durable-путей/workflow.
 
-Следующие аддитивные этапы #231: A/B-анализ и MetaEvo/publishing-memory.
-Удаление соответствующего кода из core выполняется отдельными PR только после
-merge и успешного smoke в `fah-shell`.
+Следующий аддитивный этап #231: MetaEvo/publishing-memory. Удаление
+соответствующего кода из core выполняется отдельными PR только после merge и
+успешного smoke в `fah-shell`.
 
 ## Проверки без модельных вызовов
 
@@ -42,8 +46,7 @@ bash scripts/harness2_lab.sh check
 
 `run` требует `NVIDIA_API_KEY`, использует k=1, один домен и строго integer
 `max_tasks` в диапазоне 1..3. В GitHub Actions нужен явный
-`confirm=run-harness2`. Для bootstrap и CI этот режим не запускается и не
-нужен.
+`confirm=run-harness2`. Для bootstrap и CI этот режим не запускается и не нужен.
 
 ```bash
 HARNESS2_RUN_ID=local-example \
@@ -64,10 +67,75 @@ bash scripts/harness2_lab.sh run
 ```
 
 Raw stdout solver/judge никогда не печатается в workflow log: вывод сначала
-перенаправляется в приватный временный каталог, затем `solver.log`,
-`judge.log`, `report.txt` и JSON санитизируются. При ошибке sanitization шаг
-закрывается fail-closed, а artifact содержит только явно sanitized-файлы.
+перенаправляется в приватный временный каталог, затем `solver.log`, `judge.log`,
+`report.txt` и JSON санитизируются. При ошибке sanitization шаг закрывается
+fail-closed, а artifact содержит только явно sanitized-файлы.
 
 `status=success` требует нулевой exit code solver, judge и upstream report и
-хотя бы один graded row текущего run. Любой nonzero exit code запрещает
-success независимо от старых результатов.
+хотя бы один graded row текущего run. Любой nonzero exit code запрещает success
+независимо от старых результатов.
+
+## A/B-анализ
+
+Standalone-инструменты анализируют уже собранные A/B-прогоны. Это только чтение
+и отчётность: пакетные запуски, dispatch и очередь в `fah-shell` не переносятся.
+Сами A/B-инструменты используют Python 3.11+ и стандартную библиотеку;
+`requirements.txt` нужен только полному repo test suite.
+
+### Формат артефактов
+
+Каталог `--artifacts` содержит по одному подкаталогу на прогон:
+
+```text
+artifacts/
+  pair1-baseline/
+    meta.json       # status, route, model, attempts, issue_body
+    memory.json     # enabled, shadow, playbook, lesson_ids, filtered
+    usage.json      # api_calls, input_tokens, output_tokens, estimated_cost
+    prompt.txt      # опционально; нужен для baseline prompt-проверки
+```
+
+Допустимы также `usage*.json` во вложенных каталогах: стоимость и токены
+суммируются по всем таким файлам.
+
+### Отчёт A/B
+
+```bash
+python3 scripts/ab_report.py \
+  --artifacts /path/to/artifacts \
+  --pairs /path/to/pairs.json \
+  --outcomes /path/to/outcomes.json \
+  --report /path/to/ab-report.json \
+  --markdown /path/to/ab-report.md
+```
+
+`--pairs` — JSON-объект `run -> pair_id`. Если файл не передан, пары
+определяются fallback-конвенцией `pair<N>-...`. `outcomes.json` — JSON-объект
+`run -> {merged, reverted, iterations}`; неизвестные исходы не считаются
+ложными.
+
+JSON-отчёт сохраняет верхнеуровневый контракт `rows`, `by_mode`, `by_pair`,
+`baseline_check`; Markdown содержит сводную таблицу, таблицу пар и результат
+baseline-проверки. Перед записью и печатью строки проходят redaction типовых
+токенов, query-параметров и значений secret/token/key-переменных окружения.
+
+### Бюджет probe-прогонов
+
+```bash
+python3 scripts/probe_budget.py \
+  --artifacts /path/to/artifacts \
+  --budget 50 \
+  --report /path/to/probe-budget.json
+```
+
+Пробами считаются только режимы `playbook` и `retrieved`; `baseline` и `shadow`
+в бюджет не входят. Если `--budget` не задан, инструмент читает
+`HARNESS_PROBE_BUDGET` из variable выбранного GitHub-репозитория (`--repo`, по
+умолчанию `free-autonomy-harness/harness-core`). Для этого нужен read-токен в
+`GH_TOKEN` или `GITHUB_TOKEN`.
+
+Коды возврата `probe_budget.py`:
+
+- `0` — в пределах бюджета;
+- `1` — бюджет превышен, новые пробы запускать нельзя;
+- `2` — ошибка аргументов, артефактов, конфигурации или чтения variable.
