@@ -22,7 +22,8 @@ Python/bash-оболочка рекурсии и анализа вокруг Fre
   карантин невалидных → дедуп по id → versioned snapshot + `EXPERIENCE.md`;
 - `scripts/shell_support.py` — минимальные redaction/GitHub/zip-хелперы для
   memory-инструментов (реэкспорт из `ab_support`, без дублирования);
-- `.github/workflows/harness2-lab.yml` — ручной setup/check/run;
+- `.github/workflows/harness2-lab.yml` — ручной setup/check/demo/run
+  (offline/seed inputs; model secret только у run);
 - `.github/workflows/memory-facts.yml` — ручной stage B: facts-only выжимка
   прогона по `run_id`/`work_repo` (модель — только отдельный opt-in шаг);
 - `tests/` — offline unit tests и проверки durable-путей/workflow.
@@ -94,6 +95,38 @@ fail-closed, а artifact содержит только явно sanitized-фай
 `status=success` требует нулевой exit code solver, judge и upstream report и
 хотя бы один graded row текущего run. Любой nonzero exit code запрещает success
 независимо от старых результатов.
+
+## Offline, seed, demo и манифест (M1)
+
+`HARNESS2_OFFLINE` принимает строго `0|1` (иначе rc 2). В режиме `1` запрещены
+`git clone/fetch`, `pip install`, `npm`, `uv` и `harness2-setup`: скрипт только
+проверяет готовый снапшот (`$UPSTREAM_DIR/.git`, pinned commit,
+`checkout --detach`, `.venv/bin/python`, `import harness2`, для
+setup/check/run ещё install-check). Холодный или неполный снапшот → rc 5 с
+рецептом прогрева; `setup` в offline работает как verify-only.
+
+`HARNESS2_SEED=<int>` передаётся одинаково в `harness2`, `harness2-judge` и
+`harness2-report` (`--seed`); без переменной seed не передаётся.
+`HARNESS2_EXPECTED_DATASET_REVISION` (mode=run) сверяется с revision из
+`dependencies/job-bench-eval/dataset/main/.harness2-download.json` до любых
+модельных вызовов; несовпадение → rc 6.
+
+`mode=demo` запускает `harness2-demo --output <run>/demo --k 2` без JobBench
+setup и без model secret; `demo.log`/`demo.json` публикуются только
+sanitized, rc ≠ 0 при `failed > 0`.
+
+```bash
+HARNESS2_OFFLINE=1 bash scripts/harness2_lab.sh setup
+HARNESS2_SEED=7 HARNESS2_OFFLINE=1 bash scripts/harness2_lab.sh run
+bash scripts/harness2_lab.sh demo
+```
+
+Каждый run пишет metadata-only `runs/<run-id>/lab-manifest.json`: schema,
+run_id, bench, domain, max_tasks, seed, k, mode, offline, upstream_commit,
+dataset_revision, solver/improver/judge_model, judge_base_url_host, lab_dir —
+без ключей и полных URL. `harness2_report.py` выдаёт schema v2 с секциями
+`lab` и `tasks` (per-task rows); сохранённые v1-отчёты читаются через
+`--read FILE` и нормализуются без потери полей.
 
 ## A/B-анализ
 

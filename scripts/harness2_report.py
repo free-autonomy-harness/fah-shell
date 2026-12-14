@@ -5,7 +5,7 @@ Scans a `runs/jb` directory produced by `harness2 --bench jb` (+ `harness2-judge
 `harness2-report`) and emits one JSON document:
 
     {
-      "schema": "harness2-lab-report/v1",
+      "schema": "harness2-lab-report/v2",
       "status": "success | provider_error | no_score | error",
       "score": <float 0..1 | null>,       # mean of graded rows, null when unscored
       "unscored": <int>,                  # judged rows without a grade
@@ -16,11 +16,24 @@ Scans a `runs/jb` directory produced by `harness2 --bench jb` (+ `harness2-judge
       "judge_model": "...",
       "k": 1,
       "rows": <int>, "graded": <int>,
+      "lab": {...},                      # run conditions from lab-manifest.json
+      "tasks": [{"task_id": "...", "domain": "...", "rows": <int>,
+                 "graded": <int>, "score": <float|null>,
+                 "errors": ["..."]}, ...],   # one row per task
       "criteria": {"passed": <int>, "failed": <int>, "total": <int>,
                    "missing": ["<failed criterion name/id>", ...]} | null,
       "errors": ["...redacted..."],
       "artifacts": {...}
     }
+
+`lab` is read from `<runs-root>/../lab-manifest.json` (metadata only: models,
+seed, offline flag, upstream commit, dataset revision, judge host). `tasks`
+aggregates the judged rows per task so a single weak task is visible instead of
+being hidden by the mean.
+
+Schema v2 stays backwards compatible with stored v1 reports: every v1 field is
+kept as-is, `lab`/`tasks` are added, and `--read FILE` normalizes any stored
+report (v1 or v2) to the current schema.
 
 Inputs it understands (all optional, all under `--root`):
   - `**/judged.json`            rows written by `harness2-judge` (score source)
@@ -62,7 +75,26 @@ import re
 import sys
 from pathlib import Path
 
-SCHEMA = "harness2-lab-report/v1"
+SCHEMA = "harness2-lab-report/v2"
+SCHEMA_V1 = "harness2-lab-report/v1"
+LAB_FIELDS = (
+    "schema",
+    "run_id",
+    "bench",
+    "domain",
+    "max_tasks",
+    "seed",
+    "k",
+    "mode",
+    "offline",
+    "upstream_commit",
+    "dataset_revision",
+    "solver_model",
+    "improver_model",
+    "judge_model",
+    "judge_base_url_host",
+    "lab_dir",
+)
 MAX_ERRORS = 20
 MAX_ERROR_LEN = 300
 MAX_MISSING_CRITERIA = 20
@@ -656,6 +688,8 @@ def scan(root: Path) -> dict:
         "k": sorted(ks)[0] if len(ks) == 1 else (sorted(ks) or None),
         "rows": len(rows),
         "graded": len(graded),
+        "lab": _lab_section(root),
+        "tasks": _task_rows(rows),
         "reason": reason,
         "errors": errors,
         "criteria": criteria,
@@ -676,6 +710,76 @@ def _is_graded(row: dict) -> bool:
 
 def _frac(row: dict) -> float:
     return float(row["n_passed"]) / float(row["n_criteria"])
+
+
+def _task_rows(rows: list[dict]) -> list[dict]:
+    """Aggregate judged rows per task so one weak task is not hidden by the mean."""
+    grouped: dict[str, list[dict]] = {}
+    for row in rows:
+        task_id = str(row.get("task_id") or row.get("task") or "").strip() or "unknown"
+        grouped.setdefault(task_id, []).append(row)
+
+    tasks: list[dict] = []
+    for task_id in sorted(grouped):
+        task_rows = grouped[task_id]
+        graded = [row for row in task_rows if _is_graded(row)]
+        score = round(sum(_frac(row) for row in graded) / len(graded), 4) if graded else None
+        errors: list[str] = []
+        for row in task_rows:
+            error = str(row.get("error") or "").strip()
+            if error:
+                entry = _truncate(error)
+                if entry not in errors:
+                    errors.append(entry)
+        tasks.append(
+            {
+                "task_id": task_id,
+                "domain": task_id.split("/", 1)[0],
+                "rows": len(task_rows),
+                "graded": len(graded),
+                "score": score,
+                "errors": errors[:MAX_ERRORS],
+            }
+        )
+    return tasks
+
+
+def _lab_section(root: Path) -> dict | None:
+    """Read the run conditions from lab-manifest.json, keeping known fields only.
+
+    The manifest lives next to the benchmark directory (`runs/<id>/lab-manifest.json`
+    for `runs/<id>/jb`); a manifest written inside the root is accepted too.
+    Unknown keys are dropped so the report contract cannot grow silently.
+    """
+    for candidate in (root.parent / "lab-manifest.json", root / "lab-manifest.json"):
+        if not candidate.is_file():
+            continue
+        data, err = _read_json(candidate)
+        if err or not isinstance(data, dict):
+            return None
+        return {key: data[key] for key in LAB_FIELDS if key in data}
+    return None
+
+
+def normalize_report(doc: dict) -> dict:
+    """Return a v2 report; a stored v1 document is upgraded without losing fields."""
+    if not isinstance(doc, dict):
+        raise ValueError("report must be a JSON object")
+    out = dict(doc)
+    source = out.get("schema")
+    if source == SCHEMA:
+        out.setdefault("lab", None)
+        if not isinstance(out.get("tasks"), list):
+            out["tasks"] = []
+        return out
+    # v1 (and legacy documents without a schema) keep every field; the v2
+    # sections are additive and explicitly marked as a migration.
+    out["schema"] = SCHEMA
+    out["migrated_from"] = source or SCHEMA_V1
+    out.setdefault("lab", None)
+    if not isinstance(out.get("tasks"), list):
+        out["tasks"] = []
+    return out
 
 
 def _wall_seconds(root: Path, artifacts: dict) -> float | None:
@@ -796,7 +900,17 @@ def main(argv: list[str] | None = None) -> int:
                         help="exit code of the current upstream report command; nonzero forces status=error")
     parser.add_argument("--redact-file", type=Path, default=None, metavar="PATH",
                         help="rewrite PATH with secrets masked (values of KEY/TOKEN/SECRET env vars) and exit")
+    parser.add_argument("--read", type=Path, default=None, metavar="FILE",
+                        help="read a stored report (v1 or v2), normalize it to the current schema and print it")
     args = parser.parse_args(argv)
+
+    if args.read is not None:
+        data, err = _read_json(args.read)
+        if err or not isinstance(data, dict):
+            print(f"read failed: {err or 'not a JSON object'}", file=sys.stderr)
+            return 2
+        print(render_report(normalize_report(data)))
+        return 0
 
     if args.redact_file is not None:
         try:
@@ -821,6 +935,8 @@ def main(argv: list[str] | None = None) -> int:
             "k": None,
             "rows": 0,
             "graded": 0,
+            "lab": None,
+            "tasks": [],
             "reason": "root not found",
             "errors": [
                 f"runs root not found: {root}",
@@ -846,6 +962,8 @@ def main(argv: list[str] | None = None) -> int:
                 "k": None,
                 "rows": 0,
                 "graded": 0,
+                "lab": None,
+                "tasks": [],
                 "reason": "internal error",
                 "errors": [
                     f"internal error: {_truncate(str(exc))}",
