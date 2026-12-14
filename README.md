@@ -7,6 +7,8 @@ Python/bash-оболочка рекурсии и анализа вокруг Fre
 ## Сейчас в репозитории
 
 - `scripts/harness2_lab.sh` — воспроизводимый Harness² JobBench lab;
+- `scripts/harness2_install_check.py` — install-only preflight для `check`
+  (тот же pinned upstream preflight с `judge=False`, без judge credentials);
 - `scripts/harness2_report.py` — machine-readable отчёт с redaction секретов;
 - `scripts/ab_report.py` — агрегаты по режимам памяти, парные сравнения и
   baseline-проверки;
@@ -31,7 +33,11 @@ bash scripts/harness2_lab.sh path
 `setup` и `check` работают с pinned upstream
 `google-research/harness2@6868817518876de8fd170c6a8354daca273b6191` и не вызывают
 модель. В workflow model secret передаётся только отдельному step `mode=run`;
-setup/check выполняются без credentials.
+setup/check выполняются без credentials. Upstream `harness2-check --bench jb`
+всегда проверяет судью (`judge=True`) и для не-Gemini судьи требует ключ,
+поэтому `check` запускает тот же pinned preflight с `judge=False`
+(`scripts/harness2_install_check.py`): runners/tasks/pins/patches/venv
+проверяются без judge credentials.
 
 Source/venv/dependencies живут в durable `.harness-state/harness2-lab/upstream`.
 Результаты — отдельно в `.harness-state/harness2-lab/runs/<run-id>/**`: CI cache
@@ -45,7 +51,11 @@ bash scripts/harness2_lab.sh check
 ## Модельный run
 
 `run` требует `NVIDIA_API_KEY`, использует k=1, один домен и строго integer
-`max_tasks` в диапазоне 1..3. В GitHub Actions нужен явный
+`max_tasks` в диапазоне 1..3. Для не-Gemini `HARNESS2_JUDGE_MODEL` также нужны
+`HARNESS2_JUDGE_BASE_URL` (по умолчанию lab подставляет NVIDIA endpoint) и ключ
+судьи (`HARNESS2_JUDGE_API_KEY` либо fallback на `NVIDIA_API_KEY`); без них run
+завершается до модельных вызовов, а полный judge-aware `harness2-check`
+сохраняется только в этом режиме. В GitHub Actions нужен явный
 `confirm=run-harness2`. Для bootstrap и CI этот режим не запускается и не нужен.
 
 ```bash
