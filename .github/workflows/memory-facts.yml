@@ -15,7 +15,7 @@ on:
         description: "owner/repo, где лежит run и artifact harness-output"
         required: true
         type: string
-        default: free-autonomy-harness/harness-work
+        default: free-autonomy-harness/fah-work
       use_model:
         description: "Явный opt-in: отдельный шаг с моделью (draft только в runner)"
         required: false

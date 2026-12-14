@@ -66,6 +66,12 @@ class ProbeBudgetTest(unittest.TestCase):
             rc = main(list(argv))
         return rc, out.getvalue(), err.getvalue()
 
+    def test_default_budget_repo_uses_renamed_fah_core(self) -> None:
+        self.assertEqual(
+            probe_budget.DEFAULT_REPO,
+            "free-autonomy-harness/fah-core",
+        )
+
     def test_github_variable_client_reads_value_without_network(self) -> None:
         response = mock.MagicMock()
         response.__enter__.return_value = response

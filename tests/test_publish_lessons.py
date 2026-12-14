@@ -369,7 +369,7 @@ class EvidenceContrastPublishTest(unittest.TestCase):
         self.assertEqual(report["lessons_with_contrast"], 0)
 
     def test_retrieval_does_not_require_contrast(self) -> None:
-        # Retrieval-сторона (structured_memory из harness-work) поле не требует:
+        # Retrieval-сторона (structured_memory из fah-work) поле не требует:
         # старый снапшот грузится и retriev'ится без ошибок.
         memory = load_validator(WORK_SCRIPTS)
         old = self.old_lesson(id="legacy-retr", created_at="2026-12-03T09:00:00Z")

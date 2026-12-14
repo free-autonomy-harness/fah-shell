@@ -1,6 +1,6 @@
 """Общие минимальные helpers для standalone A/B-анализа в ``fah-shell``.
 
-Модуль намеренно не зависит от harness-core: он содержит только функции,
+Модуль намеренно не зависит от fah-core: он содержит только функции,
 которые нужны перенесённым ``ab_report``/``probe_budget``:
 
 * fail-closed чтение GitHub repo variable для probe-бюджета;
