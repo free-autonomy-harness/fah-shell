@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# P3.4: воспроизводимый Harness² JobBench lab (offline, НЕ миграция harness).
+# P3.4: воспроизводимый Harness² lab (offline-friendly, НЕ миграция harness).
 # Требования: bash, git, python3.12, node/npm. Секреты только через env.
 #
 # DURABLE LAB (контракт хранения данных):
@@ -12,7 +12,7 @@
 #   Кэшируемая часть: `.harness-state/harness2-lab/upstream` (pinned source,
 #   .venv и dependencies). Результаты находятся отдельно в
 #   `.harness-state/harness2-lab/runs/<run-id>/**` и НЕ входят в CI cache.
-#   Каждый run получает отдельный коррень; существующие исторические runs
+#   Каждый run получает отдельный корень; существующие исторические runs
 #   не удаляются. Локальный run-id по умолчанию уникален; CI передаёт
 #   `<github.run_id>-<github.run_attempt>`. HARNESS2_RUN_ID позволяет задать
 #   безопасный override (только буквы/цифры/._-; без путей).
@@ -26,12 +26,31 @@
 #   check — install-only preflight: runners/tasks/pins/patches/venv без judge
 #           (upstream harness2-check всегда judge=True, поэтому здесь тот же
 #           pinned preflight с judge=False; credentials не нужны)
-#   path  — показать разрешённые durable-пути (без сети и клонов)
+#   path  — показать разрешённые durable-пути (без сети, клонов и mkdir)
 #   run   — k=1, один домен, 1..3 задачи + judge + report (нужны NVIDIA_API_KEY
 #           и, для не-Gemini судьи, HARNESS2_JUDGE_BASE_URL + judge key);
 #           после прогона пишет runs/<run-id>/jb/sanitized/harness2-report.json
 #           (status/score/wall_s/...) и НЕ проходит молча: любой nonzero rc
-#           запрещает status=success.
+#           запрещает status=success. Перед прогоном пишет metadata-only
+#           runs/<run-id>/lab-manifest.json (без ключей и полных URL).
+#   demo  — `harness2-demo --output <run>/demo --k 2` без JobBench setup и без
+#           model secret; результат sanitized в demo/sanitized/demo.{log,json};
+#           rc != 0, если upstream сообщил failed > 0.
+#
+# OFFLINE (M1):
+#   HARNESS2_OFFLINE строго 0|1 (иначе rc 2, в любом режиме, включая path).
+#   HARNESS2_OFFLINE=1 запрещает git clone/fetch, pip install, npm, uv и
+#   harness2-setup: скрипт только проверяет готовый снапшот
+#   ($UPSTREAM_DIR/.git, pinned commit, checkout --detach, .venv/bin/python,
+#   import harness2; для setup/check/run ещё install-check). Холодный или
+#   неполный снапшот → rc 5 с рецептом прогрева. setup в offline = verify-only.
+#
+# SEED / DATASET (M1):
+#   HARNESS2_SEED=<int> передаётся ОДИНАКОВО в harness2, harness2-judge и
+#   harness2-report (--seed); без переменной seed не передаётся.
+#   HARNESS2_EXPECTED_DATASET_REVISION (mode=run) сверяется с revision из
+#   dependencies/job-bench-eval/dataset/main/.harness2-download.json ДО любых
+#   модельных вызовов; несовпадение → rc 6.
 set -euo pipefail
 set +x
 
@@ -52,14 +71,36 @@ LAB_DIR="${HARNESS2_LAB_DIR:-.harness-state/harness2-lab}"
 RUN_ID="${HARNESS2_RUN_ID-local-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 COMMIT="6868817518876de8fd170c6a8354daca273b6191"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OFFLINE="${HARNESS2_OFFLINE:-0}"
+SEED="${HARNESS2_SEED:-}"
+EXPECTED_DATASET_REVISION="${HARNESS2_EXPECTED_DATASET_REVISION:-}"
 
 case "$MODE" in
-  setup|check|path|run) ;;
+  setup|check|path|run|demo) ;;
   *)
-    echo "unknown mode: $MODE (expected setup|check|path|run)" >&2
+    echo "unknown mode: $MODE (expected setup|check|path|run|demo)" >&2
     exit 2
     ;;
 esac
+
+# Offline — строго 0|1: произвольная строка не должна молча включать сеть.
+case "$OFFLINE" in
+  0|1) ;;
+  *)
+    echo "HARNESS2_OFFLINE must be 0 or 1" >&2
+    exit 2
+    ;;
+esac
+
+# Seed входит в namespace upstream: пробрасываем его явно и одинаково.
+if [ -n "$SEED" ] && [[ ! "$SEED" =~ ^-?[0-9]{1,12}$ ]]; then
+  echo "HARNESS2_SEED must be an integer" >&2
+  exit 2
+fi
+SEED_ARGS=()
+if [ -n "$SEED" ]; then
+  SEED_ARGS=(--seed "$SEED")
+fi
 
 # --- durable path resolution (до любого cd) ------------------------------
 case "$LAB_DIR" in
@@ -96,104 +137,30 @@ RUNS_BASE="$LAB_DIR/runs/$RUN_ID"
 RUNS_DIR="$RUNS_BASE/jb"
 RAW_DIR="$RUNS_BASE/.raw"
 SANITIZED_DIR="$RUNS_DIR/sanitized"
+MANIFEST="$RUNS_BASE/lab-manifest.json"
 
-if [ "$MODE" = "path" ]; then
-  echo "LAB_DIR=$LAB_DIR"
-  echo "UPSTREAM_DIR=$UPSTREAM_DIR"
-  echo "RUN_ID=$RUN_ID"
-  echo "RUNS_BASE=$RUNS_BASE"
-  echo "RUNS_DIR=$RUNS_DIR"
-  echo "SANITIZED_DIR=$SANITIZED_DIR"
-  exit 0
-fi
+# ------------------------------------------------------------------ helpers
+url_host() {
+  # Только host[:port]: полный URL (с путём/query) в манифест не попадает.
+  local url="$1"
+  url="${url#*://}"
+  url="${url%%/*}"
+  printf '%s\n' "$url"
+}
 
-# Не смешиваем текущий run с историей и не удаляем чужие результаты.
-if [ "$MODE" = "run" ] && [ -e "$RUNS_BASE" ] && [ -n "$(ls -A "$RUNS_BASE" 2>/dev/null)" ]; then
-  echo "harness2-lab: run root already exists: $RUNS_BASE (choose another HARNESS2_RUN_ID)" >&2
-  exit 4
-fi
+read_dataset_revision() {
+  local record="$UPSTREAM_DIR/dependencies/job-bench-eval/dataset/main/.harness2-download.json"
+  python3 - "$record" <<'PY'
+import json, sys
 
-mkdir -p "$(dirname "$UPSTREAM_DIR")"
-if [ -d "$UPSTREAM_DIR" ] && [ ! -d "$UPSTREAM_DIR/.git" ] && [ -n "$(ls -A "$UPSTREAM_DIR" 2>/dev/null)" ]; then
-  echo "harness2-lab: $UPSTREAM_DIR already exists and is not a git clone — remove it or set HARNESS2_LAB_DIR" >&2
-  exit 4
-fi
-if [ ! -d "$UPSTREAM_DIR/.git" ]; then
-  git clone --filter=blob:none https://github.com/google-research/harness2 "$UPSTREAM_DIR"
-fi
-git -C "$UPSTREAM_DIR" fetch --depth 1 origin "$COMMIT"
-git -C "$UPSTREAM_DIR" checkout --detach "$COMMIT"
-cd "$UPSTREAM_DIR"
-
-# Upstream трактует HARNESS2_RUNS_DIR как корень и добавляет /jb сам.
-# Экспортируем его до setup/check, поэтому результаты никогда не попадают в
-# кэшируемый upstream и всегда относятся к текущему run-id.
-export HARNESS2_RUNS_DIR="$RUNS_BASE"
-
-if [ ! -x .venv/bin/python ]; then
-  python3 -m venv .venv
-fi
-. .venv/bin/activate
-python -m pip install --quiet --upgrade pip uv
-python -m pip install --quiet -e '.[render]'
-
-# setup идемпотентен и кэшируется в dependencies/ — не качаем всё заново.
-harness2-setup jb
-
-if [ "$MODE" = "setup" ]; then
-  echo "setup complete: $UPSTREAM_DIR"
-  exit 0
-fi
-
-: "${HARNESS2_SOLVER_MODEL:=nvidia/z-ai/glm-5.3-flash}"
-: "${HARNESS2_IMPROVER_MODEL:=$HARNESS2_SOLVER_MODEL}"
-: "${HARNESS2_JUDGE_BASE_URL:=https://integrate.api.nvidia.com/v1}"
-: "${HARNESS2_JUDGE_MODEL:=z-ai/glm-5.3-flash}"
-export HARNESS2_SOLVER_MODEL HARNESS2_IMPROVER_MODEL
-export HARNESS2_JUDGE_BASE_URL HARNESS2_JUDGE_MODEL
-
-if [ "$MODE" = "check" ]; then
-  # Upstream `harness2-check` всегда вызывает preflight с judge=True
-  # (harness2.cli.check на pinned COMMIT) и для не-Gemini JobBench-судьи
-  # требует HARNESS2_JUDGE_API_KEY. Для install-only check используем тот же
-  # pinned preflight с judge=False: runners, tasks, substrate, pins/patches
-  # и venv проверяются, judge credentials не требуются и не передаются.
-  python "$REPO_ROOT/scripts/harness2_install_check.py"
-  echo "check complete (без модельных вызовов и без judge credentials)"
-  exit 0
-fi
-
-# mode=run: требование judge env сохраняется. Для не-Gemini судьи
-# HARNESS2_JUDGE_BASE_URL и ключ судьи нужны до любых модельных вызовов;
-# BASE_URL здесь уже имеет lab-default (NVIDIA endpoint), ключ берётся из
-# HARNESS2_JUDGE_API_KEY либо fallback на NVIDIA_API_KEY (см. начало скрипта).
-case "$HARNESS2_JUDGE_MODEL" in
-  gemini*) ;;
-  *)
-    if [ -z "$HARNESS2_JUDGE_BASE_URL" ] || [ -z "$JUDGE_API_KEY_VALUE" ]; then
-      echo "A non-Gemini JobBench judge requires HARNESS2_JUDGE_BASE_URL and HARNESS2_JUDGE_API_KEY (mode=run)" >&2
-      exit 3
-    fi
-    ;;
-esac
-if [ -z "$NVIDIA_API_KEY_VALUE" ]; then
-  echo "NVIDIA_API_KEY is required for run" >&2
-  exit 3
-fi
-
-# Полный judge-aware upstream check для run. Judge-ключ нужен ему для
-# presence-проверки не-Gemini судьи (`harness2-check` не вызывает модель);
-# solver-ключ под именем NVIDIA_API_KEY до конца check не экспортируется.
-export HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE"
-harness2-check --bench jb
-
-export NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"
-
-# Raw stdout/stderr сначала пишутся только во временный private-каталог.
-# В stdout workflow они не попадают. После sanitization готовые файлы
-# публикуются в sanitized/ и только они загружаются как artifact.
-mkdir -p "$RAW_DIR" "$SANITIZED_DIR"
-trap 'rm -rf -- "$RAW_DIR"' EXIT
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        value = json.load(fh).get("revision")
+except (OSError, ValueError):
+    value = None
+print(value if isinstance(value, str) else "")
+PY
+}
 
 sanitize_copy() {
   local src="$1"
@@ -219,16 +186,291 @@ sanitize_copy() {
   fi
 }
 
+offline_not_ready() {
+  local detail="$1"
+  echo "harness2-lab: offline snapshot is not ready: $detail" >&2
+  echo "HARNESS2_OFFLINE=1 forbids git clone/fetch, pip install, npm, uv and harness2-setup." >&2
+  echo "Warm the snapshot once online and re-run offline:" >&2
+  echo "  HARNESS2_OFFLINE=0 bash scripts/harness2_lab.sh setup" >&2
+  echo "Expected: $UPSTREAM_DIR/.git at commit $COMMIT, .venv/bin/python importing harness2." >&2
+  exit 5
+}
+
+verify_offline_snapshot() {
+  # Только локальные проверки: ничего не клонирует, не качает и не ставит.
+  local mode="$1"
+  local venv_python
+  if [ ! -d "$UPSTREAM_DIR/.git" ]; then
+    offline_not_ready "missing upstream git snapshot at $UPSTREAM_DIR"
+  fi
+  cd "$UPSTREAM_DIR"
+  if ! git cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
+    offline_not_ready "pinned commit $COMMIT is not in the local clone"
+  fi
+  if ! git checkout --detach "$COMMIT" >/dev/null 2>&1; then
+    offline_not_ready "cannot checkout pinned commit $COMMIT"
+  fi
+  venv_python="$UPSTREAM_DIR/.venv/bin/python"
+  if [ ! -x "$venv_python" ]; then
+    offline_not_ready "missing executable .venv/bin/python"
+  fi
+  if ! "$venv_python" -c 'import harness2' >/dev/null 2>&1; then
+    offline_not_ready "harness2 is not importable from the lab venv"
+  fi
+  if [ -f .venv/bin/activate ]; then
+    . .venv/bin/activate
+  else
+    export PATH="$UPSTREAM_DIR/.venv/bin:$PATH"
+  fi
+  if [ "$mode" != "demo" ]; then
+    if ! "$venv_python" "$REPO_ROOT/scripts/harness2_install_check.py"; then
+      offline_not_ready "install check failed"
+    fi
+  fi
+}
+
+write_manifest() {
+  # Metadata-only: никаких ключей и полных URL. Публикуется через ту же
+  # fail-closed redaction, что и остальные artifacts.
+  mkdir -p "$RUNS_BASE"
+  H2_RUN_ID="$RUN_ID" \
+  H2_DOMAIN="$DOMAIN" \
+  H2_MAX_TASKS="$MAX_TASKS" \
+  H2_SEED="$SEED" \
+  H2_OFFLINE="$OFFLINE" \
+  H2_COMMIT="$COMMIT" \
+  H2_DATASET_REVISION="$DATASET_REVISION" \
+  H2_SOLVER="$HARNESS2_SOLVER_MODEL" \
+  H2_IMPROVER="$HARNESS2_IMPROVER_MODEL" \
+  H2_JUDGE="$HARNESS2_JUDGE_MODEL" \
+  H2_JUDGE_HOST="$(url_host "${HARNESS2_JUDGE_BASE_URL:-}")" \
+  H2_LAB_DIR="$LAB_DIR" \
+  python3 - "$MANIFEST" <<'PY'
+import json
+import os
+import sys
+
+seed = os.environ.get("H2_SEED", "")
+manifest = {
+    "schema": "harness2-lab-manifest/v1",
+    "run_id": os.environ["H2_RUN_ID"],
+    "bench": "jb",
+    "domain": os.environ["H2_DOMAIN"],
+    "max_tasks": int(os.environ["H2_MAX_TASKS"]),
+    "seed": int(seed) if seed else None,
+    "k": 1,
+    "mode": "run",
+    "offline": os.environ["H2_OFFLINE"] == "1",
+    "upstream_commit": os.environ["H2_COMMIT"],
+    "dataset_revision": os.environ.get("H2_DATASET_REVISION") or None,
+    "solver_model": os.environ["H2_SOLVER"],
+    "improver_model": os.environ["H2_IMPROVER"],
+    "judge_model": os.environ["H2_JUDGE"],
+    "judge_base_url_host": os.environ["H2_JUDGE_HOST"],
+    "lab_dir": os.environ["H2_LAB_DIR"],
+}
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    json.dump(manifest, fh, indent=2)
+    fh.write("\n")
+PY
+  python3 "$REPO_ROOT/scripts/harness2_report.py" --redact-file "$MANIFEST"
+}
+
+run_demo() {
+  local demo_dir="$RUNS_BASE/demo"
+  local demo_san="$demo_dir/sanitized"
+  local demo_rc summary completed failed
+  mkdir -p "$RAW_DIR" "$demo_san"
+  trap 'rm -rf -- "$RAW_DIR"' EXIT
+  # demo не требует JobBench setup и model secret: только локальные editors.
+  set +e
+  harness2-demo --output "$demo_dir" --k 2 > "$RAW_DIR/demo.raw.log" 2>&1
+  demo_rc=$?
+  set -e
+  sanitize_copy "$RAW_DIR/demo.raw.log" "$demo_san/demo.log"
+  if [ ! -f "$demo_dir/demo.json" ]; then
+    echo "harness2-lab: demo did not produce demo.json (rc=$demo_rc)" >&2
+    exit 1
+  fi
+  sanitize_copy "$demo_dir/demo.json" "$demo_san/demo.json"
+  summary="$(python3 - "$demo_san/demo.json" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        data = json.load(fh)
+    print(f'{int(data.get("done", 0))} {int(data["failed"])}')
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    print(f"invalid demo.json: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+PY
+)" || { echo "harness2-lab: cannot read demo results" >&2; exit 1; }
+  completed="${summary%% *}"
+  failed="${summary##* }"
+  echo "demo: $completed completed, $failed failed (rc=$demo_rc)"
+  if [ "$demo_rc" -ne 0 ] || [ "$failed" -gt 0 ]; then
+    echo "harness2-lab: demo failed (rc=$demo_rc failed=$failed); refusing success" >&2
+    exit 1
+  fi
+  exit 0
+}
+
+# --- path: только печать, без mkdir/clone/venv ---------------------------
+if [ "$MODE" = "path" ]; then
+  echo "LAB_DIR=$LAB_DIR"
+  echo "UPSTREAM_DIR=$UPSTREAM_DIR"
+  echo "RUN_ID=$RUN_ID"
+  echo "RUNS_BASE=$RUNS_BASE"
+  echo "RUNS_DIR=$RUNS_DIR"
+  echo "SANITIZED_DIR=$SANITIZED_DIR"
+  echo "OFFLINE=$OFFLINE"
+  echo "SEED=$SEED"
+  echo "MANIFEST=$MANIFEST"
+  exit 0
+fi
+
+# Не смешиваем текущий run с историей и не удаляем чужие результаты.
+if { [ "$MODE" = "run" ] || [ "$MODE" = "demo" ]; } && [ -e "$RUNS_BASE" ] && [ -n "$(ls -A "$RUNS_BASE" 2>/dev/null)" ]; then
+  echo "harness2-lab: run root already exists: $RUNS_BASE (choose another HARNESS2_RUN_ID)" >&2
+  exit 4
+fi
+
+# --- acquisition (online) или верификация (offline) ----------------------
+if [ "$OFFLINE" = "1" ]; then
+  verify_offline_snapshot "$MODE"
+else
+  mkdir -p "$(dirname "$UPSTREAM_DIR")"
+  if [ -d "$UPSTREAM_DIR" ] && [ ! -d "$UPSTREAM_DIR/.git" ] && [ -n "$(ls -A "$UPSTREAM_DIR" 2>/dev/null)" ]; then
+    echo "harness2-lab: $UPSTREAM_DIR already exists and is not a git clone — remove it or set HARNESS2_LAB_DIR" >&2
+    exit 4
+  fi
+  if [ ! -d "$UPSTREAM_DIR/.git" ]; then
+    git clone --filter=blob:none https://github.com/google-research/harness2 "$UPSTREAM_DIR"
+  fi
+  git -C "$UPSTREAM_DIR" fetch --depth 1 origin "$COMMIT"
+  git -C "$UPSTREAM_DIR" checkout --detach "$COMMIT"
+  cd "$UPSTREAM_DIR"
+fi
+
+# Upstream трактует HARNESS2_RUNS_DIR как корень и добавляет /jb сам.
+# Экспортируем его до setup/check, поэтому результаты никогда не попадают в
+# кэшируемый upstream и всегда относятся к текущему run-id.
+export HARNESS2_RUNS_DIR="$RUNS_BASE"
+
+if [ "$OFFLINE" = "1" ]; then
+  # В offline снапшот уже проверен (включая install-check для setup/check/run).
+  case "$MODE" in
+    setup)
+      echo "offline: setup is verify-only; snapshot ready: $UPSTREAM_DIR"
+      exit 0
+      ;;
+    check)
+      echo "check complete (offline verify; без модельных вызовов и без judge credentials)"
+      exit 0
+      ;;
+  esac
+else
+  if [ ! -x .venv/bin/python ]; then
+    python3 -m venv .venv
+  fi
+  . .venv/bin/activate
+  python -m pip install --quiet --upgrade pip uv
+  python -m pip install --quiet -e '.[render]'
+
+  # demo не требует JobBench setup: только upstream package и локальные editors.
+  if [ "$MODE" != "demo" ]; then
+    # setup идемпотентен и кэшируется в dependencies/ — не качаем всё заново.
+    harness2-setup jb
+  fi
+
+  if [ "$MODE" = "setup" ]; then
+    echo "setup complete: $UPSTREAM_DIR"
+    exit 0
+  fi
+fi
+
+# demo: без model defaults, без judge/solver gates и без JobBench setup.
+if [ "$MODE" = "demo" ]; then
+  run_demo
+fi
+
+: "${HARNESS2_SOLVER_MODEL:=nvidia/z-ai/glm-5.3-flash}"
+: "${HARNESS2_IMPROVER_MODEL:=$HARNESS2_SOLVER_MODEL}"
+: "${HARNESS2_JUDGE_BASE_URL:=https://integrate.api.nvidia.com/v1}"
+: "${HARNESS2_JUDGE_MODEL:=z-ai/glm-5.3-flash}"
+export HARNESS2_SOLVER_MODEL HARNESS2_IMPROVER_MODEL
+export HARNESS2_JUDGE_BASE_URL HARNESS2_JUDGE_MODEL
+
+if [ "$MODE" = "check" ]; then
+  # Upstream `harness2-check` всегда вызывает preflight с judge=True
+  # (harness2.cli.check на pinned COMMIT) и для не-Gemini JobBench-судьи
+  # требует HARNESS2_JUDGE_API_KEY. Для install-only check используем тот же
+  # pinned preflight с judge=False: runners, tasks, substrate, pins/patches
+  # и venv проверяются, judge credentials не требуются и не передаются.
+  python "$REPO_ROOT/scripts/harness2_install_check.py"
+  echo "check complete (без модельных вызовов и без judge credentials)"
+  exit 0
+fi
+
+# run-only: сверка dataset revision до любых модельных вызовов. Ожидание из
+# HARNESS2_EXPECTED_DATASET_REVISION, факт — из download-записи setup.
+DATASET_REVISION="$(read_dataset_revision)"
+if [ -n "$EXPECTED_DATASET_REVISION" ] && [ "$DATASET_REVISION" != "$EXPECTED_DATASET_REVISION" ]; then
+  echo "harness2-lab: dataset revision mismatch: expected $EXPECTED_DATASET_REVISION, found ${DATASET_REVISION:-<missing>}" >&2
+  echo "Re-download the JobBench dataset or unset HARNESS2_EXPECTED_DATASET_REVISION." >&2
+  exit 6
+fi
+
+# mode=run: требование judge env сохраняется. Для не-Gemini судьи
+# HARNESS2_JUDGE_BASE_URL и ключ судьи нужны до любых модельных вызовов;
+# BASE_URL здесь уже имеет lab-default (NVIDIA endpoint), ключ берётся из
+# HARNESS2_JUDGE_API_KEY либо fallback на NVIDIA_API_KEY (см. начало скрипта).
+case "$HARNESS2_JUDGE_MODEL" in
+  gemini*) ;;
+  *)
+    if [ -z "$HARNESS2_JUDGE_BASE_URL" ] || [ -z "$JUDGE_API_KEY_VALUE" ]; then
+      echo "A non-Gemini JobBench judge requires HARNESS2_JUDGE_BASE_URL and HARNESS2_JUDGE_API_KEY (mode=run)" >&2
+      exit 3
+    fi
+    ;;
+esac
+if [ -z "$NVIDIA_API_KEY_VALUE" ]; then
+  echo "NVIDIA_API_KEY is required for run" >&2
+  exit 3
+fi
+
+# Metadata-only манифест текущего run публикуется до модельных команд, чтобы
+# провал прогона оставлял воспроизводимую запись условий.
+write_manifest
+
+# Полный judge-aware upstream check для run. Judge-ключ нужен ему для
+# presence-проверки не-Gemini судьи (`harness2-check` не вызывает модель);
+# solver-ключ под именем NVIDIA_API_KEY до конца check не экспортируется.
+export HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE"
+harness2-check --bench jb
+
+export NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"
+
+# Raw stdout/stderr сначала пишутся только во временный private-каталог.
+# В stdout workflow они не попадают. После sanitization готовые файлы
+# публикуются в sanitized/ и только они загружаются как artifact.
+mkdir -p "$RAW_DIR" "$SANITIZED_DIR"
+trap 'rm -rf -- "$RAW_DIR"' EXIT
+
 # run: не падаем молча на judge/report — машинный отчёт нужен и при провале.
 set +e
 harness2 --bench jb --k 1 --mode parallel \
   --only-domains "$DOMAIN" --max-tasks "$MAX_TASKS" \
+  "${SEED_ARGS[@]}" \
   > "$RAW_DIR/solver.raw.log" 2>&1
 run_rc=$?
 harness2-judge --bench jb --k 1 --mode parallel \
+  "${SEED_ARGS[@]}" \
   > "$RAW_DIR/judge.raw.log" 2>&1
 judge_rc=$?
 harness2-report --bench jb --k 1 --mode parallel \
+  "${SEED_ARGS[@]}" \
   > "$RAW_DIR/report.raw.txt" 2>&1
 report_rc=$?
 set -e

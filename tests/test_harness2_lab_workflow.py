@@ -83,9 +83,9 @@ class Harness2LabWorkflowTest(unittest.TestCase):
         upload = self._step("Upload sanitized lab artifacts")
         self.assertEqual(upload["uses"], "actions/upload-artifact@v4")
         paths = [line.strip() for line in upload["with"]["path"].splitlines() if line.strip()]
-        self.assertEqual(len(paths), 4)
-        self.assertTrue(all("/sanitized/" in path for path in paths))
-        self.assertTrue(all(path.endswith(("/solver.log", "/judge.log", "/report.txt", "/harness2-report.json")) for path in paths))
+        self.assertEqual(len(paths), 5)
+        self.assertTrue(all("/sanitized/" in path or path.endswith("/lab-manifest.json") for path in paths))
+        self.assertTrue(all(path.endswith(("/solver.log", "/judge.log", "/report.txt", "/harness2-report.json", "/lab-manifest.json")) for path in paths))
         self.assertNotIn(".raw", upload["with"]["path"])
         self.assertNotIn(".staging", upload["with"]["path"])
         self.assertNotIn("/jb/\n", upload["with"]["path"])

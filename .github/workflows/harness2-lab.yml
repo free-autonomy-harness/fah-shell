@@ -7,11 +7,22 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "setup (зависимости), check (без модели), run (k=1 + judge)"
+        description: "setup (зависимости), check (без модели), demo (без модели), run (k=1 + judge)"
         required: true
         type: choice
-        options: [check, setup, run]
+        options: [check, setup, demo, run]
         default: check
+      offline:
+        description: "1 = offline: без clone/fetch/install, только проверка снапшота"
+        required: false
+        type: choice
+        options: ["0", "1"]
+        default: "0"
+      seed:
+        description: "Stream-order seed (одинаково для harness2/judge/report); пусто = без seed"
+        required: false
+        type: string
+        default: ""
       solver_model:
         description: "OpenCode provider/model для solver"
         required: false
@@ -81,11 +92,13 @@ jobs:
           key: harness2-lab-v2-${{ runner.os }}-${{ hashFiles('scripts/harness2_lab.sh') }}
           restore-keys: harness2-lab-v2-${{ runner.os }}-
 
-      # setup/check выполняются отдельным step без model credentials.
+      # setup/check/demo выполняются отдельным step без model credentials.
       - name: Harness² lab setup/check
         if: ${{ inputs.mode != 'run' }}
         env:
           MODE: ${{ inputs.mode }}
+          HARNESS2_OFFLINE: ${{ inputs.offline }}
+          HARNESS2_SEED: ${{ inputs.seed }}
           HARNESS2_SOLVER_MODEL: ${{ inputs.solver_model }}
           HARNESS2_IMPROVER_MODEL: ${{ inputs.solver_model }}
           HARNESS2_JUDGE_MODEL: ${{ inputs.judge_model }}
@@ -102,6 +115,8 @@ jobs:
         env:
           MODE: run
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          HARNESS2_OFFLINE: ${{ inputs.offline }}
+          HARNESS2_SEED: ${{ inputs.seed }}
           HARNESS2_SOLVER_MODEL: ${{ inputs.solver_model }}
           HARNESS2_IMPROVER_MODEL: ${{ inputs.solver_model }}
           HARNESS2_JUDGE_MODEL: ${{ inputs.judge_model }}
@@ -112,7 +127,8 @@ jobs:
         run: bash scripts/harness2_lab.sh "$MODE"
 
       # Загружаются только явно sanitized-файлы текущего run. Raw directory
-      # (.raw) и всё дерево runs/ намеренно не публикуются.
+      # (.raw) и всё дерево runs/ намеренно не публикуются. Манифест
+      # генерируется metadata-only и проходит ту же fail-closed redaction.
       - name: Upload sanitized lab artifacts
         if: ${{ always() && inputs.mode == 'run' }}
         uses: actions/upload-artifact@v4
@@ -123,12 +139,26 @@ jobs:
             .harness-state/harness2-lab/runs/${{ github.run_id }}-${{ github.run_attempt }}/jb/sanitized/judge.log
             .harness-state/harness2-lab/runs/${{ github.run_id }}-${{ github.run_attempt }}/jb/sanitized/report.txt
             .harness-state/harness2-lab/runs/${{ github.run_id }}-${{ github.run_attempt }}/jb/sanitized/harness2-report.json
+            .harness-state/harness2-lab/runs/${{ github.run_id }}-${{ github.run_attempt }}/lab-manifest.json
+          if-no-files-found: error
+
+      # Demo не вызывает моделей: публикуются только sanitized demo-файлы.
+      - name: Upload sanitized demo artifacts
+        if: ${{ always() && inputs.mode == 'demo' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: harness2-demo-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .harness-state/harness2-lab/runs/${{ github.run_id }}-${{ github.run_attempt }}/demo/sanitized/demo.log
+            .harness-state/harness2-lab/runs/${{ github.run_id }}-${{ github.run_attempt }}/demo/sanitized/demo.json
           if-no-files-found: error
 
       - name: Job summary
         if: ${{ always() }}
         env:
           MODE: ${{ inputs.mode }}
+          OFFLINE: ${{ inputs.offline }}
+          SEED: ${{ inputs.seed }}
           SOLVER: ${{ inputs.solver_model }}
           JUDGE: ${{ inputs.judge_model }}
           DOMAIN: ${{ inputs.domain }}
@@ -137,7 +167,7 @@ jobs:
         run: |
           {
             echo "## fah-shell / harness2-lab"
-            echo "- mode: $MODE"
+            echo "- mode: $MODE (offline=$OFFLINE seed=${SEED:-none})"
             echo "- solver: $SOLVER"
             echo "- judge: $JUDGE"
             echo "- domain: $DOMAIN (max_tasks=$MAX_TASKS)"
@@ -148,6 +178,22 @@ jobs:
               echo "### Machine report (sanitized/harness2-report.json)"
               echo '```json'
               cat "$REPORT"
+              echo '```'
+            fi
+            DEMO=".harness-state/harness2-lab/runs/$RUN_ID/demo/sanitized/demo.json"
+            if [ -f "$DEMO" ]; then
+              echo ""
+              echo "### Demo summary (sanitized/demo.json)"
+              echo '```json'
+              cat "$DEMO"
+              echo '```'
+            fi
+            MANIFEST=".harness-state/harness2-lab/runs/$RUN_ID/lab-manifest.json"
+            if [ -f "$MANIFEST" ]; then
+              echo ""
+              echo "### Lab manifest (lab-manifest.json)"
+              echo '```json'
+              cat "$MANIFEST"
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
