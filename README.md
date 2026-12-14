@@ -12,12 +12,20 @@ Python/bash-оболочка рекурсии и анализа вокруг Fre
   baseline-проверки;
 - `scripts/probe_budget.py` — подсчёт экспериментальных probe-прогонов и их
   стоимости;
+- `scripts/structured_memory.py` — схема и retrieval опубликованных уроков
+  (read-only; снапшот — versioned JSON, без embeddings и online learning);
+- `scripts/extract_lesson.py` — facts-only по умолчанию; модель (NVIDIA NIM)
+  вызывается только по явному opt-in флагу `--model`;
+- `scripts/publish_lessons.py` — доверенный offline-публикатор: валидация →
+  карантин невалидных → дедуп по id → versioned snapshot + `EXPERIENCE.md`;
+- `scripts/shell_support.py` — минимальные redaction/GitHub/zip-хелперы для
+  memory-инструментов (реэкспорт из `ab_support`, без дублирования);
 - `.github/workflows/harness2-lab.yml` — ручной setup/check/run;
 - `tests/` — offline unit tests и проверки durable-путей/workflow.
 
-Следующий аддитивный этап #231: MetaEvo/publishing-memory. Удаление
-соответствующего кода из core выполняется отдельными PR только после merge и
-успешного smoke в `fah-shell`.
+Отдельный аддитивный этап #231: MetaEvo/publishing-memory добавлен в этот
+репозиторий. Удаление соответствующего кода из core выполняется отдельными
+PR только после merge и успешного smoke в `fah-shell`.
 
 ## Проверки без модельных вызовов
 
@@ -139,3 +147,44 @@ python3 scripts/probe_budget.py \
 - `0` — в пределах бюджета;
 - `1` — бюджет превышен, новые пробы запускать нельзя;
 - `2` — ошибка аргументов, артефактов, конфигурации или чтения variable.
+
+## Память уроков (#231, stage 3)
+
+Пайплайн уроков самодостаточен, работает только с локальными файлами и артефактами
+и **ничего не публикует сам**: публикация снапшота — задача доверенного
+operator-процесса, не агента и не CI по расписанию.
+
+```bash
+# 1) facts-only (по умолчанию): детерминированная выжимка артефакта прогона,
+#    без модели и без NVIDIA_API_KEY; пишет facts.json
+python3 scripts/extract_lesson.py --artifact-dir /path/to/harness-output
+python3 scripts/extract_lesson.py --run-id 12345 --work-repo owner/repo   # нужен GH_TOKEN
+
+# 2) opt-in извлечение уроков моделью (NVIDIA NIM): facts → модель → валидация
+#    → draft.json; без флага --model модель не вызывается никогда
+python3 scripts/extract_lesson.py --artifact-dir /path/to/harness-output --model
+
+# 3) публикация оператором: валидация → карантин → snapshot + EXPERIENCE.md
+python3 scripts/publish_lessons.py publish --draft draft.json \
+  --snapshot memory/published.json --quarantine memory/quarantine
+python3 scripts/publish_lessons.py facts --run-id 12345 --work-repo owner/repo \
+  --out facts.json
+```
+
+Гарантии и ограничения:
+
+- факты берутся только из артефакта прогона (`meta.json`, verify, usage,
+  summary); модель их формулирует, но не выдумывает;
+- ответ модели должен быть строгим JSON `{"lessons": [...]}`; каждый урок
+  проходит `structured_memory.validate_lesson(strict=True)`; невалидные уроки
+  уходят в карантин и не попадают в снапшот;
+- секреты и URL в тексте урока отклоняются схемой; карантин дополнительно
+  редактируется (env-секреты, высоконадёжные маркеры, URL, `KEY=value`);
+- `facts`-режимы пишут только redacted JSON; сырой артефакт скачивается во
+  временный каталог и удаляется по завершении;
+- retrieval (`structured_memory.retrieve`) отдаёт максимум 3 урока, без сети,
+  с TTL/outcomes/supersedes-фильтрами; уроки помечены как untrusted data;
+- на publish-пути обязателен `evidence_contrast` (P-H2.4); retrieval старых
+  уроков без этого поля не ломается;
+- в репозитории нет workflow/seed для этой цепочки: запуск — только вручную
+  доверенным процессом.
