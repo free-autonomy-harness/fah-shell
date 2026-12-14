@@ -155,6 +155,10 @@ def issue_body_sha256(meta: dict[str, Any]) -> str:
     if "issue_body" not in meta:
         return ""
     body = strip_run_summary(str(meta.get("issue_body") or ""))
+    if not body.strip():
+        # Пустое тело (или тело из одной run-сводки) не подтверждает
+        # идентичность задачи: это unverified, а не валидный sha256 "".
+        return ""
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 

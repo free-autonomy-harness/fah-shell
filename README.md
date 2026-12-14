@@ -391,8 +391,9 @@ native CI и независимое `meta-review` на exact head SHA, зате�
 
 - inputs: `run_id` (число), `work_repo` (по умолчанию
   `free-autonomy-harness/fah-work`), `use_model=false` по умолчанию,
-  `model` (по умолчанию `minimaxai/minimax-m3.1-flash`); все inputs идут в
-  шаги только через `env`, валидация — fail-closed до любого API-вызова;
+  `model` (по умолчанию `minimaxai/minimax-m3.1-flash`); в shell-скрипты
+  inputs идут только через `env` (в `if:` допускаются выражения GitHub
+  Actions), валидация — fail-closed до любого API-вызова;
 - обычный путь — facts-only: `extract_lesson.py` без `--model`, модель не
   вызывается и `NVIDIA_API_KEY` шагу не виден; `permissions: contents: read`,
   checkout без persisted credentials, запись в отслеживаемые пути не делается;

@@ -189,6 +189,27 @@ class PublishTest(unittest.TestCase):
         self.assertNotIn("sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ12345", out)
         self.assertIn("***", out)
 
+    def test_broken_draft_json_is_harness_error(self) -> None:
+        self.draft.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(HarnessError):
+            self.publish()
+
+    def test_broken_snapshot_json_is_harness_error(self) -> None:
+        self.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(HarnessError):
+            self.publish()
+
+    def test_non_dict_snapshot_lesson_is_harness_error(self) -> None:
+        # Раньше item.get("id") на строке давал AttributeError.
+        self.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot.write_text(
+            json.dumps({"version": "v", "lessons": ["garbage", valid_lesson()]}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(HarnessError):
+            self.publish()
+
     def test_quarantine_keeps_reason_and_id(self) -> None:
         lesson = valid_lesson(id="keep-me")
         lesson.pop("evidence_contrast")  # → карантин по P-H2.4, остальное валидно
@@ -519,6 +540,45 @@ class FactsCommandTest(unittest.TestCase):
                 run_id=123,
                 out_path=self.out,
             )
+
+    def test_facts_broken_meta_json_is_harness_error(self) -> None:
+        (self.artifact / "meta.json").write_text("{not json", encoding="utf-8")
+        with self.assertRaises(HarnessError):
+            facts(
+                gh=self.StubGitHub(self.artifact),
+                work_repo="org/repo",
+                run_id=123,
+                out_path=self.out,
+            )
+
+    def test_facts_non_dict_meta_is_harness_error(self) -> None:
+        (self.artifact / "meta.json").write_text("[1, 2]", encoding="utf-8")
+        with self.assertRaises(HarnessError):
+            facts(
+                gh=self.StubGitHub(self.artifact),
+                work_repo="org/repo",
+                run_id=123,
+                out_path=self.out,
+            )
+
+    def test_facts_skips_non_dict_attempts(self) -> None:
+        # attempts не гарантированно список объектов: строки/None пропускаются.
+        meta = json.loads((self.artifact / "meta.json").read_text(encoding="utf-8"))
+        meta["attempts"] = [
+            None,
+            "junk",
+            {"verify": [{"name": "unit-tests", "ok": True}]},
+        ]
+        (self.artifact / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        report = facts(
+            gh=self.StubGitHub(self.artifact),
+            work_repo="org/repo",
+            run_id=123,
+            out_path=self.out,
+        )
+        self.assertEqual(
+            report["verify_checks"], [{"name": "unit-tests", "ok": True}]
+        )
 
 
 if __name__ == "__main__":

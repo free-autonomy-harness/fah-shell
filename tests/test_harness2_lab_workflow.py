@@ -250,9 +250,16 @@ class Harness2LabDurablePathTest(unittest.TestCase):
 
     def test_history_is_not_deleted(self) -> None:
         # Единственное удаление — временный private .raw текущего run.
-        self.assertIn("trap 'rm -rf -- \"$RAW_DIR\"' EXIT", self.script)
+        self.assertIn("cleanup_raw() { rm -rf -- \"$RAW_DIR\"; }", self.script)
+        self.assertIn("trap cleanup_raw EXIT", self.script)
         self.assertNotIn("rm -rf -- \"$RUNS_BASE\"", self.script)
         self.assertNotIn("rm -rf -- \"$RUNS_DIR\"", self.script)
+
+    def test_raw_logs_are_removed_on_exit_int_and_term(self) -> None:
+        # EXIT — обычный выход; INT/TERM завершают процесс (и триггерят EXIT).
+        self.assertIn("trap cleanup_raw EXIT", self.script)
+        self.assertIn("trap 'exit 130' INT", self.script)
+        self.assertIn("trap 'exit 143' TERM", self.script)
 
     def test_workflow_uses_durable_lab_dir_and_current_report(self) -> None:
         self.assertIn("HARNESS2_LAB_DIR: .harness-state/harness2-lab", self.workflow)
@@ -273,13 +280,14 @@ class Harness2LabRedactionBoundaryTest(unittest.TestCase):
             for line in SCRIPT.read_text(encoding="utf-8").splitlines()
             if not line.strip().startswith("#")
         ]
+        text = "\n".join(code)
         unset = next(i for i, line in enumerate(code) if line.strip().startswith("unset NVIDIA_API_KEY"))
         setup = next(i for i, line in enumerate(code) if line.strip() == "harness2-setup jb")
         check_branch = next(i for i, line in enumerate(code) if line.strip() == 'if [ "$MODE" = "check" ]; then')
         install_check = next(
             i
             for i, line in enumerate(code)
-            if line.strip() == 'python "$REPO_ROOT/scripts/harness2_install_check.py"'
+            if 'python "$REPO_ROOT/scripts/harness2_install_check.py"' in line
         )
         gate = next(
             i for i, line in enumerate(code) if "A non-Gemini JobBench judge requires" in line
@@ -289,7 +297,7 @@ class Harness2LabRedactionBoundaryTest(unittest.TestCase):
             for i, line in enumerate(code)
             if line.strip() == 'export HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE"'
         )
-        check = next(i for i, line in enumerate(code) if line.strip() == "harness2-check --bench jb")
+        check = next(i for i, line in enumerate(code) if "harness2-check --bench jb" in line)
         export = next(i for i, line in enumerate(code) if line.strip() == 'export NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"')
         # setup/install-only check run credential-less; only mode=run, after
         # the non-Gemini judge gate, exports the judge key for the full
@@ -302,6 +310,53 @@ class Harness2LabRedactionBoundaryTest(unittest.TestCase):
         self.assertLess(gate, judge_export)
         self.assertLess(judge_export, check)
         self.assertLess(check, export)
+        self.assertIn('export HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE"', text)
+
+    def test_credentials_are_scoped_per_upstream_command(self) -> None:
+        """Solver получает solver-ключ, judge — judge-ключ, report — ни одного."""
+        code = [
+            line
+            for line in SCRIPT.read_text(encoding="utf-8").splitlines()
+            if not line.strip().startswith("#")
+        ]
+        text = "\n".join(code)
+        solver = text.index("harness2 --bench jb")
+        judge = text.index("harness2-judge --bench jb")
+        report = text.index("harness2-report --bench jb")
+        export_solver = text.rindex(
+            'export NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"', 0, solver
+        )
+        unset_solver = text.index("unset NVIDIA_API_KEY", solver)
+        export_judge = text.rindex(
+            'export HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE"', 0, judge
+        )
+        unset_judge = text.index("unset HARNESS2_JUDGE_API_KEY", judge)
+        self.assertLess(export_solver, solver)
+        self.assertLess(solver, unset_solver)
+        self.assertLess(unset_solver, export_judge)
+        self.assertLess(export_judge, judge)
+        self.assertLess(judge, unset_judge)
+        self.assertLess(unset_judge, report)
+        # Между снятием judge-ключа и upstream report новых export нет.
+        between = text[unset_judge:report]
+        self.assertNotIn("export NVIDIA_API_KEY", between)
+        self.assertNotIn("export HARNESS2_JUDGE_API_KEY", between)
+
+    def test_check_output_goes_through_sanitizer(self) -> None:
+        script = SCRIPT.read_text(encoding="utf-8")
+        # install-only check и judge-aware check: raw → sanitize → cat.
+        self.assertIn('> "$RAW_DIR/check.raw.log" 2>&1', script)
+        self.assertEqual(
+            script.count('sanitize_copy "$RAW_DIR/check.raw.log" "$SANITIZED_DIR/check.log"'),
+            2,
+        )
+
+    def test_helpers_run_with_minimal_env(self) -> None:
+        script = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('env -i PATH="$PATH" HOME="${HOME:-/tmp}" LANG="${LANG:-C.UTF-8}"', script)
+        # Санитайзер получает только значения, которые обязан вырезать.
+        self.assertIn('min_env NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"', script)
+        self.assertIn('HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE" -- \\', script)
 
     def test_solver_and_judge_stdout_are_redirected_not_teed(self) -> None:
         script = SCRIPT.read_text(encoding="utf-8")
@@ -613,7 +668,13 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
         self.assertTrue(self.check_marker.is_file())
 
         sanitized = self.lab / "runs" / "successful" / "jb" / "sanitized"
-        for name in ("solver.log", "judge.log", "report.txt", "harness2-report.json"):
+        for name in (
+            "check.log",
+            "solver.log",
+            "judge.log",
+            "report.txt",
+            "harness2-report.json",
+        ):
             path = sanitized / name
             self.assertTrue(path.is_file(), path)
             self.assertNotIn(FAKE_SECRET, path.read_text(encoding="utf-8"))

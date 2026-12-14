@@ -188,19 +188,37 @@ print(value if isinstance(value, str) else "")
 PY
 }
 
+# Наши stdlib-хелперы запускаются с минимальным env: PATH/HOME/LANG плюс
+# только те значения, которые обязаны быть отредактированы. Полный CI-env
+# (чужие токены, proxy-переменные) им не нужен.
+min_env() {
+  local -a extra=()
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+    extra+=("$1")
+    shift
+  done
+  if [ "$#" -gt 0 ]; then shift; fi
+  # ${extra[@]+...} — совместимость с bash < 4.4 при set -u и пустом массиве.
+  env -i PATH="$PATH" HOME="${HOME:-/tmp}" LANG="${LANG:-C.UTF-8}" \
+    ${extra[@]+"${extra[@]}"} "$@"
+}
+
 sanitize_copy() {
   local src="$1"
   local dst="$2"
   # Final upload path появляется только после успешной sanitization через
   # atomic rename. Partial/raw staging никогда не совпадает с upload path.
   local staged="${dst}.staging"
+  mkdir -p "$(dirname "$dst")"
   rm -f -- "$staged"
   if ! cp -- "$src" "$staged"; then
     rm -f -- "$staged"
     echo "harness2-lab: cannot stage sanitized artifact: $dst" >&2
     return 1
   fi
-  if ! python3 "$REPO_ROOT/scripts/harness2_report.py" --redact-file "$staged"; then
+  if ! min_env NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE" \
+       HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE" -- \
+       python3 "$REPO_ROOT/scripts/harness2_report.py" --redact-file "$staged"; then
     rm -f -- "$staged"
     echo "harness2-lab: sanitization failed: $dst" >&2
     return 1
@@ -446,7 +464,21 @@ if [ "$MODE" = "check" ]; then
   # требует HARNESS2_JUDGE_API_KEY. Для install-only check используем тот же
   # pinned preflight с judge=False: runners, tasks, substrate, pins/patches
   # и venv проверяются, judge credentials не требуются и не передаются.
-  python "$REPO_ROOT/scripts/harness2_install_check.py"
+  # Вывод check тоже идёт через sanitizer: в лог workflow попадает только
+  # отредактированный текст.
+  mkdir -p "$RAW_DIR" "$SANITIZED_DIR"
+  trap 'rm -rf -- "$RAW_DIR"' EXIT
+  set +e
+  python "$REPO_ROOT/scripts/harness2_install_check.py" \
+    > "$RAW_DIR/check.raw.log" 2>&1
+  check_rc=$?
+  set -e
+  sanitize_copy "$RAW_DIR/check.raw.log" "$SANITIZED_DIR/check.log"
+  cat "$SANITIZED_DIR/check.log"
+  if [ "$check_rc" -ne 0 ]; then
+    echo "harness2-lab: install-only check failed (rc=$check_rc)" >&2
+    exit "$check_rc"
+  fi
   echo "check complete (без модельных вызовов и без judge credentials)"
   exit 0
 fi
@@ -482,31 +514,51 @@ fi
 # провал прогона оставлял воспроизводимую запись условий.
 write_manifest
 
+# --- private raw output (check/run) --------------------------------------
+# Raw stdout/stderr сначала пишутся только во временный private-каталог.
+# В stdout workflow они не попадают. После sanitization готовые файлы
+# публикуются в sanitized/ и только они загружаются как artifact.
+# Каталоги создаются только после сверки dataset revision: провал сверки
+# не должен оставлять следов в runs/<run-id>/.
+mkdir -p "$RAW_DIR" "$SANITIZED_DIR"
+cleanup_raw() { rm -rf -- "$RAW_DIR"; }
+trap cleanup_raw EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # Полный judge-aware upstream check для run. Judge-ключ нужен ему для
 # presence-проверки не-Gemini судьи (`harness2-check` не вызывает модель);
 # solver-ключ под именем NVIDIA_API_KEY до конца check не экспортируется.
 export HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE"
-harness2-check --bench jb
-
-export NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"
-
-# Raw stdout/stderr сначала пишутся только во временный private-каталог.
-# В stdout workflow они не попадают. После sanitization готовые файлы
-# публикуются в sanitized/ и только они загружаются как artifact.
-mkdir -p "$RAW_DIR" "$SANITIZED_DIR"
-trap 'rm -rf -- "$RAW_DIR"' EXIT
+set +e
+harness2-check --bench jb > "$RAW_DIR/check.raw.log" 2>&1
+check_rc=$?
+set -e
+unset HARNESS2_JUDGE_API_KEY
+sanitize_copy "$RAW_DIR/check.raw.log" "$SANITIZED_DIR/check.log"
+cat "$SANITIZED_DIR/check.log"
+if [ "$check_rc" -ne 0 ]; then
+  echo "harness2-lab: harness2-check failed (rc=$check_rc)" >&2
+  exit 1
+fi
 
 # run: не падаем молча на judge/report — машинный отчёт нужен и при провале.
+# Каждая команда получает только свои credentials: solver — solver-ключ,
+# judge — judge-ключ, upstream report не вызывает моделей.
 set +e
+export NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"
 harness2 --bench jb --k 1 --mode parallel \
   --only-domains "$DOMAIN" --max-tasks "$MAX_TASKS" \
   "${SEED_ARGS[@]}" \
   > "$RAW_DIR/solver.raw.log" 2>&1
 run_rc=$?
+unset NVIDIA_API_KEY
+export HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE"
 harness2-judge --bench jb --k 1 --mode parallel \
   "${SEED_ARGS[@]}" \
   > "$RAW_DIR/judge.raw.log" 2>&1
 judge_rc=$?
+unset HARNESS2_JUDGE_API_KEY
 harness2-report --bench jb --k 1 --mode parallel \
   "${SEED_ARGS[@]}" \
   > "$RAW_DIR/report.raw.txt" 2>&1
@@ -521,7 +573,9 @@ sanitize_copy "$RAW_DIR/report.raw.txt" "$SANITIZED_DIR/report.txt"
 # upstream-команд. Nonzero rc принудительно меняет status на error даже при
 # наличии старого/кэшированного graded score.
 set +e
-python3 "$REPO_ROOT/scripts/harness2_report.py" \
+min_env NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE" \
+  HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE" -- \
+  python3 "$REPO_ROOT/scripts/harness2_report.py" \
   --root "$RUNS_DIR" \
   --out "$RAW_DIR/harness2-report.json" \
   --run-rc "$run_rc" \
@@ -538,8 +592,8 @@ sanitize_copy "$RAW_DIR/harness2-report.json" "$SANITIZED_DIR/harness2-report.js
 
 # Печатается только уже sanitized JSON.
 cat "$SANITIZED_DIR/harness2-report.json"
-status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$SANITIZED_DIR/harness2-report.json")"
-graded="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["graded"])' "$SANITIZED_DIR/harness2-report.json")"
+status="$(min_env -- python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$SANITIZED_DIR/harness2-report.json")"
+graded="$(min_env -- python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["graded"])' "$SANITIZED_DIR/harness2-report.json")"
 
 if [ "$run_rc" -ne 0 ] || [ "$judge_rc" -ne 0 ] || [ "$report_rc" -ne 0 ]; then
   echo "harness2-lab: command failure (run_rc=$run_rc judge_rc=$judge_rc report_rc=$report_rc); refusing success" >&2

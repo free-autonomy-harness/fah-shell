@@ -463,6 +463,19 @@ class AbPairGroupingTest(unittest.TestCase):
         report = build_report(self.dir, None)
         self.assertIs(report["by_pair"]["pair1"]["body_mismatch"], False)
 
+    def test_empty_issue_body_is_unverified_not_ok(self) -> None:
+        # Пустое тело не подтверждает идентичность задачи: sha256("") был бы
+        # «валидным» хэшем и давал ложный ok.
+        make_run(self.dir, "pair1-baseline", status="success", memory={},
+                 issue_body="")
+        make_run(self.dir, "pair1-retrieved", status="success",
+                 memory={"enabled": True}, issue_body="   \n")
+        report = build_report(self.dir, None)
+        entry = report["by_pair"]["pair1"]
+        self.assertIs(entry["body_unverified"], True)
+        self.assertIs(entry["body_mismatch"], False)
+        self.assertIn("| n/a |", render_markdown(report))
+
     def test_pair_without_bodies_is_unverified(self) -> None:
         """Нет issue_body ни у одного прогона пары — «n/a», а не ложное «ok»."""
         make_run(self.dir, "pair1-baseline", status="success", memory={})

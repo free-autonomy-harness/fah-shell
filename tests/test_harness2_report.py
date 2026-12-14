@@ -296,6 +296,61 @@ class Harness2ReportTest(unittest.TestCase):
             rep["errors"],
         )
 
+    def test_non_utf8_judged_json_does_not_crash_report(self):
+        ns = _ns(self.root)
+        path = ns / "judged.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\xff\xfe{not utf-8")
+        rep = self.report()
+        self.assertIn(rep["status"], ("no_score", "error"))
+        self.assertTrue(any("unreadable" in e for e in rep["errors"]), rep["errors"])
+        self.assertEqual(rep["graded"], 0)
+
+    # --- score bounds -------------------------------------------------------------
+    def test_out_of_bounds_or_bool_score_rows_are_not_graded(self):
+        ns = _ns(self.root)
+        for row in (
+            _judged_row(n_passed=5, n_criteria=4),
+            _judged_row(n_passed=-1, n_criteria=4),
+            _judged_row(n_passed=1, n_criteria=0),
+            _judged_row(n_passed=True, n_criteria=4),
+            _judged_row(n_passed=1, n_criteria=True),
+            _judged_row(n_passed="1", n_criteria=4),
+        ):
+            with self.subTest(row=row):
+                _write(ns / "judged.json", json.dumps([row]))
+                rep = self.report()
+                self.assertEqual(rep["graded"], 0)
+                self.assertIsNone(rep["score"])
+                self.assertEqual(rep["status"], "error")
+                self.assertTrue(
+                    any("invalid judged rows" in e for e in rep["errors"]),
+                    rep["errors"],
+                )
+
+    def test_mixed_valid_and_invalid_rows_score_only_valid(self):
+        ns = _ns(self.root)
+        rows = [_judged_row(n_passed=5, n_criteria=4), _judged_row(n_passed=3, n_criteria=4)]
+        _write(ns / "judged.json", json.dumps(rows))
+        rep = self.report()
+        self.assertEqual(rep["status"], "success")
+        self.assertAlmostEqual(rep["score"], 0.75)
+        self.assertEqual(rep["graded"], 1)
+        self.assertTrue(any("invalid judged rows" in e for e in rep["errors"]))
+
+    # --- k type ------------------------------------------------------------------
+    def test_k_is_one_type_int_or_null(self):
+        ns = _ns(self.root)
+        _write(ns / "summary.json", json.dumps(_summary()))
+        rep = self.report()
+        self.assertEqual(rep["k"], 1)
+        self.assertIsInstance(rep["k"], int)
+        # Несколько разных k несводимы к одному числу: null, не список.
+        _write(_ns(self.root, "jb-oc-agg-k2") / "summary.json", json.dumps({**_summary(), "k": 2}))
+        rep = self.report()
+        self.assertIsNone(rep["k"])
+        self.assertNotIsInstance(rep["k"], list)
+
     # --- secrets -----------------------------------------------------------------
     def test_secret_never_appears_in_report(self):
         ns = _ns(self.root)
