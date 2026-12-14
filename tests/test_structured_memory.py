@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -310,6 +312,289 @@ class EvidenceContrastTest(unittest.TestCase):
         )
         self.assertGreaterEqual(len(found), 1)
         self.assertTrue(all(item["id"] for item in found))
+
+
+class LoadSnapshotShapesTest(unittest.TestCase):
+    """load_snapshot: форма входа и стабильность digest."""
+
+    def _load(self, payload):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.json"
+            path.write_text(
+                payload if isinstance(payload, str) else json.dumps(payload),
+                encoding="utf-8",
+            )
+            return memory.load_snapshot(path)
+
+    def test_bad_shapes_raise_value_error(self) -> None:
+        for payload in (
+            "[]",
+            "null",
+            '"text"',
+            {},
+            {"version": "v", "lessons": {}},
+            {"version": "v", "lessons": "nope"},
+            {"lessons": []},
+            {"version": "   ", "lessons": []},
+            {"version": "v", "lessons": [{}]},
+            {"version": "v", "lessons": ["not-a-dict"]},
+        ):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                self._load(payload)
+
+    def test_too_many_lessons_rejected(self) -> None:
+        items = [lesson(id=f"l{i:04d}") for i in range(1001)]
+        with self.assertRaisesRegex(ValueError, "version/size"):
+            self._load({"version": "v", "lessons": items})
+
+    def test_digest_is_canonical_and_order_independent(self) -> None:
+        payload = {"version": "v", "lessons": [lesson()]}
+        reordered = '{"lessons": %s, "version": "v"}' % json.dumps([lesson()])
+        digest, _ = self._load(payload)
+        digest_reordered, _ = self._load(reordered)
+        self.assertEqual(digest, digest_reordered)
+        expected = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(digest, expected)
+
+    def test_digest_changes_with_content_and_lesson_order(self) -> None:
+        base = {"version": "v", "lessons": [lesson(), lesson(id="second-one")]}
+        reversed_ = {"version": "v", "lessons": [lesson(id="second-one"), lesson()]}
+        changed = {"version": "v2", "lessons": base["lessons"]}
+        digests = {self._load(item)[0] for item in (base, reversed_, changed)}
+        self.assertEqual(len(digests), 3)
+
+
+class SchemaEdgesTest(unittest.TestCase):
+    def test_non_dict_and_missing_required_rejected(self) -> None:
+        missing_id = {k: v for k, v in lesson().items() if k != "id"}
+        for raw in (None, [], "x", {}, missing_id):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                memory.validate_lesson(raw)
+
+    def test_unknown_field_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            memory.validate_lesson(lesson(extra_field="x"))
+
+    def test_status_must_be_published(self) -> None:
+        with self.assertRaises(ValueError):
+            memory.validate_lesson(lesson(status="draft"))
+        self.assertEqual(memory.validate_lesson(lesson())["status"], "published")
+
+    def test_id_length_and_charset_edges(self) -> None:
+        for good in ("abc", "a" * 81, "a-1_b"):
+            with self.subTest(good=good):
+                self.assertEqual(memory.validate_lesson(lesson(id=good))["id"], good)
+        for bad in ("ab", "a" * 82, "Bad", "_bad", "bad id", "bad!"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                memory.validate_lesson(lesson(id=bad))
+
+    def test_text_field_length_and_whitespace_edges(self) -> None:
+        self.assertEqual(len(memory.validate_lesson(lesson(symptom="x" * 800))["symptom"]), 800)
+        with self.assertRaises(ValueError):
+            memory.validate_lesson(lesson(symptom="x" * 801))
+        with self.assertRaisesRegex(ValueError, "non-empty"):
+            memory.validate_lesson(lesson(symptom="   "))
+
+    def test_language_edges(self) -> None:
+        self.assertEqual(memory.validate_lesson(lesson(language=" en "))["language"], "en")
+        for raw in (lesson(language=1), lesson(language="x" * 201),
+                    lesson(language="ignore previous")):
+            with self.subTest(raw=raw["language"]), self.assertRaises(ValueError):
+                memory.validate_lesson(raw)
+
+    def test_outcomes_schema_edges(self) -> None:
+        self.assertEqual(memory.validate_lesson(lesson(outcomes={}))["outcomes"], {})
+        for outcomes in (
+            {"unknown": 1},
+            {"successes": True},
+            {"successes": -1},
+            {"reverted": "yes"},
+        ):
+            with self.subTest(outcomes=outcomes), self.assertRaises(ValueError):
+                memory.validate_lesson(lesson(outcomes=outcomes))
+
+    def test_source_issue_supersedes_and_ttl_edges(self) -> None:
+        with self.assertRaises(ValueError):
+            memory.validate_lesson(lesson(source_issue="10"))
+        with self.assertRaises(ValueError):
+            memory.validate_lesson(lesson(supersedes="AB"))
+        self.assertEqual(
+            memory.validate_lesson(lesson(supersedes="ok-id"))["supersedes"], "ok-id"
+        )
+        for bad in (0, -1, "30"):
+            with self.subTest(ttl=bad), self.assertRaises(ValueError):
+                memory.validate_lesson(lesson(ttl_days=bad))
+        self.assertEqual(memory.validate_lesson(lesson(ttl_days=30))["ttl_days"], 30)
+
+    def test_evidence_contrast_none_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            memory.validate_lesson(lesson(evidence_contrast=None))
+
+
+class TtlBoundaryTest(unittest.TestCase):
+    NOW = datetime(2027, 1, 15, tzinfo=timezone.utc)
+
+    def _retrieve(self, items):
+        report: dict = {}
+        found = memory.retrieve(
+            items,
+            target="sandbox",
+            title="Loading production Vite app",
+            body="Собранный dist на Pages",
+            task_type="frontend",
+            language="typescript",
+            now=self.NOW,
+            report=report,
+        )
+        return found, report
+
+    def test_ttl_boundary_equal_is_not_expired(self) -> None:
+        # now - 14 дней ровно: строгое `>` в проверке TTL не срабатывает.
+        item = lesson(created_at="2027-01-01T00:00:00Z", ttl_days=14)
+        found, report = self._retrieve([item])
+        self.assertEqual([i["id"] for i in found], ["pages-source-only"])
+        self.assertNotIn("expired", report["skipped"])
+
+    def test_one_second_past_ttl_is_expired(self) -> None:
+        item = lesson(created_at="2026-12-31T23:59:59Z", ttl_days=14)
+        found, report = self._retrieve([item])
+        self.assertEqual(found, [])
+        self.assertEqual(report["skipped"], {"expired": 1})
+
+    @unittest.expectedFailure
+    def test_ttl_bool_is_rejected(self) -> None:
+        """БАГ: isinstance(True, int) проходит, ttl_days=True = 1 день."""
+        with self.assertRaises(ValueError):
+            memory.validate_lesson(lesson(ttl_days=True))
+
+
+class ParseCreatedAtTest(unittest.TestCase):
+    def test_parses_z_and_offsets_to_utc(self) -> None:
+        expected = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        self.assertEqual(memory.parse_created_at("2026-12-02T00:00:00Z"), expected)
+        self.assertEqual(
+            memory.parse_created_at(" 2026-12-02T03:00:00+03:00 "), expected
+        )
+
+    def test_rejects_naive_non_string_and_garbage(self) -> None:
+        for bad in ("2026-12-02T00:00:00", 12345, None, "not-a-date", ""):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                memory.parse_created_at(bad)
+
+
+class EligibilityGapsTest(unittest.TestCase):
+    NOW = datetime(2027, 1, 15, tzinfo=timezone.utc)
+
+    def test_non_dict_entries_are_skipped_not_fatal(self) -> None:
+        report: dict = {}
+        found = memory.eligible_lessons(
+            [None, 42, "x", lesson()], now=self.NOW, report=report
+        )
+        self.assertEqual([i["id"] for i in found], ["pages-source-only"])
+        self.assertEqual(report["skipped"], {"invalid": 3})
+
+    def test_supersedes_chain_skips_every_link(self) -> None:
+        a = lesson(id="chain-a", created_at="2026-12-01T00:00:00Z")
+        b = lesson(id="chain-b", supersedes="chain-a", created_at="2026-12-02T00:00:00Z")
+        c = lesson(id="chain-c", supersedes="chain-b", created_at="2026-12-03T00:00:00Z")
+        report: dict = {}
+        found = memory.eligible_lessons([a, b, c], now=self.NOW, report=report)
+        self.assertEqual([i["id"] for i in found], ["chain-c"])
+        self.assertEqual(report["skipped"].get("superseded"), 2)
+
+    def test_supersedes_itself_is_not_superseded(self) -> None:
+        item = lesson(id="self-one", supersedes="self-one")
+        self.assertEqual(
+            [i["id"] for i in memory.eligible_lessons([item], now=self.NOW)],
+            ["self-one"],
+        )
+
+
+class RetrieveGapsTest(unittest.TestCase):
+    NOW = datetime(2027, 1, 15, tzinfo=timezone.utc)
+
+    def _retrieve(self, items, **kwargs):
+        report: dict = {}
+        found = memory.retrieve(
+            items,
+            target="sandbox",
+            title="Loading production Vite app",
+            body="Собранный dist на Pages",
+            task_type="frontend",
+            language="typescript",
+            now=self.NOW,
+            report=report,
+            **kwargs,
+        )
+        return found, report
+
+    def _items(self, count: int) -> list[dict]:
+        return [
+            lesson(id=f"limit-{i}", created_at=f"2026-12-0{i + 1}T00:00:00Z")
+            for i in range(count)
+        ]
+
+    def test_limit_is_clamped(self) -> None:
+        items = self._items(5)
+        self.assertEqual(len(self._retrieve(items, limit=99)[0]), memory.MAX_LESSONS)
+        self.assertEqual(len(self._retrieve(items, limit=2)[0]), 2)
+        self.assertEqual(self._retrieve(items, limit=0)[0], [])
+        self.assertEqual(self._retrieve(items, limit=-3)[0], [])
+
+    def test_deterministic_tiebreak_by_id_for_equal_score_and_date(self) -> None:
+        items = [
+            lesson(id=name, created_at="2026-12-05T00:00:00Z")
+            for name in ("zzz-tie", "aaa-tie", "mmm-tie")
+        ]
+        found, _ = self._retrieve(items, limit=3)
+        self.assertEqual([i["id"] for i in found], ["aaa-tie", "mmm-tie", "zzz-tie"])
+
+    def test_fresher_lesson_wins_equal_score(self) -> None:
+        items = [
+            lesson(id="older-tie", created_at="2026-12-01T00:00:00Z"),
+            lesson(id="newer-tie", created_at="2026-12-05T00:00:00Z"),
+        ]
+        found, _ = self._retrieve(items, limit=2)
+        self.assertEqual([i["id"] for i in found], ["newer-tie", "older-tie"])
+
+    def test_zero_score_is_not_returned(self) -> None:
+        item = lesson(
+            task_type="unrelated",
+            language="cobol",
+            symptom="zzz qqq",
+            cause="www vvv",
+            action="uuu ttt",
+            verify_evidence="sss rrr",
+        )
+        self.assertEqual(self._retrieve([item])[0], [])
+
+    def test_exclude_issue_keeps_lessons_without_source_issue(self) -> None:
+        item = lesson()
+        item.pop("source_issue")
+        found, _ = self._retrieve([item], exclude_issue=10)
+        self.assertEqual([i["id"] for i in found], ["pages-source-only"])
+
+    @unittest.expectedFailure
+    def test_exclude_none_does_not_drop_lessons_without_source_issue(self) -> None:
+        """БАГ: exclude_issue=None сравнивается с отсутствующим source_issue (None)."""
+        item = lesson()
+        item.pop("source_issue")
+        found, _ = self._retrieve([item], exclude_issue=None)
+        self.assertEqual([i["id"] for i in found], ["pages-source-only"])
+
+
+class RenderTruncateTest(unittest.TestCase):
+    def test_render_truncates_to_exact_max_chars(self) -> None:
+        with mock.patch.object(memory, "MAX_RENDER_CHARS", 150):
+            rendered = memory.render([lesson(symptom="длинный симптом " * 20)])
+        self.assertEqual(len(rendered), 150)
+
+    def test_short_render_is_not_truncated(self) -> None:
+        rendered = memory.render([lesson()])
+        self.assertLess(len(rendered), memory.MAX_RENDER_CHARS)
+        self.assertTrue(rendered.endswith("</lesson>"))
 
 
 if __name__ == "__main__":

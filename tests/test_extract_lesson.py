@@ -7,11 +7,15 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 from pathlib import Path
 
@@ -598,6 +602,480 @@ class NvidiaPayloadTest(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(stub.payloads[0]["model"], "nvidia/test-model")
             self.assertTrue(out.exists())
+
+
+class PostJsonErrorsTest(unittest.TestCase):
+    """post_json: транспортные и JSON-ошибки → ExtractError, успех → dict."""
+
+    class _Response(io.BytesIO):
+        def __init__(self, payload: bytes, read_sizes: list[int]) -> None:
+            super().__init__(payload)
+            self.read_sizes = read_sizes
+
+        def read(self, size=-1):
+            self.read_sizes.append(size)
+            return super().read(size)
+
+    class _Opener:
+        def __init__(self, payload: bytes = b"", error: Exception | None = None) -> None:
+            self.payload = payload
+            self.error = error
+            self.read_sizes: list[int] = []
+            self.requests = []
+
+        def open(self, request, timeout=None):
+            self.requests.append((request, timeout))
+            if self.error is not None:
+                raise self.error
+            return PostJsonErrorsTest._Response(self.payload, self.read_sizes)
+
+    def _call(self, opener):
+        with mock.patch.object(extractor, "HTTP_OPENER", opener):
+            return extractor.post_json(
+                "https://nim.invalid/v1", {"a": 1}, {"X-Test": "y"}, timeout=5
+            )
+
+    def test_success_returns_dict_and_limits_read(self) -> None:
+        opener = self._Opener(payload=b'{"choices": []}')
+        self.assertEqual(self._call(opener), {"choices": []})
+        self.assertEqual(opener.read_sizes, [4_000_000])
+        request, timeout = opener.requests[0]
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(timeout, 5)
+        self.assertEqual(request.get_header("X-test"), "y")
+        self.assertEqual(json.loads(request.data), {"a": 1})
+
+    def test_http_error_becomes_extract_error(self) -> None:
+        error = urllib.error.HTTPError(
+            "https://nim.invalid/v1", 500, "Server Error", {}, io.BytesIO(b"boom")
+        )
+        with self.assertRaisesRegex(extractor.ExtractError, "NVIDIA API 500: boom"):
+            self._call(self._Opener(error=error))
+
+    def test_url_error_becomes_extract_error(self) -> None:
+        error = urllib.error.URLError(OSError("dns down"))
+        with self.assertRaisesRegex(extractor.ExtractError, "unavailable"):
+            self._call(self._Opener(error=error))
+
+    def test_invalid_json_becomes_extract_error(self) -> None:
+        with self.assertRaisesRegex(extractor.ExtractError, "invalid JSON"):
+            self._call(self._Opener(payload=b"{nope"))
+
+    def test_non_object_payload_becomes_extract_error(self) -> None:
+        with self.assertRaisesRegex(extractor.ExtractError, "non-object"):
+            self._call(self._Opener(payload=b"[1, 2]"))
+
+
+class CallNvidiaGapsTest(unittest.TestCase):
+    def test_empty_key_is_rejected_before_network(self) -> None:
+        with mock.patch.object(
+            extractor, "post_json", side_effect=AssertionError("network must not happen")
+        ):
+            with self.assertRaisesRegex(extractor.ExtractError, "NVIDIA_API_KEY"):
+                extractor.call_nvidia("p", model="m", api_key="")
+
+    def test_url_headers_payload_and_timeout(self) -> None:
+        calls = []
+
+        def fake_post(url, payload, headers, timeout):
+            calls.append((url, payload, headers, timeout))
+            return {"choices": [{"message": {"content": " answer "}}]}
+
+        with mock.patch.object(extractor, "post_json", fake_post):
+            self.assertEqual(
+                extractor.call_nvidia("prompt", model="m1", api_key="k1", timeout=7),
+                "answer",
+            )
+        url, payload, headers, timeout = calls[0]
+        self.assertEqual(url, extractor.NVIDIA_URL)
+        self.assertEqual(timeout, 7)
+        self.assertEqual(headers["Authorization"], "Bearer k1")
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.assertEqual(headers["Accept"], "application/json")
+        self.assertTrue(headers["User-Agent"])
+        self.assertEqual(payload["model"], "m1")
+        self.assertEqual(payload["max_tokens"], extractor.MAX_TOKENS)
+        self.assertEqual(payload["messages"][1], {"role": "user", "content": "prompt"})
+
+    def test_malformed_choices_raise_extract_error(self) -> None:
+        for data in (
+            {"choices": [None]},
+            {"choices": [{}]},
+            {"choices": [{"message": None}]},
+            {"choices": [{"message": {"content": "   "}}]},
+        ):
+            with self.subTest(data=data), mock.patch.object(
+                extractor, "post_json", return_value=data
+            ):
+                with self.assertRaises(extractor.ExtractError):
+                    extractor.call_nvidia("p", model="m", api_key="k")
+
+    @unittest.expectedFailure
+    def test_empty_or_missing_choices_is_extract_error(self) -> None:
+        """БАГ: choices == [] (или поля нет) → IndexError вместо ExtractError."""
+        for data in ({}, {"choices": []}):
+            with self.subTest(data=data), mock.patch.object(
+                extractor, "post_json", return_value=data
+            ):
+                with self.assertRaises(extractor.ExtractError):
+                    extractor.call_nvidia("p", model="m", api_key="k")
+
+
+class ParseLessonsGapsTest(unittest.TestCase):
+    def test_scalar_and_non_object_items_rejected(self) -> None:
+        for raw in ("42", '"text"', "true", "null", '{"lessons": [1]}', "[null]"):
+            with self.subTest(raw=raw), self.assertRaises(extractor.ExtractError):
+                extractor.parse_lessons(raw)
+
+    def test_bare_list_of_objects_is_accepted(self) -> None:
+        self.assertEqual(
+            extractor.parse_lessons('[{"id": "x"}]'), [{"id": "x"}]
+        )
+
+
+class LoadFactsRequiresInputTest(unittest.TestCase):
+    def test_missing_run_and_artifact_is_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(extractor.ExtractError):
+                extractor._load_facts(
+                    run_id=None,
+                    artifact_dir=None,
+                    work_repo="o/r",
+                    facts_out=None,
+                    github=None,
+                )
+            with self.assertRaises(extractor.ExtractError):
+                extractor.collect_facts(facts_out=Path(tmp) / "facts.json")
+
+    def test_run_id_without_gh_token_uses_empty_token_and_fails_closed(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            extractor, "GitHub"
+        ) as gh_cls:
+            gh_cls.return_value.get_workflow_run.side_effect = extractor.HarnessError(
+                "no access"
+            )
+            with self.assertRaisesRegex(extractor.ExtractError, "GitHub API error"):
+                extractor._load_facts(
+                    run_id="42",
+                    artifact_dir=None,
+                    work_repo="o/r",
+                    facts_out=None,
+                    github=None,
+                )
+        gh_cls.assert_called_once_with("")
+
+
+class GithubErrorToExtractErrorTest(unittest.TestCase):
+    def test_run_lookup_harness_error_becomes_extract_error(self) -> None:
+        gh = FakeGitHub(Path("/nonexistent"))
+        gh.get_workflow_run = mock.Mock(
+            side_effect=extractor.HarnessError("api down")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(extractor.ExtractError, "GitHub API error"):
+                extractor.collect_facts(
+                    run_id=RUN_ID, facts_out=Path(tmp) / "facts.json", github=gh
+                )
+
+    def test_artifact_download_error_cleans_tempdir(self) -> None:
+        created = []
+
+        class FakeTemporaryDirectory:
+            def __init__(self, *args, **kwargs):
+                self.name = tempfile.mkdtemp(prefix="fake-lesson-")
+                self.cleaned = False
+                created.append(self)
+
+            def cleanup(self):
+                self.cleaned = True
+                shutil.rmtree(self.name, ignore_errors=True)
+
+        gh = FakeGitHub(Path("/nonexistent"))
+        gh.get_workflow_run = mock.Mock(
+            return_value={"name": "agent x", "conclusion": "success"}
+        )
+        gh.download_artifact_named = mock.Mock(
+            side_effect=extractor.HarnessError("bad zip")
+        )
+        with mock.patch.object(
+            extractor.tempfile, "TemporaryDirectory", FakeTemporaryDirectory
+        ):
+            with self.assertRaisesRegex(extractor.ExtractError, "cannot download artifact"):
+                extractor.collect_facts(run_id=RUN_ID, github=gh)
+        self.assertTrue(created[0].cleaned)
+
+
+class BuildFactsGapsTest(unittest.TestCase):
+    def test_meta_invalid_json_is_extract_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "harness-output"
+            artifact.mkdir()
+            (artifact / "meta.json").write_text("{not json", encoding="utf-8")
+            with self.assertRaises(extractor.ExtractError):
+                extractor.build_facts(artifact)
+
+    def test_meta_non_object_is_extract_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp), meta=["not", "a", "dict"])
+            with self.assertRaisesRegex(extractor.ExtractError, "must be an object"):
+                extractor.build_facts(artifact)
+
+    def test_usage_rows_skip_broken_and_non_dict_and_redact(self) -> None:
+        secret = "nvapi-ABCDEFGHIJKLMNOPQRSTUVWXYZ12345"
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp))
+            (artifact / "usage-broken.json").write_text("{nope", encoding="utf-8")
+            (artifact / "usage-list.json").write_text("[1, 2]", encoding="utf-8")
+            (artifact / "usage-secret.json").write_text(
+                json.dumps({"model": "m", "failure": f"auth {secret}"}),
+                encoding="utf-8",
+            )
+            facts = extractor.build_facts(artifact)
+        rows = {row["file"]: row for row in facts["usage"]}
+        self.assertNotIn("usage-broken.json", rows)
+        self.assertNotIn("usage-list.json", rows)
+        self.assertNotIn(secret, rows["usage-secret.json"]["failure"])
+
+    def test_usage_rows_are_capped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp))
+            for i in range(extractor.MAX_USAGE_ROWS + 5):
+                (artifact / f"usage-cap-{i:02d}.json").write_text(
+                    json.dumps({"api_calls": i}), encoding="utf-8"
+                )
+            facts = extractor.build_facts(artifact)
+        self.assertEqual(len(facts["usage"]), extractor.MAX_USAGE_ROWS)
+
+    def test_summary_falls_back_to_state_and_truncates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp))
+            (artifact / "route-minimax-answer.md").write_text("   ", encoding="utf-8")
+            long_summary = "summary " * 1000
+            (artifact / "harness-state.json").write_text(
+                json.dumps({"summary": long_summary}), encoding="utf-8"
+            )
+            facts = extractor.build_facts(artifact)
+        self.assertTrue(facts["final_summary"].startswith("summary"))
+        self.assertEqual(len(facts["final_summary"]), extractor.MAX_SUMMARY_CHARS + 1)
+        self.assertTrue(facts["final_summary"].endswith("…"))
+
+    def test_answer_file_wins_over_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp))
+            (artifact / "harness-state.json").write_text(
+                json.dumps({"summary": "state summary"}), encoding="utf-8"
+            )
+            facts = extractor.build_facts(artifact)
+        self.assertIn(ANSWER[:20], facts["final_summary"])
+
+
+class WallSecondsTest(unittest.TestCase):
+    def test_run_dates_take_precedence(self) -> None:
+        run = {
+            "run_started_at": "2026-12-08T09:00:00Z",
+            "updated_at": "2026-12-08T10:05:30Z",
+        }
+        self.assertEqual(extractor._wall_seconds(run, [{"duration_s": 1.0}]), 3930.0)
+
+    def test_invalid_run_dates_fall_back_to_attempts(self) -> None:
+        run = {"run_started_at": "bad", "updated_at": "2026-12-08T10:05:30Z"}
+        self.assertEqual(
+            extractor._wall_seconds(run, [{"duration_s": 1.5}, {"duration_s": 2}]),
+            3.5,
+        )
+
+    def test_missing_run_or_durations(self) -> None:
+        self.assertEqual(extractor._wall_seconds(None, [{"duration_s": 2.5}]), 2.5)
+        self.assertIsNone(extractor._wall_seconds(None, [{"duration_s": "n/a"}, {}]))
+        self.assertIsNone(extractor._wall_seconds({}, []))
+
+    @unittest.expectedFailure
+    def test_mixed_naive_and_aware_dates_fall_back(self) -> None:
+        """БАГ: naive started + aware updated → TypeError (ловится только ValueError)."""
+        run = {
+            "run_started_at": "2026-12-08T09:00:00",
+            "updated_at": "2026-12-08T10:05:30Z",
+        }
+        self.assertEqual(extractor._wall_seconds(run, [{"duration_s": 5.0}]), 5.0)
+
+
+class VerifyRowsGapsTest(unittest.TestCase):
+    def test_bad_attempts_and_checks_are_skipped_and_error_truncated(self) -> None:
+        secret = "nvapi-ABCDEFGHIJKLMNOPQRSTUVWXYZ12345"
+        meta = json.loads(json.dumps(META))
+        meta["attempts"] = [
+            {"verify": "not-a-list"},
+            {"verify": [None, "x", {
+                "name": "t",
+                "ok": False,
+                "duration_s": 1,
+                "error": secret + " " + "e" * 400,
+            }]},
+        ]
+        rows = extractor._verify_rows(meta)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["name"], "t")
+        self.assertFalse(rows[0]["ok"])
+        self.assertEqual(rows[0]["duration_s"], 1)
+        self.assertNotIn(secret, rows[0]["error"])
+        self.assertEqual(len(rows[0]["error"]), extractor.MAX_ERROR_CHARS + 1)
+        self.assertTrue(rows[0]["error"].endswith("…"))
+
+    def test_rows_without_error_have_none(self) -> None:
+        meta = {"attempts": [{"verify": [{"name": "ok", "ok": True}]}]}
+        self.assertEqual(
+            extractor._verify_rows(meta),
+            [{"name": "ok", "ok": True, "duration_s": None, "error": None}],
+        )
+
+
+class CoerceIntsTest(unittest.TestCase):
+    def test_string_ints_are_coerced(self) -> None:
+        out = extractor._coerce_ints(
+            {
+                "source_issue": "13",
+                "ttl_days": " 180 ",
+                "outcomes": {"successes": "2", "failures": "0"},
+            }
+        )
+        self.assertEqual(out["source_issue"], 13)
+        self.assertEqual(out["ttl_days"], 180)
+        self.assertEqual(out["outcomes"], {"successes": 2, "failures": 0})
+
+    def test_negative_string_is_coerced(self) -> None:
+        self.assertEqual(extractor._coerce_ints({"ttl_days": "-5"})["ttl_days"], -5)
+
+    def test_non_numeric_and_bool_are_left_unchanged(self) -> None:
+        out = extractor._coerce_ints(
+            {"source_issue": "13x", "ttl_days": True, "outcomes": {"successes": "many"}}
+        )
+        self.assertEqual(out["source_issue"], "13x")
+        self.assertIs(out["ttl_days"], True)
+        self.assertEqual(out["outcomes"], {"successes": "many"})
+
+    def test_input_is_not_mutated(self) -> None:
+        raw = {"source_issue": "1", "outcomes": {"successes": "1"}}
+        extractor._coerce_ints(raw)
+        self.assertEqual(raw, {"source_issue": "1", "outcomes": {"successes": "1"}})
+
+
+class ValidationGapsTest(unittest.TestCase):
+    def test_created_at_overflow_is_reported_not_raised(self) -> None:
+        lesson_obj, error = extractor.validate_lesson(
+            valid_lesson(created_at="0001-01-01T00:00:00+23:59")
+        )
+        self.assertIsNone(lesson_obj)
+        self.assertIn("created_at", error or "")
+
+    def test_source_issue_absent_is_allowed(self) -> None:
+        raw = valid_lesson()
+        raw.pop("source_issue")
+        lesson_obj, error = extractor.validate_lesson(
+            raw, run_id=RUN_ID, issue=None, target=TARGET
+        )
+        self.assertIsNone(error)
+        self.assertIsNotNone(lesson_obj)
+        # issue задан, но в уроке поля нет: сверять нечего.
+        lesson_obj, error = extractor.validate_lesson(
+            raw, run_id=RUN_ID, issue=ISSUE, target=TARGET
+        )
+        self.assertIsNone(error)
+        self.assertIsNotNone(lesson_obj)
+
+
+class QuarantineGapsTest(unittest.TestCase):
+    def test_collision_gets_suffix_and_name_is_sanitized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "q"
+            first = extractor.quarantine_lesson(
+                {"id": "bad/id with spaces"}, "err one", directory
+            )
+            second = extractor.quarantine_lesson(
+                {"id": "bad/id with spaces"}, "err two", directory
+            )
+            self.assertEqual(Path(first).name, "bad_id_with_spaces.json")
+            self.assertEqual(Path(second).name, "bad_id_with_spaces-1.json")
+            payload = json.loads(Path(second).read_text(encoding="utf-8"))
+            self.assertEqual(payload["error"], "err two")
+
+    def test_non_dict_and_empty_id_fall_back_to_unnamed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "q"
+            first = extractor.quarantine_lesson([], "err", directory)  # type: ignore[arg-type]
+            second = extractor.quarantine_lesson({"id": ""}, "err", directory)
+            self.assertEqual(Path(first).name, "unnamed.json")
+            self.assertEqual(Path(second).name, "unnamed-1.json")
+
+    def test_content_is_sanitized_but_structure_preserved(self) -> None:
+        secret = "nvapi-ABCDEFGHIJKLMNOPQRSTUVWXYZ12345"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = extractor.quarantine_lesson(
+                {
+                    "id": "leaky",
+                    "action": f"see https://x.invalid and {secret}",
+                    "outcomes": {"successes": 1},
+                },
+                "bad https://e.invalid",
+                Path(tmp) / "q",
+            )
+            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        blob = json.dumps(payload)
+        self.assertNotIn("https://", blob)
+        self.assertIn("[url-redacted]", payload["lesson"]["action"])
+        self.assertNotIn(secret, blob)
+        self.assertEqual(payload["lesson"]["outcomes"], {"successes": 1})
+
+
+class LessonCapTest(unittest.TestCase):
+    def test_only_max_lessons_are_processed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            lessons = [
+                valid_lesson(id=f"cap-lesson-{i}")
+                for i in range(extractor.MAX_LESSONS + 1)
+            ]
+            stub = NIMStub(json.dumps({"lessons": lessons}))
+            with mock.patch.object(extractor, "post_json", stub):
+                report = extractor.extract_lesson(
+                    run_id=RUN_ID,
+                    artifact_dir=artifact,
+                    out_path=root / "draft.json",
+                    quarantine_dir=root / "q",
+                    api_key="k",
+                )
+            self.assertEqual(report["lesson_count"], extractor.MAX_LESSONS)
+            draft = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(draft["lessons"]), extractor.MAX_LESSONS)
+
+
+class MainGapsTest(unittest.TestCase):
+    def test_whitespace_model_is_usage_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp))
+            with self.assertRaises(SystemExit) as ctx, contextlib.redirect_stderr(
+                io.StringIO()
+            ):
+                extractor.main(["--artifact-dir", str(artifact), "--model", "   "])
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_facts_only_default_output_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp))
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with mock.patch.object(
+                    extractor,
+                    "call_nvidia",
+                    side_effect=AssertionError("model must not be called"),
+                ), contextlib.redirect_stdout(io.StringIO()):
+                    code = extractor.main(["--artifact-dir", str(artifact)])
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(code, 0)
+            self.assertTrue((Path(tmp) / "facts.json").exists())
 
 
 if __name__ == "__main__":

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -13,8 +18,14 @@ if str(ROOT) not in sys.path:
 from scripts.shell_support import HarnessError  # noqa: E402
 from scripts.publish_lessons import (  # noqa: E402
     facts,
+    load_draft,
+    load_snapshot,
     load_validator,
+    main,
     publish,
+    quarantine,
+    redact_quarantine_text,
+    redact_quarantine_value,
     render_experience,
     snapshot_version,
 )
@@ -474,6 +485,306 @@ class FactsCommandTest(unittest.TestCase):
                 run_id=123,
                 out_path=self.out,
             )
+
+
+class LoadDraftFormsTest(unittest.TestCase):
+    def _write(self, root: str, payload) -> Path:
+        path = Path(root) / "draft.json"
+        path.write_text(
+            payload if isinstance(payload, str) else json.dumps(payload),
+            encoding="utf-8",
+        )
+        return path
+
+    def test_list_and_wrapped_dict_are_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(
+                load_draft(self._write(tmp, [valid_lesson()])), [valid_lesson()]
+            )
+            self.assertEqual(
+                load_draft(self._write(tmp, {"lessons": [valid_lesson()]})),
+                [valid_lesson()],
+            )
+
+    def test_bad_shapes_are_harness_error(self) -> None:
+        for payload in ({}, {"lessons": "nope"}, {"lessons": [1]}, [1], '"text"'):
+            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(HarnessError):
+                    load_draft(self._write(tmp, payload))
+
+
+class LoadSnapshotShapesTest(unittest.TestCase):
+    def test_missing_file_is_empty_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(
+                load_snapshot(Path(tmp) / "none.json"),
+                {"version": "empty", "lessons": []},
+            )
+
+    def test_bad_shapes_are_harness_error(self) -> None:
+        for payload in (
+            "[]",
+            "null",
+            '{"version": "v"}',
+            '{"lessons": {}}',
+            '{"lessons": "x"}',
+        ):
+            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "snap.json"
+                path.write_text(payload, encoding="utf-8")
+                with self.assertRaises(HarnessError):
+                    load_snapshot(path)
+
+    def test_extra_keys_are_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snap.json"
+            payload = {"version": "v", "lessons": [], "note": "keep"}
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(load_snapshot(path), payload)
+
+
+class PublishGapsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.snapshot = root / "memory" / "published.json"
+        self.quarantine = root / "memory" / "quarantine"
+        self.draft = root / "draft.json"
+        self.report = root / "report.json"
+
+    def publish(self, lessons, report_path="default"):
+        self.draft.write_text(json.dumps({"lessons": lessons}), encoding="utf-8")
+        return publish(
+            draft_path=self.draft,
+            snapshot_path=self.snapshot,
+            quarantine_dir=self.quarantine,
+            work_scripts=WORK_SCRIPTS,
+            report_path=self.report if report_path == "default" else report_path,
+        )
+
+    def _fill_snapshot(self, count: int) -> None:
+        self.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot.write_text(
+            json.dumps(
+                {
+                    "version": "filled",
+                    "lessons": [
+                        valid_lesson(id=f"filler-{i:04d}") for i in range(count)
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def test_duplicate_ids_within_draft_added_once(self) -> None:
+        report = self.publish([valid_lesson(), valid_lesson()])
+        self.assertEqual(report["added"], ["test-lesson"])
+        self.assertEqual(report["duplicates"], 1)
+        data = json.loads(self.snapshot.read_text(encoding="utf-8"))
+        self.assertEqual(len(data["lessons"]), 1)
+
+    def test_noop_report(self) -> None:
+        report = self.publish([])
+        self.assertTrue(report["noop"])
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["quarantined"], [])
+        self.assertEqual(report["version_before"], "empty")
+        self.assertEqual(report["version_after"], "empty")
+        self.assertFalse(self.snapshot.exists())
+        self.assertTrue((self.snapshot.parent / "EXPERIENCE.md").exists())
+
+    def test_report_is_optional(self) -> None:
+        report = self.publish([valid_lesson()], report_path=None)
+        self.assertEqual(report["added"], ["test-lesson"])
+        self.assertFalse(self.report.exists())
+
+    def test_cap_boundary_exactly_1000_is_allowed(self) -> None:
+        self._fill_snapshot(999)
+        report = self.publish([valid_lesson(id="last-slot")])
+        self.assertEqual(report["added"], ["last-slot"])
+        self.assertEqual(
+            len(json.loads(self.snapshot.read_text(encoding="utf-8"))["lessons"]), 1000
+        )
+
+    def test_cap_boundary_one_over_is_error(self) -> None:
+        self._fill_snapshot(999)
+        with self.assertRaisesRegex(HarnessError, "exceed 1000"):
+            self.publish([valid_lesson(id="slot-a"), valid_lesson(id="slot-b")])
+
+    def test_version_format(self) -> None:
+        self.assertRegex(
+            snapshot_version([valid_lesson()]), r"^\d{4}-\d{2}-\d{2}\.[0-9a-f]{8}$"
+        )
+
+    @unittest.expectedFailure
+    def test_non_dict_snapshot_item_is_harness_error(self) -> None:
+        """БАГ: не-dict элемент snapshot → AttributeError вместо HarnessError."""
+        self.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot.write_text(
+            json.dumps({"version": "v", "lessons": ["oops"]}), encoding="utf-8"
+        )
+        with self.assertRaises(HarnessError):
+            self.publish([valid_lesson(id="new-one")])
+
+    def test_quarantine_collision_and_sanitize(self) -> None:
+        bad = {
+            "id": "same id",
+            "symptom": "секрет nvapi-ABCDEFGHIJKLMNOPQRSTUVWXYZ12345",
+        }
+        report = self.publish([bad, dict(bad)])
+        names = sorted(Path(path).name for path in report["quarantined"])
+        self.assertEqual(names, ["same_id-1.json", "same_id.json"])
+        blob = Path(report["quarantined"][0]).read_text(encoding="utf-8")
+        self.assertNotIn("nvapi-ABCDEFGHIJKLMNOPQRSTUVWXYZ12345", blob)
+
+    def test_quarantine_preserves_non_secret_content(self) -> None:
+        bad = {
+            "id": "keep-me",
+            "symptom": "обычный текст без секрета",
+            "error_field": "NVIDIA_API_KEY=hunter2",
+        }
+        report = self.publish([bad])
+        payload = json.loads(Path(report["quarantined"][0]).read_text(encoding="utf-8"))
+        self.assertEqual(payload["lesson"]["symptom"], "обычный текст без секрета")
+        self.assertNotIn("hunter2", payload["lesson"]["error_field"])
+        self.assertIn("***", payload["lesson"]["error_field"])
+
+    def test_redact_env_forms(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"MY_SERVICE_TOKEN": "env-secret-value-12345"}, clear=False
+        ):
+            self.assertNotIn(
+                "env-secret-value-12345",
+                redact_quarantine_text("token env-secret-value-12345"),
+            )
+        for text, secret in (
+            ("NVIDIA_API_KEY=hunter2", "hunter2"),
+            ("DB_PASSWORD: 'hunter2'", "hunter2"),
+            ('API_TOKEN="abc def"', "abc def"),
+        ):
+            with self.subTest(text=text):
+                out = redact_quarantine_text(text)
+                self.assertNotIn(secret, out)
+                self.assertIn("***", out)
+        self.assertEqual(
+            redact_quarantine_value({"AWS_SECRET_ACCESS_KEY": "hunter2"}),
+            {"AWS_SECRET_ACCESS_KEY": "***"},
+        )
+        self.assertEqual(
+            redact_quarantine_value(["NVIDIA_API_KEY=hunter2"]), ["NVIDIA_API_KEY=***"]
+        )
+
+    def test_secret_in_snapshot_lesson_id_is_rejected(self) -> None:
+        secret_id = "ghp_abcdefghijklmnopqrstuvwxyz012345"
+        self.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot.write_text(
+            json.dumps(
+                {"version": "old", "lessons": [valid_lesson(id=secret_id)]}
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(HarnessError, "existing snapshot lessons"):
+            self.publish([valid_lesson(id="clean-new")])
+
+    def test_main_publish_without_report(self) -> None:
+        self.draft.write_text(
+            json.dumps({"lessons": [valid_lesson()]}), encoding="utf-8"
+        )
+        with redirect_stdout(io.StringIO()):
+            code = main(
+                [
+                    "publish",
+                    "--draft", str(self.draft),
+                    "--snapshot", str(self.snapshot),
+                    "--quarantine", str(self.quarantine),
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(self.snapshot.exists())
+        self.assertFalse(self.report.exists())
+
+    def test_invalid_draft_exits_nonzero(self) -> None:
+        self.draft.write_text(json.dumps({"lessons": "not-a-list"}), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "scripts.publish_lessons", "publish",
+                "--draft", str(self.draft),
+                "--snapshot", str(self.snapshot),
+                "--quarantine", str(self.quarantine),
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("error:", proc.stderr)
+
+
+class FactsGapsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.artifact = root / "harness-output"
+        self.artifact.mkdir()
+        (self.artifact / "meta.json").write_text(
+            json.dumps({"status": "success", "attempts": [{"verify": [{"name": "x"}]}]}),
+            encoding="utf-8",
+        )
+        (self.artifact / "usage-minimax.json").write_text(
+            json.dumps({"model": "m", "api_calls": 1}), encoding="utf-8"
+        )
+        self.out = root / "facts.json"
+
+    def _facts(self) -> dict:
+        return facts(
+            gh=FactsCommandTest.StubGitHub(self.artifact),
+            work_repo="org/repo",
+            run_id=123,
+            out_path=self.out,
+        )
+
+    @unittest.expectedFailure
+    def test_invalid_meta_json_is_harness_error(self) -> None:
+        """БАГ: битый meta.json → JSONDecodeError вместо HarnessError."""
+        (self.artifact / "meta.json").write_text("{not json", encoding="utf-8")
+        with self.assertRaises(HarnessError):
+            self._facts()
+
+    def test_broken_and_non_dict_usage_are_skipped(self) -> None:
+        (self.artifact / "usage-broken.json").write_text("{nope", encoding="utf-8")
+        (self.artifact / "usage-list.json").write_text("[1]", encoding="utf-8")
+        (self.artifact / "usage-ok.json").write_text(
+            json.dumps({"model": "m2", "api_calls": 1}), encoding="utf-8"
+        )
+        report = self._facts()
+        self.assertEqual(
+            sorted(row["file"] for row in report["usage"]),
+            ["usage-minimax.json", "usage-ok.json"],
+        )
+
+    @unittest.expectedFailure
+    def test_non_dict_attempt_is_ignored(self) -> None:
+        """БАГ: attempts: ["oops"] → AttributeError в facts()."""
+        (self.artifact / "meta.json").write_text(
+            json.dumps({"status": "success", "attempts": ["oops"]}),
+            encoding="utf-8",
+        )
+        self.assertEqual(self._facts()["verify_checks"], [])
+
+    def test_main_facts_without_gh_token_fails(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaisesRegex(HarnessError, "GH_TOKEN"):
+                main(
+                    [
+                        "facts",
+                        "--run-id", "1",
+                        "--work-repo", "o/r",
+                        "--out", str(self.out),
+                    ]
+                )
 
 
 if __name__ == "__main__":
