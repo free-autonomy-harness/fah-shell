@@ -22,19 +22,24 @@
 #   actions/upload-artifact. Каталог lab игнорируется git (.gitignore).
 #
 # Режимы:
-#   setup — checkout/venv/uv + JobBench setup (кэш dependencies)
-#   check — harness2-check (конфигурация без модельных вызовов)
+#   setup — checkout/venv/uv + JobBench setup (кэш dependencies, без credentials)
+#   check — install-only preflight: runners/tasks/pins/patches/venv без judge
+#           (upstream harness2-check всегда judge=True, поэтому здесь тот же
+#           pinned preflight с judge=False; credentials не нужны)
 #   path  — показать разрешённые durable-пути (без сети и клонов)
-#   run   — k=1, один домен, 1..3 задачи + judge + report (нужен NVIDIA_API_KEY);
+#   run   — k=1, один домен, 1..3 задачи + judge + report (нужны NVIDIA_API_KEY
+#           и, для не-Gemini судьи, HARNESS2_JUDGE_BASE_URL + judge key);
 #           после прогона пишет runs/<run-id>/jb/sanitized/harness2-report.json
 #           (status/score/wall_s/...) и НЕ проходит молча: любой nonzero rc
 #           запрещает status=success.
 set -euo pipefail
 set +x
 
-# Даже в workflow-step mode=run setup/check не должны получать credential.
 # Снимаем secret с окружения до первого внешнего subprocess и держим его
-# только в неэкспортированных shell-переменных до model-команд.
+# только в неэкспортированных shell-переменных. setup и install-only check
+# credentials не получают; в mode=run judge-ключ экспортируется только после
+# gate-проверки ниже и только для judge-aware `harness2-check`/модельных
+# команд, а NVIDIA_API_KEY — после check, для solver/judge/report.
 NVIDIA_API_KEY_VALUE="${NVIDIA_API_KEY:-}"
 JUDGE_API_KEY_VALUE="${HARNESS2_JUDGE_API_KEY:-$NVIDIA_API_KEY_VALUE}"
 export -n NVIDIA_API_KEY_VALUE JUDGE_API_KEY_VALUE
@@ -147,19 +152,42 @@ fi
 export HARNESS2_SOLVER_MODEL HARNESS2_IMPROVER_MODEL
 export HARNESS2_JUDGE_BASE_URL HARNESS2_JUDGE_MODEL
 
-harness2-check --bench jb
-
 if [ "$MODE" = "check" ]; then
-  echo "check complete (без модельных вызовов)"
+  # Upstream `harness2-check` всегда вызывает preflight с judge=True
+  # (harness2.cli.check на pinned COMMIT) и для не-Gemini JobBench-судьи
+  # требует HARNESS2_JUDGE_API_KEY. Для install-only check используем тот же
+  # pinned preflight с judge=False: runners, tasks, substrate, pins/patches
+  # и venv проверяются, judge credentials не требуются и не передаются.
+  python "$REPO_ROOT/scripts/harness2_install_check.py"
+  echo "check complete (без модельных вызовов и без judge credentials)"
   exit 0
 fi
+
+# mode=run: требование judge env сохраняется. Для не-Gemini судьи
+# HARNESS2_JUDGE_BASE_URL и ключ судьи нужны до любых модельных вызовов;
+# BASE_URL здесь уже имеет lab-default (NVIDIA endpoint), ключ берётся из
+# HARNESS2_JUDGE_API_KEY либо fallback на NVIDIA_API_KEY (см. начало скрипта).
+case "$HARNESS2_JUDGE_MODEL" in
+  gemini*) ;;
+  *)
+    if [ -z "$HARNESS2_JUDGE_BASE_URL" ] || [ -z "$JUDGE_API_KEY_VALUE" ]; then
+      echo "A non-Gemini JobBench judge requires HARNESS2_JUDGE_BASE_URL and HARNESS2_JUDGE_API_KEY (mode=run)" >&2
+      exit 3
+    fi
+    ;;
+esac
 if [ -z "$NVIDIA_API_KEY_VALUE" ]; then
   echo "NVIDIA_API_KEY is required for run" >&2
   exit 3
 fi
 
-export NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"
+# Полный judge-aware upstream check для run. Judge-ключ нужен ему для
+# presence-проверки не-Gemini судьи (`harness2-check` не вызывает модель);
+# solver-ключ под именем NVIDIA_API_KEY до конца check не экспортируется.
 export HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE"
+harness2-check --bench jb
+
+export NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"
 
 # Raw stdout/stderr сначала пишутся только во временный private-каталог.
 # В stdout workflow они не попадают. После sanitization готовые файлы

@@ -15,6 +15,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WF = ROOT / ".github" / "workflows" / "harness2-lab.yml"
 SCRIPT = ROOT / "scripts" / "harness2_lab.sh"
+INSTALL_CHECK = ROOT / "scripts" / "harness2_install_check.py"
 REPORT = ROOT / "scripts" / "harness2_report.py"
 CI_WF = ROOT / ".github" / "workflows" / "test.yml"
 DEFAULT_LAB_DIR = ROOT / ".harness-state" / "harness2-lab"
@@ -96,6 +97,20 @@ class Harness2LabWorkflowTest(unittest.TestCase):
         for mode in ("setup", "check", "run"):
             self.assertIn(mode, script)
         self.assertIn("NVIDIA_API_KEY is required for run", script)
+        self.assertIn(
+            "A non-Gemini JobBench judge requires "
+            "HARNESS2_JUDGE_BASE_URL and HARNESS2_JUDGE_API_KEY (mode=run)",
+            script,
+        )
+
+    def test_install_only_check_helper_uses_judge_false(self) -> None:
+        # Upstream harness2-check hardcodes judge=True; mode=check must use
+        # the same pinned preflight with judge=False instead of a fake key.
+        helper = INSTALL_CHECK.read_text(encoding="utf-8")
+        self.assertIn('make_adapter("jb", None, "oc")', helper)
+        self.assertIn("check(adapter, judge=False)", helper)
+        script = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('python "$REPO_ROOT/scripts/harness2_install_check.py"', script)
 
     def test_max_tasks_contract_is_identical(self) -> None:
         self.assertIn("description: \"Сколько задач домена: строго integer 1..3\"", self.text)
@@ -252,7 +267,7 @@ class Harness2LabDurablePathTest(unittest.TestCase):
 class Harness2LabRedactionBoundaryTest(unittest.TestCase):
     """Raw model output не попадает ни в stdout, ни в upload paths."""
 
-    def test_model_secret_is_removed_before_setup_and_check(self) -> None:
+    def test_model_secret_is_removed_before_setup_and_install_check(self) -> None:
         code = [
             line
             for line in SCRIPT.read_text(encoding="utf-8").splitlines()
@@ -260,10 +275,32 @@ class Harness2LabRedactionBoundaryTest(unittest.TestCase):
         ]
         unset = next(i for i, line in enumerate(code) if line.strip().startswith("unset NVIDIA_API_KEY"))
         setup = next(i for i, line in enumerate(code) if line.strip() == "harness2-setup jb")
+        check_branch = next(i for i, line in enumerate(code) if line.strip() == 'if [ "$MODE" = "check" ]; then')
+        install_check = next(
+            i
+            for i, line in enumerate(code)
+            if line.strip() == 'python "$REPO_ROOT/scripts/harness2_install_check.py"'
+        )
+        gate = next(
+            i for i, line in enumerate(code) if "A non-Gemini JobBench judge requires" in line
+        )
+        judge_export = next(
+            i
+            for i, line in enumerate(code)
+            if line.strip() == 'export HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE"'
+        )
         check = next(i for i, line in enumerate(code) if line.strip() == "harness2-check --bench jb")
         export = next(i for i, line in enumerate(code) if line.strip() == 'export NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"')
+        # setup/install-only check run credential-less; only mode=run, after
+        # the non-Gemini judge gate, exports the judge key for the full
+        # judge-aware upstream check. NVIDIA_API_KEY stays unexported until
+        # after that check.
         self.assertLess(unset, setup)
-        self.assertLess(unset, check)
+        self.assertLess(unset, install_check)
+        self.assertLess(check_branch, install_check)
+        self.assertLess(install_check, gate)
+        self.assertLess(gate, judge_export)
+        self.assertLess(judge_export, check)
         self.assertLess(check, export)
 
     def test_solver_and_judge_stdout_are_redirected_not_teed(self) -> None:
@@ -342,6 +379,7 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
         self.venv = self.upstream / ".venv"
         self.stubs = self.root / "stubs"
         self.marker = self.root / "credential-marker"
+        self.check_marker = self.root / "check-marker"
 
         self.upstream.mkdir(parents=True)
         (self.upstream / ".git").mkdir()
@@ -374,13 +412,47 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
             "fi\n"
             "exit 0\n",
         )
+        # mode=run's judge-aware harness2-check intentionally receives the
+        # judge key (upstream judge=True presence check, no model call), so
+        # only the solver credential under its NVIDIA_API_KEY name is a leak
+        # here. The call itself is recorded to prove run still checks.
         self._write_exec(
             self.stubs / "harness2-check",
             "#!/usr/bin/env bash\n"
-            'if [ -n "${NVIDIA_API_KEY:-}" ] || [ -n "${HARNESS2_JUDGE_API_KEY:-}" ]; then\n'
+            'if [ -n "${FAKE_CHECK_MARKER_FILE:-}" ]; then printf "checked\\n" >> "$FAKE_CHECK_MARKER_FILE"; fi\n'
+            'if [ -n "${NVIDIA_API_KEY:-}" ]; then\n'
             '  printf "leaked\\n" >> "$FAKE_MARKER_FILE"\n'
             "fi\n"
             "exit 0\n",
+        )
+        # Stub for the installed pinned upstream `harness2` package, used by
+        # scripts/harness2_install_check.py in mode=check (found via
+        # PYTHONPATH in tests; in real runs it is pip-installed into the venv).
+        pkg = self.upstream / "harness2"
+        (pkg / "cli").mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "cli" / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "cli" / "_common.py").write_text(
+            "class _Spec:\n"
+            "    name = 'jb'\n"
+            "class _Adapter:\n"
+            "    spec = _Spec()\n"
+            "    def tasks(self):\n"
+            "        return [object()]\n"
+            "def make_adapter(bench, subset, substrate, split_file=None):\n"
+            "    assert bench == 'jb' and substrate == 'oc'\n"
+            "    return _Adapter()\n",
+            encoding="utf-8",
+        )
+        (pkg / "preflight.py").write_text(
+            "import os\n"
+            "def check(adapter, *, judge=False):\n"
+            "    if judge:\n"
+            "        return ['judge=True used in install-only check']\n"
+            "    if os.environ.get('NVIDIA_API_KEY') or os.environ.get('HARNESS2_JUDGE_API_KEY'):\n"
+            "        return ['credential leaked into install-only check']\n"
+            "    return []\n",
+            encoding="utf-8",
         )
         judged = json.dumps(
             [
@@ -427,7 +499,14 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
         path.write_text(content, encoding="utf-8")
         path.chmod(0o755)
 
-    def _run(self, run_id: str, run_rc: int = 0) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self,
+        run_id: str,
+        run_rc: int = 0,
+        mode: str = "run",
+        extra_env: dict[str, str] | None = None,
+        drop: tuple[str, ...] = (),
+    ) -> subprocess.CompletedProcess[str]:
         env = {
             "PATH": f"{self.stubs}{os.pathsep}{os.environ.get('PATH', '')}",
             "HOME": str(self.root),
@@ -437,12 +516,16 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
             "HARNESS2_RUN_ID": run_id,
             "NVIDIA_API_KEY": FAKE_SECRET,
             "FAKE_MARKER_FILE": str(self.marker),
+            "FAKE_CHECK_MARKER_FILE": str(self.check_marker),
             "FAKE_RUN_RC": str(run_rc),
             "FAKE_JUDGE_RC": "0",
             "FAKE_REPORT_RC": "0",
         }
+        for key in drop:
+            env.pop(key, None)
+        env.update(extra_env or {})
         return subprocess.run(
-            ["bash", str(SCRIPT), "run"],
+            ["bash", str(SCRIPT), mode],
             capture_output=True,
             text=True,
             env=env,
@@ -464,12 +547,70 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
         self.assertAlmostEqual(payload["score"], 0.75)
         self.assertTrue((old / "judged.json").is_file())
 
+    def test_setup_mode_passes_without_credentials(self):
+        proc = self._run("setuponly", mode="setup", drop=("NVIDIA_API_KEY",))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("setup complete", proc.stdout)
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.check_marker.exists())
+
+    def test_check_mode_passes_without_credentials_and_skips_judge_check(self):
+        proc = self._run(
+            "checkonly",
+            mode="check",
+            drop=("NVIDIA_API_KEY",),
+            extra_env={"PYTHONPATH": str(self.upstream)},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("install-only", proc.stdout)
+        self.assertIn("check complete (без модельных вызовов и без judge credentials)", proc.stdout)
+        self.assertFalse(self.marker.exists())
+        # Upstream judge-aware harness2-check is a mode=run gate, not check.
+        self.assertFalse(self.check_marker.exists())
+
+    def test_run_mode_without_credentials_fails_at_judge_gate_before_checks(self):
+        proc = self._run("nocreds", drop=("NVIDIA_API_KEY",))
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertIn(
+            "A non-Gemini JobBench judge requires "
+            "HARNESS2_JUDGE_BASE_URL and HARNESS2_JUDGE_API_KEY (mode=run)",
+            proc.stderr,
+        )
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.check_marker.exists())
+        self.assertFalse(
+            (self.lab / "runs" / "nocreds" / "jb" / "sanitized" / "harness2-report.json").exists()
+        )
+
+    def test_install_check_helper_propagates_preflight_errors(self):
+        (self.upstream / "harness2" / "preflight.py").write_text(
+            "def check(adapter, *, judge=False):\n"
+            "    return ['pin mismatch']\n",
+            encoding="utf-8",
+        )
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.root),
+            "PYTHONPATH": str(self.upstream),
+        }
+        proc = subprocess.run(
+            [sys.executable, str(INSTALL_CHECK)],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(ROOT),
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("FAIL: pin mismatch", proc.stdout)
+
     def test_fake_secret_absent_from_stdout_and_sanitized_artifacts(self):
         proc = self._run("successful")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn(FAKE_SECRET, proc.stdout)
         self.assertNotIn(FAKE_SECRET, proc.stderr)
         self.assertFalse(self.marker.exists())
+        # mode=run still performs the full judge-aware upstream check.
+        self.assertTrue(self.check_marker.is_file())
 
         sanitized = self.lab / "runs" / "successful" / "jb" / "sanitized"
         for name in ("solver.log", "judge.log", "report.txt", "harness2-report.json"):
