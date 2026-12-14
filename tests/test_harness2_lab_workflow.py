@@ -1,0 +1,482 @@
+"""Workflow `fah-shell / harness2-lab`: безопасный benchmark и fail-closed artifacts."""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+WF = ROOT / ".github" / "workflows" / "harness2-lab.yml"
+SCRIPT = ROOT / "scripts" / "harness2_lab.sh"
+REPORT = ROOT / "scripts" / "harness2_report.py"
+CI_WF = ROOT / ".github" / "workflows" / "test.yml"
+DEFAULT_LAB_DIR = ROOT / ".harness-state" / "harness2-lab"
+FAKE_SECRET = "nvapi-testsecret-0123456789abcdef"
+
+
+class Harness2LabWorkflowTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.text = WF.read_text(encoding="utf-8")
+        self.doc = yaml.safe_load(self.text)
+        self.on = self.doc.get("on", self.doc.get(True))
+        self.steps = self.doc["jobs"]["lab"]["steps"]
+
+    def _step(self, name: str) -> dict:
+        matches = [step for step in self.steps if step.get("name") == name]
+        self.assertEqual(len(matches), 1, name)
+        return matches[0]
+
+    def test_only_manual_dispatch(self) -> None:
+        self.assertIn("workflow_dispatch", self.on)
+        self.assertNotIn("schedule", self.on)
+        self.assertNotIn("pull_request", self.on)
+        self.assertNotIn("push", self.on)
+
+    def test_run_requires_confirm(self) -> None:
+        self.assertIn("inputs.mode == 'run' && inputs.confirm != 'run-harness2'", self.text)
+        self.assertIn("run-harness2", self.text)
+
+    def test_inputs_not_interpolated_into_run_script(self) -> None:
+        # Вызов скрипта только через $MODE, не через inputs напрямую (CV103).
+        self.assertIn('bash scripts/harness2_lab.sh "$MODE"', self.text)
+        self.assertNotIn('bash scripts/harness2_lab.sh "${{ inputs.mode }}"', self.text)
+
+    def test_nvidia_secret_only_in_model_run_step(self) -> None:
+        secret_steps = [
+            step
+            for step in self.steps
+            if "NVIDIA_API_KEY" in (step.get("env") or {})
+        ]
+        self.assertEqual(len(secret_steps), 1)
+        run_step = secret_steps[0]
+        self.assertIn("inputs.mode == 'run'", run_step.get("if", ""))
+        self.assertEqual(
+            run_step["env"]["NVIDIA_API_KEY"],
+            "${{ secrets.NVIDIA_API_KEY }}",
+        )
+
+        setup_check = self._step("Harness² lab setup/check")
+        self.assertNotIn("NVIDIA_API_KEY", setup_check.get("env") or {})
+        self.assertIn("inputs.mode != 'run'", setup_check.get("if", ""))
+        self.assertNotIn("HARNESS2_JUDGE_API_KEY", setup_check.get("env") or {})
+
+    def test_judge_base_url_and_no_separate_judge_secret(self) -> None:
+        self.assertIn("HARNESS2_JUDGE_BASE_URL: https://integrate.api.nvidia.com/v1", self.text)
+        self.assertNotIn("HARNESS2_JUDGE_API_KEY: ${{ secrets", self.text)
+
+    def test_cache_excludes_results(self) -> None:
+        cache = self._step("Cache Harness² upstream dependencies")
+        self.assertEqual(cache["uses"], "actions/cache@v4")
+        self.assertEqual(cache["with"]["path"], ".harness-state/harness2-lab/upstream")
+        self.assertNotIn("runs", cache["with"]["path"])
+        self.assertIn("hashFiles('scripts/harness2_lab.sh')", cache["with"]["key"])
+
+    def test_upload_contains_only_explicit_sanitized_files(self) -> None:
+        upload = self._step("Upload sanitized lab artifacts")
+        self.assertEqual(upload["uses"], "actions/upload-artifact@v4")
+        paths = [line.strip() for line in upload["with"]["path"].splitlines() if line.strip()]
+        self.assertEqual(len(paths), 4)
+        self.assertTrue(all("/sanitized/" in path for path in paths))
+        self.assertTrue(all(path.endswith(("/solver.log", "/judge.log", "/report.txt", "/harness2-report.json")) for path in paths))
+        self.assertNotIn(".raw", upload["with"]["path"])
+        self.assertNotIn(".staging", upload["with"]["path"])
+        self.assertNotIn("/jb/\n", upload["with"]["path"])
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+
+    def test_script_modes_and_commit_pinned(self) -> None:
+        script = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("6868817518876de8fd170c6a8354daca273b6191", script)
+        for mode in ("setup", "check", "run"):
+            self.assertIn(mode, script)
+        self.assertIn("NVIDIA_API_KEY is required for run", script)
+
+    def test_max_tasks_contract_is_identical(self) -> None:
+        self.assertIn("description: \"Сколько задач домена: строго integer 1..3\"", self.text)
+        self.assertIn("HARNESS2_MAX_TASKS must be an integer in 1..3", SCRIPT.read_text(encoding="utf-8"))
+
+
+class Harness2LabDurablePathTest(unittest.TestCase):
+    """Durable lab: source кэшируется, результаты изолированы по run-id."""
+
+    def setUp(self) -> None:
+        self.script = SCRIPT.read_text(encoding="utf-8")
+        self.workflow = WF.read_text(encoding="utf-8")
+
+    def _paths(
+        self,
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+    ) -> dict[str, str]:
+        environ = dict(os.environ)
+        environ.pop("HARNESS2_LAB_DIR", None)
+        environ.pop("HARNESS2_RUN_ID", None)
+        environ.update(env or {})
+        proc = subprocess.run(
+            ["bash", str(SCRIPT), "path"],
+            capture_output=True,
+            text=True,
+            env=environ,
+            cwd=cwd or str(ROOT),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out: dict[str, str] = {}
+        for line in proc.stdout.splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                out[key] = value
+        return out
+
+    def test_default_lab_dir_is_durable_state_dir(self) -> None:
+        paths = self._paths()
+        self.assertEqual(paths["LAB_DIR"], str(DEFAULT_LAB_DIR))
+        self.assertEqual(paths["UPSTREAM_DIR"], str(DEFAULT_LAB_DIR / "upstream"))
+
+    def test_default_run_id_is_unique_and_results_are_isolated(self) -> None:
+        paths = self._paths()
+        run_id = paths["RUN_ID"]
+        self.assertTrue(run_id.startswith("local-"))
+        self.assertEqual(paths["RUNS_BASE"], str(DEFAULT_LAB_DIR / "runs" / run_id))
+        self.assertEqual(paths["RUNS_DIR"], str(DEFAULT_LAB_DIR / "runs" / run_id / "jb"))
+        self.assertEqual(
+            paths["SANITIZED_DIR"],
+            str(DEFAULT_LAB_DIR / "runs" / run_id / "jb" / "sanitized"),
+        )
+
+    def test_default_lab_dir_independent_of_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._paths(cwd=tmp)
+        self.assertEqual(paths["LAB_DIR"], str(DEFAULT_LAB_DIR))
+
+    def test_env_override_absolute_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lab = str(Path(tmp) / "lab")
+            paths = self._paths(env={"HARNESS2_LAB_DIR": lab})
+            self.assertEqual(paths["LAB_DIR"], lab)
+            self.assertEqual(paths["UPSTREAM_DIR"], str(Path(lab) / "upstream"))
+
+    def test_env_override_relative_resolves_against_repo_root(self) -> None:
+        paths = self._paths(env={"HARNESS2_LAB_DIR": "custom/lab"})
+        self.assertEqual(paths["LAB_DIR"], str(ROOT / "custom" / "lab"))
+
+    def test_safe_run_id_override(self) -> None:
+        paths = self._paths(env={"HARNESS2_RUN_ID": "123-2"})
+        self.assertEqual(paths["RUN_ID"], "123-2")
+        self.assertEqual(paths["RUNS_BASE"], str(DEFAULT_LAB_DIR / "runs" / "123-2"))
+
+    def test_unsafe_run_id_override_is_rejected(self) -> None:
+        for run_id in ("../escape", "a/b", "..", "bad id", ""):
+            with self.subTest(run_id=run_id):
+                environ = dict(os.environ)
+                environ["HARNESS2_RUN_ID"] = run_id
+                proc = subprocess.run(
+                    ["bash", str(SCRIPT), "path"],
+                    capture_output=True,
+                    text=True,
+                    env=environ,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn("RUNS_BASE=", proc.stdout)
+
+    def test_max_tasks_accepts_only_integer_one_to_three(self) -> None:
+        for value in ("1", "2", "3"):
+            with self.subTest(value=value):
+                paths = self._paths(env={"HARNESS2_MAX_TASKS": value})
+                self.assertEqual(paths["RUN_ID"], paths["RUN_ID"])
+        for value in ("0", "4", "-1", "1.5", "two", "", "01x"):
+            with self.subTest(value=value):
+                environ = dict(os.environ)
+                environ["HARNESS2_MAX_TASKS"] = value
+                proc = subprocess.run(
+                    ["bash", str(SCRIPT), "path"],
+                    capture_output=True,
+                    text=True,
+                    env=environ,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("integer in 1..3", proc.stderr)
+
+    def test_no_ephemeral_paths(self) -> None:
+        # /tmp может упоминаться только в комментарии-контракте, но не в путях.
+        self.assertNotIn("/tmp/opencode", self.script)
+        self.assertNotIn("/tmp/opencode", self.workflow)
+        for text in (self.script, self.workflow):
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("#"):
+                    continue
+                self.assertNotRegex(stripped, r"[\"']?/tmp(/|[\"'\s]|$)")
+
+    def test_lab_dir_resolved_absolute_before_cd(self) -> None:
+        code = [line for line in self.script.splitlines() if not line.strip().startswith("#")]
+        resolve = next(i for i, line in enumerate(code) if 'LAB_DIR="$REPO_ROOT/$LAB_DIR"' in line)
+        cd = next(i for i, line in enumerate(code) if line.strip() == 'cd "$UPSTREAM_DIR"')
+        self.assertLess(resolve, cd)
+
+    def test_report_scans_only_current_run_root(self) -> None:
+        self.assertIn('RUNS_BASE="$LAB_DIR/runs/$RUN_ID"', self.script)
+        self.assertIn('RUNS_DIR="$RUNS_BASE/jb"', self.script)
+        self.assertIn('export HARNESS2_RUNS_DIR="$RUNS_BASE"', self.script)
+        self.assertIn('--root "$RUNS_DIR"', self.script)
+        self.assertIn('--out "$RAW_DIR/harness2-report.json"', self.script)
+        self.assertIn('$SANITIZED_DIR/harness2-report.json', self.script)
+
+    def test_script_documents_durable_contract(self) -> None:
+        self.assertIn("DURABLE LAB", self.script)
+        self.assertIn("HARNESS2_LAB_DIR", self.script)
+        self.assertIn("HARNESS2_RUN_ID", self.script)
+        self.assertIn(".harness-state/harness2-lab", self.script)
+
+    def test_history_is_not_deleted(self) -> None:
+        # Единственное удаление — временный private .raw текущего run.
+        self.assertIn("trap 'rm -rf -- \"$RAW_DIR\"' EXIT", self.script)
+        self.assertNotIn("rm -rf -- \"$RUNS_BASE\"", self.script)
+        self.assertNotIn("rm -rf -- \"$RUNS_DIR\"", self.script)
+
+    def test_workflow_uses_durable_lab_dir_and_current_report(self) -> None:
+        self.assertIn("HARNESS2_LAB_DIR: .harness-state/harness2-lab", self.workflow)
+        self.assertIn("HARNESS2_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}", self.workflow)
+        self.assertIn("runs/${{ github.run_id }}-${{ github.run_attempt }}/jb/sanitized/harness2-report.json", self.workflow)
+
+    def test_state_dir_ignored_by_git(self) -> None:
+        ignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn(".harness-state/", ignore)
+
+
+class Harness2LabRedactionBoundaryTest(unittest.TestCase):
+    """Raw model output не попадает ни в stdout, ни в upload paths."""
+
+    def test_model_secret_is_removed_before_setup_and_check(self) -> None:
+        code = [
+            line
+            for line in SCRIPT.read_text(encoding="utf-8").splitlines()
+            if not line.strip().startswith("#")
+        ]
+        unset = next(i for i, line in enumerate(code) if line.strip().startswith("unset NVIDIA_API_KEY"))
+        setup = next(i for i, line in enumerate(code) if line.strip() == "harness2-setup jb")
+        check = next(i for i, line in enumerate(code) if line.strip() == "harness2-check --bench jb")
+        export = next(i for i, line in enumerate(code) if line.strip() == 'export NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"')
+        self.assertLess(unset, setup)
+        self.assertLess(unset, check)
+        self.assertLess(check, export)
+
+    def test_solver_and_judge_stdout_are_redirected_not_teed(self) -> None:
+        script = SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("| tee", script)
+        self.assertIn('> "$RAW_DIR/solver.raw.log" 2>&1', script)
+        self.assertIn('> "$RAW_DIR/judge.raw.log" 2>&1', script)
+        self.assertIn('> "$RAW_DIR/report.raw.txt" 2>&1', script)
+        self.assertIn('sanitize_copy "$RAW_DIR/solver.raw.log" "$SANITIZED_DIR/solver.log"', script)
+        self.assertIn('sanitize_copy "$RAW_DIR/judge.raw.log" "$SANITIZED_DIR/judge.log"', script)
+        self.assertIn('sanitize_copy "$RAW_DIR/report.raw.txt" "$SANITIZED_DIR/report.txt"', script)
+        self.assertIn('sanitize_copy "$RAW_DIR/harness2-report.json" "$SANITIZED_DIR/harness2-report.json"', script)
+        self.assertIn('staged="${dst}.staging"', script)
+        self.assertIn('mv -f -- "$staged" "$dst"', script)
+
+    def test_fake_secret_absent_from_redaction_stdout_and_sanitized_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": os.environ.get("HOME", str(root)),
+                "HARNESS2_JUDGE_API_KEY": FAKE_SECRET,
+            }
+            for name in ("solver.log", "judge.log", "report.txt", "harness2-report.json"):
+                path = root / name
+                path.write_text(f"raw value={FAKE_SECRET}\n", encoding="utf-8")
+                proc = subprocess.run(
+                    [sys.executable, str(REPORT), "--redact-file", str(path)],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn(FAKE_SECRET, proc.stdout)
+                self.assertNotIn(FAKE_SECRET, proc.stderr)
+                self.assertNotIn(FAKE_SECRET, path.read_text(encoding="utf-8"))
+
+    def test_upload_manifest_has_no_raw_or_broad_runs_tree(self) -> None:
+        text = WF.read_text(encoding="utf-8")
+        upload = text.split("Upload sanitized lab artifacts", 1)[1].split("Job summary", 1)[0]
+        self.assertNotIn(".raw", upload)
+        self.assertNotIn(".staging", upload)
+        self.assertNotIn("runs/${{ github.run_id }}-${{ github.run_attempt }}/jb/\n", upload)
+        self.assertIn("sanitized/solver.log", upload)
+        self.assertIn("sanitized/judge.log", upload)
+        self.assertIn("sanitized/report.txt", upload)
+        self.assertIn("sanitized/harness2-report.json", upload)
+
+
+class NativeCiWorkflowTest(unittest.TestCase):
+    """PR/main CI остаётся полностью no-model и без secrets."""
+
+    def test_native_test_ci_has_no_model_secret(self) -> None:
+        text = CI_WF.read_text(encoding="utf-8")
+        doc = yaml.safe_load(text)
+        on = doc.get("on", doc.get(True))
+        self.assertIn("pull_request", on)
+        self.assertIn("push", on)
+        self.assertEqual(doc["permissions"]["contents"], "read")
+        self.assertNotIn("secrets.", text)
+        self.assertNotIn("NVIDIA_API_KEY", text)
+        self.assertNotIn("HARNESS2_JUDGE_API_KEY", text)
+        self.assertIn("python -m unittest discover -s tests -v", text)
+        self.assertIn("bash -n scripts/harness2_lab.sh", text)
+        self.assertIn("bash scripts/harness2_lab.sh path", text)
+
+
+class Harness2LabShellIntegrationTest(unittest.TestCase):
+    """Динамический shell-контур без сети: rc-gate и redaction boundary."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.lab = self.root / "lab"
+        self.upstream = self.lab / "upstream"
+        self.venv = self.upstream / ".venv"
+        self.stubs = self.root / "stubs"
+        self.marker = self.root / "credential-marker"
+
+        self.upstream.mkdir(parents=True)
+        (self.upstream / ".git").mkdir()
+        (self.venv / "bin").mkdir(parents=True)
+        self.stubs.mkdir()
+
+        activate = self.venv / "bin" / "activate"
+        activate.write_text(
+            "export VIRTUAL_ENV=" + shlex.quote(str(self.venv)) + "\n"
+            'export PATH="$VIRTUAL_ENV/bin:$PATH"\n',
+            encoding="utf-8",
+        )
+        wrapper = self.venv / "bin" / "python"
+        wrapper.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [ "${1:-}" = "-m" ] && [ "${2:-}" = "pip" ]; then exit 0; fi\n'
+            f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        (self.venv / "bin" / "python3").write_text(wrapper.read_text(encoding="utf-8"), encoding="utf-8")
+        (self.venv / "bin" / "python3").chmod(0o755)
+
+        self._write_exec(self.stubs / "git", "#!/usr/bin/env bash\nexit 0\n")
+        self._write_exec(
+            self.stubs / "harness2-setup",
+            "#!/usr/bin/env bash\n"
+            'if [ -n "${NVIDIA_API_KEY:-}" ] || [ -n "${HARNESS2_JUDGE_API_KEY:-}" ]; then\n'
+            '  printf "leaked\\n" >> "$FAKE_MARKER_FILE"\n'
+            "fi\n"
+            "exit 0\n",
+        )
+        self._write_exec(
+            self.stubs / "harness2-check",
+            "#!/usr/bin/env bash\n"
+            'if [ -n "${NVIDIA_API_KEY:-}" ] || [ -n "${HARNESS2_JUDGE_API_KEY:-}" ]; then\n'
+            '  printf "leaked\\n" >> "$FAKE_MARKER_FILE"\n'
+            "fi\n"
+            "exit 0\n",
+        )
+        judged = json.dumps(
+            [
+                {
+                    "task_id": "bookkeeping/task1",
+                    "mode": "agg",
+                    "k": 1,
+                    "label": "final1",
+                    "run_id": "current-run",
+                    "n_passed": 3,
+                    "n_criteria": 4,
+                    "all_pass": False,
+                    "raw": {},
+                    "error": "",
+                }
+            ]
+        )
+        self._write_exec(
+            self.stubs / "harness2",
+            "#!/usr/bin/env bash\n"
+            f"printf '%s\\n' {shlex.quote(FAKE_SECRET)}\n"
+            'mkdir -p "$HARNESS2_RUNS_DIR/jb/adapt/current"\n'
+            f"printf '%s\\n' {shlex.quote(judged)} > \"$HARNESS2_RUNS_DIR/jb/adapt/current/judged.json\"\n"
+            'exit "${FAKE_RUN_RC:-0}"\n',
+        )
+        self._write_exec(
+            self.stubs / "harness2-judge",
+            "#!/usr/bin/env bash\n"
+            f"printf '%s\\n' {shlex.quote(FAKE_SECRET)}\n"
+            'exit "${FAKE_JUDGE_RC:-0}"\n',
+        )
+        self._write_exec(
+            self.stubs / "harness2-report",
+            "#!/usr/bin/env bash\n"
+            f"printf '%s\\n' {shlex.quote(FAKE_SECRET)}\n"
+            'exit "${FAKE_REPORT_RC:-0}"\n',
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _write_exec(path: Path, content: str) -> None:
+        path.write_text(content, encoding="utf-8")
+        path.chmod(0o755)
+
+    def _run(self, run_id: str, run_rc: int = 0) -> subprocess.CompletedProcess[str]:
+        env = {
+            "PATH": f"{self.stubs}{os.pathsep}{os.environ.get('PATH', '')}",
+            "HOME": str(self.root),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "HARNESS2_LAB_DIR": str(self.lab),
+            "HARNESS2_RUN_ID": run_id,
+            "NVIDIA_API_KEY": FAKE_SECRET,
+            "FAKE_MARKER_FILE": str(self.marker),
+            "FAKE_RUN_RC": str(run_rc),
+            "FAKE_JUDGE_RC": "0",
+            "FAKE_REPORT_RC": "0",
+        }
+        return subprocess.run(
+            ["bash", str(SCRIPT), "run"],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(ROOT),
+        )
+
+    def test_old_cached_score_plus_current_nonzero_rc_exits_nonzero(self):
+        old = self.lab / "runs" / "old" / "jb" / "adapt" / "old"
+        old.mkdir(parents=True)
+        old_score = [{"n_passed": 3, "n_criteria": 4, "error": ""}]
+        (old / "judged.json").write_text(json.dumps(old_score), encoding="utf-8")
+
+        proc = self._run("current", run_rc=7)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["status"], "error")
+        self.assertEqual(payload["reason"], "command_failed")
+        self.assertEqual(payload["graded"], 1)
+        self.assertAlmostEqual(payload["score"], 0.75)
+        self.assertTrue((old / "judged.json").is_file())
+
+    def test_fake_secret_absent_from_stdout_and_sanitized_artifacts(self):
+        proc = self._run("successful")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn(FAKE_SECRET, proc.stdout)
+        self.assertNotIn(FAKE_SECRET, proc.stderr)
+        self.assertFalse(self.marker.exists())
+
+        sanitized = self.lab / "runs" / "successful" / "jb" / "sanitized"
+        for name in ("solver.log", "judge.log", "report.txt", "harness2-report.json"):
+            path = sanitized / name
+            self.assertTrue(path.is_file(), path)
+            self.assertNotIn(FAKE_SECRET, path.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()
