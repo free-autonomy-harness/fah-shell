@@ -1,0 +1,166 @@
+name: fah-shell / memory-facts
+
+# Stage B (manual): facts-only выжимка прогона work/agent по run_id.
+# По умолчанию модель не вызывается; запись в отслеживаемые пути не
+# выполняется. Артефакты загрузки — только redacted facts/report
+# из каталога memory-stage-out/ в workspace runner'а.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "work/agent run id (число)"
+        required: true
+        type: string
+      work_repo:
+        description: "owner/repo, где лежит run и artifact harness-output"
+        required: true
+        type: string
+        default: free-autonomy-harness/harness-work
+      use_model:
+        description: "Явный opt-in: отдельный шаг с моделью (draft только в runner)"
+        required: false
+        type: boolean
+        default: false
+      model:
+        description: "Модель для opt-in шага (только при use_model=true)"
+        required: false
+        type: string
+        default: minimaxai/minimax-m3.1-flash
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fah-shell-memory-facts
+  cancel-in-progress: false
+
+jobs:
+  facts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MEMORY_STAGE_OUT: memory-stage-out
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate inputs
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          WORK_REPO: ${{ inputs.work_repo }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          USE_MODEL: ${{ inputs.use_model }}
+          MODEL_NAME: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::run_id must be a numeric run id" >&2
+            exit 1
+          fi
+          if ! [[ "$WORK_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
+             || [[ "$WORK_REPO" == *".."* ]]; then
+            echo "::error::work_repo must be owner/repo" >&2
+            exit 1
+          fi
+          if [[ "$WORK_REPO" != "$REPO_OWNER/"* ]]; then
+            echo "::error::work_repo owner must match repository owner" >&2
+            exit 1
+          fi
+          if [ "$USE_MODEL" = "true" ] \
+             && ! [[ "$MODEL_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_./-]*$ ]]; then
+            echo "::error::model must be a non-empty safe name when use_model=true" >&2
+            exit 1
+          fi
+
+      - name: Resolve work repo name
+        id: work
+        env:
+          WORK_REPO: ${{ inputs.work_repo }}
+        run: echo "name=${WORK_REPO##*/}" >> "$GITHUB_OUTPUT"
+
+      # Read-only App token: только Actions read по work-репо
+      # (существующий pattern core/lessons facts-пути). Write-прав не
+      # запрашивается; без APP_ID/APP_PRIVATE_KEY шаг упадёт fail-closed.
+      - name: Work read token
+        id: work-read
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.work.outputs.name }}
+          permission-actions: read
+
+      - name: Facts from run (no model)
+        env:
+          GH_TOKEN: ${{ steps.work-read.outputs.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          WORK_REPO: ${{ inputs.work_repo }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$MEMORY_STAGE_OUT"
+          python3 scripts/extract_lesson.py \
+            --run-id "$RUN_ID" \
+            --work-repo "$WORK_REPO" \
+            --facts-out "$MEMORY_STAGE_OUT/facts.json" \
+            > "$MEMORY_STAGE_OUT/report.json.tmp"
+          mv -f "$MEMORY_STAGE_OUT/report.json.tmp" "$MEMORY_STAGE_OUT/report.json"
+
+      # Отдельный opt-in шаг: ключ виден только здесь; без ключа —
+      # fail-closed до вызова CLI и модели.
+      - name: Extract lesson draft (model opt-in)
+        if: ${{ inputs.use_model }}
+        env:
+          GH_TOKEN: ${{ steps.work-read.outputs.token }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          RUN_ID: ${{ inputs.run_id }}
+          WORK_REPO: ${{ inputs.work_repo }}
+          MODEL_NAME: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NVIDIA_API_KEY:-}" ]; then
+            echo "::error::use_model=true requires NVIDIA_API_KEY secret" >&2
+            exit 1
+          fi
+          mkdir -p "$MEMORY_STAGE_OUT"
+          python3 scripts/extract_lesson.py \
+            --run-id "$RUN_ID" \
+            --work-repo "$WORK_REPO" \
+            --facts-out "$MEMORY_STAGE_OUT/facts.json" \
+            --out "$MEMORY_STAGE_OUT/draft.json" \
+            --quarantine "$MEMORY_STAGE_OUT/quarantine" \
+            --model "$MODEL_NAME" \
+            > "$MEMORY_STAGE_OUT/model-report.json.tmp"
+          mv -f "$MEMORY_STAGE_OUT/model-report.json.tmp" "$MEMORY_STAGE_OUT/model-report.json"
+
+      - name: Job summary
+        if: ${{ always() }}
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          WORK_REPO: ${{ inputs.work_repo }}
+          USE_MODEL: ${{ inputs.use_model }}
+        run: |
+          {
+            echo "## fah-shell / memory-facts (stage B)"
+            echo "- run_id: $RUN_ID"
+            echo "- work_repo: $WORK_REPO"
+            echo "- use_model: $USE_MODEL"
+            echo "- mode: facts-only by default; model only as separate opt-in step"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload redacted facts/report artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: memory-facts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            memory-stage-out/facts.json
+            memory-stage-out/report.json
+            memory-stage-out/model-report.json
+          if-no-files-found: warn
+          retention-days: 30
