@@ -304,6 +304,55 @@ class OfflineModeTest(LabFixture):
         self.assertIn("FAIL: pin mismatch", proc.stdout)
         self.assertIn("install check failed", proc.stderr)
 
+    def test_offline_verify_supplies_model_defaults_to_preflight(self):
+        # Pinned preflight вызывает config.validate_models(judge=False),
+        # которому нужен HARNESS2_SOLVER_MODEL: тёплый снапшот не должен
+        # падать rc5 без модельного env (README обещает verify-only setup).
+        self.warm_snapshot()
+        (self.upstream / "harness2" / "preflight.py").write_text(
+            "import os\n"
+            "def check(adapter, *, judge=False):\n"
+            "    errors = []\n"
+            "    solver = os.environ.get('HARNESS2_SOLVER_MODEL', '')\n"
+            "    improver = os.environ.get('HARNESS2_IMPROVER_MODEL', solver)\n"
+            "    if not solver:\n"
+            "        errors.append('HARNESS2_SOLVER_MODEL is required by executor rollouts')\n"
+            "    if '/' not in solver or '/' not in improver:\n"
+            "        errors.append('models must use provider/model syntax')\n"
+            "    if errors:\n"
+            "        return errors\n"
+            "    if solver != 'nvidia/z-ai/glm-5.3-flash' or improver != solver:\n"
+            "        return ['unexpected model defaults']\n"
+            "    return []\n",
+            encoding="utf-8",
+        )
+        for mode in ("setup", "check"):
+            with self.subTest(mode=mode):
+                proc = self.run_script(mode, {"HARNESS2_OFFLINE": "1"})
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_offline_verify_keeps_explicit_model_env(self):
+        self.warm_snapshot()
+        (self.upstream / "harness2" / "preflight.py").write_text(
+            "import os\n"
+            "def check(adapter, *, judge=False):\n"
+            "    if os.environ.get('HARNESS2_SOLVER_MODEL') != 'custom/solver':\n"
+            "        return ['solver env was overridden']\n"
+            "    if os.environ.get('HARNESS2_IMPROVER_MODEL') != 'custom/improver':\n"
+            "        return ['improver env was overridden']\n"
+            "    return []\n",
+            encoding="utf-8",
+        )
+        proc = self.run_script(
+            "setup",
+            {
+                "HARNESS2_OFFLINE": "1",
+                "HARNESS2_SOLVER_MODEL": "custom/solver",
+                "HARNESS2_IMPROVER_MODEL": "custom/improver",
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
     def test_offline_strictly_zero_or_one(self):
         self.warm_snapshot()
         for value in ("true", "yes", "2", "-1", "offline"):
@@ -448,6 +497,28 @@ class SeedAndManifestTest(LabFixture):
         proc = self._run()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIsNone(json.loads(self.manifest_path().read_text())["dataset_revision"])
+
+    def test_manifest_with_non_object_dataset_record_has_null_revision(self):
+        record = (
+            self.upstream / "dependencies" / "job-bench-eval" / "dataset" / "main"
+            / ".harness2-download.json"
+        )
+        record.write_text("[]", encoding="utf-8")
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIsNone(json.loads(self.manifest_path().read_text())["dataset_revision"])
+
+    def test_judge_host_strips_userinfo_and_query(self):
+        proc = self._run(
+            {
+                "HARNESS2_JUDGE_BASE_URL": (
+                    "https://user:pass@judge.example.com:8443/v1?token=secret"
+                )
+            }
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(self.manifest_path().read_text(encoding="utf-8"))
+        self.assertEqual(data["judge_base_url_host"], "judge.example.com:8443")
 
 
 class DemoModeTest(LabFixture):

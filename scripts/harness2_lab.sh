@@ -141,10 +141,13 @@ MANIFEST="$RUNS_BASE/lab-manifest.json"
 
 # ------------------------------------------------------------------ helpers
 url_host() {
-  # Только host[:port]: полный URL (с путём/query) в манифест не попадает.
+  # Только host[:port]: userinfo, путь и query в манифест не попадают.
   local url="$1"
   url="${url#*://}"
   url="${url%%/*}"
+  url="${url%%\?*}"
+  url="${url%%#*}"
+  url="${url##*@}"
   printf '%s\n' "$url"
 }
 
@@ -155,8 +158,9 @@ import json, sys
 
 try:
     with open(sys.argv[1], encoding="utf-8") as fh:
-        value = json.load(fh).get("revision")
-except (OSError, ValueError):
+        payload = json.load(fh)
+    value = payload.get("revision") if isinstance(payload, dict) else None
+except (OSError, ValueError, AttributeError):
     value = None
 print(value if isinstance(value, str) else "")
 PY
@@ -196,6 +200,18 @@ offline_not_ready() {
   exit 5
 }
 
+apply_model_defaults() {
+  # Те же defaults, что использует online-ветка. Нужны ДО любого upstream
+  # preflight: pinned preflight вызывает config.validate_models даже с
+  # judge=False, а тот требует HARNESS2_SOLVER_MODEL.
+  : "${HARNESS2_SOLVER_MODEL:=nvidia/z-ai/glm-5.3-flash}"
+  : "${HARNESS2_IMPROVER_MODEL:=$HARNESS2_SOLVER_MODEL}"
+  : "${HARNESS2_JUDGE_BASE_URL:=https://integrate.api.nvidia.com/v1}"
+  : "${HARNESS2_JUDGE_MODEL:=z-ai/glm-5.3-flash}"
+  export HARNESS2_SOLVER_MODEL HARNESS2_IMPROVER_MODEL
+  export HARNESS2_JUDGE_BASE_URL HARNESS2_JUDGE_MODEL
+}
+
 verify_offline_snapshot() {
   # Только локальные проверки: ничего не клонирует, не качает и не ставит.
   local mode="$1"
@@ -223,6 +239,8 @@ verify_offline_snapshot() {
     export PATH="$UPSTREAM_DIR/.venv/bin:$PATH"
   fi
   if [ "$mode" != "demo" ]; then
+    # Offline verify не должен зависеть от внешнего модельного env.
+    apply_model_defaults
     if ! "$venv_python" "$REPO_ROOT/scripts/harness2_install_check.py"; then
       offline_not_ready "install check failed"
     fi
@@ -395,12 +413,7 @@ if [ "$MODE" = "demo" ]; then
   run_demo
 fi
 
-: "${HARNESS2_SOLVER_MODEL:=nvidia/z-ai/glm-5.3-flash}"
-: "${HARNESS2_IMPROVER_MODEL:=$HARNESS2_SOLVER_MODEL}"
-: "${HARNESS2_JUDGE_BASE_URL:=https://integrate.api.nvidia.com/v1}"
-: "${HARNESS2_JUDGE_MODEL:=z-ai/glm-5.3-flash}"
-export HARNESS2_SOLVER_MODEL HARNESS2_IMPROVER_MODEL
-export HARNESS2_JUDGE_BASE_URL HARNESS2_JUDGE_MODEL
+apply_model_defaults
 
 if [ "$MODE" = "check" ]; then
   # Upstream `harness2-check` всегда вызывает preflight с judge=True
