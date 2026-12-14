@@ -21,6 +21,8 @@ Python/bash-оболочка рекурсии и анализа вокруг Fre
 - `scripts/shell_support.py` — минимальные redaction/GitHub/zip-хелперы для
   memory-инструментов (реэкспорт из `ab_support`, без дублирования);
 - `.github/workflows/harness2-lab.yml` — ручной setup/check/run;
+- `.github/workflows/memory-facts.yml` — ручной stage B: facts-only выжимка
+  прогона по `run_id`/`work_repo` (модель — только отдельный opt-in шаг);
 - `tests/` — offline unit tests и проверки durable-путей/workflow.
 
 Отдельный аддитивный этап #231: MetaEvo/publishing-memory добавлен в этот
@@ -186,5 +188,29 @@ python3 scripts/publish_lessons.py facts --run-id 12345 --work-repo owner/repo \
   с TTL/outcomes/supersedes-фильтрами; уроки помечены как untrusted data;
 - на publish-пути обязателен `evidence_contrast` (P-H2.4); retrieval старых
   уроков без этого поля не ломается;
-- в репозитории нет workflow/seed для этой цепочки: запуск — только вручную
-  доверенным процессом.
+- workflow/seed для публикации снапшота в этой цепочке нет; единственный
+  workflow этапа памяти — ручной `fah-shell / memory-facts` (stage B, ниже).
+
+### Stage B: manual facts workflow
+
+`.github/workflows/memory-facts.yml` — только `workflow_dispatch`, это не
+публикация и не seed:
+
+- inputs: `run_id` (число), `work_repo` (по умолчанию
+  `free-autonomy-harness/harness-work`), `use_model=false` по умолчанию,
+  `model` (по умолчанию `minimaxai/minimax-m3.1-flash`); все inputs идут в
+  шаги только через `env`, валидация — fail-closed до любого API-вызова;
+- обычный путь — facts-only: `extract_lesson.py` без `--model`, модель не
+  вызывается и `NVIDIA_API_KEY` шагу не виден; `permissions: contents: read`,
+  checkout без persisted credentials, запись в отслеживаемые пути не делается;
+- доступ к артефакту `harness-output` чужого репо — read-only App token
+  существующего pattern (`actions/create-github-app-token@v2`,
+  `permission-actions: read`, как в facts-пути `core/lessons`): новые secret-
+  имена не вводятся, без `APP_ID`/`APP_PRIVATE_KEY` шаг упадёт fail-closed;
+- явный opt-in (`use_model=true`) — отдельный шаг: только там виден
+  `NVIDIA_API_KEY` (существующий secret harness2-lab), и без него шаг падает
+  до вызова CLI/модели; draft и карантин остаются в `memory-stage-out/`
+  runner'а и в artifacts не загружаются;
+- в artifacts (`actions/upload-artifact`, 30 дней) попадают только redacted
+  `facts.json`, `report.json` и `model-report.json` из `memory-stage-out/` —
+  без сырого артефакта прогона, без draft и без карантина.
