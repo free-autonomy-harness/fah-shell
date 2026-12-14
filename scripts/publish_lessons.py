@@ -2,7 +2,8 @@
 
 Перенос из harness-core (`core/scripts/publish_lessons.py`) в fah-shell.
 Агент сюда доступа не имеет: скрипт запускается только доверенным workflow
-(`workflow_dispatch`) от доверенного токена. Разделение ролей:
+`fah-shell/memory-publish` (`workflow_dispatch`) от доверенного токена.
+Разделение ролей:
 
 - тексты уроков курирует оператор в `memory/draft.json`;
   помогающий материал для кураторства даёт subcommand `facts` — детерминированная
@@ -172,7 +173,7 @@ def quarantine(
     """Невалидные уроки — в memory/quarantine/<id>.json, не в снапшот.
 
     Содержимое (lesson + error) проходит redact перед записью: карантинный
-    каталог уезжает в artifact lessons.yml на 30 дней, сырой черновик там
+    каталог уезжает в artifact memory-publish на 30 дней, сырой черновик там
     хранить нельзя. Валидация при этом не меняется — меняется только то,
     что попадает на диск.
     """
@@ -211,7 +212,7 @@ def render_experience(lessons: list[dict[str, Any]]) -> str:
     lines = [
         "# EXPERIENCE.md — индекс опубликованных уроков",
         "",
-        "Регенерируется автоматически доверенным процессом `core / lessons` (publish)",
+        "Регенерируется автоматически доверенным процессом `fah-shell / memory-publish` (workflow `fah-shell/memory-publish`, publish)",
         "рядом со снапшотом `published.json`. Не редактировать вручную:",
         "изменения перезапишутся при следующей публикации.",
         "",

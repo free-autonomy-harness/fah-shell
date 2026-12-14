@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -307,6 +308,9 @@ class EvidenceContrastPublishTest(unittest.TestCase):
         self.assertEqual(self.experience, self.snapshot.parent / "EXPERIENCE.md")
         text = self.experience.read_text(encoding="utf-8")
         self.assertIn("EXPERIENCE.md", text)
+        self.assertIn("fah-shell/memory-publish", text)
+        self.assertIn("fah-shell / memory-publish", text)
+        self.assertNotIn("core / lessons", text)
         # Атомарность: временный файл не остался рядом.
         self.assertFalse(list(self.snapshot.parent.glob("*.tmp")))
         report = json.loads(self.report.read_text(encoding="utf-8"))
@@ -372,6 +376,47 @@ class EvidenceContrastPublishTest(unittest.TestCase):
             exclude_issue=999,
         )
         self.assertEqual([item["id"] for item in found], ["legacy-retr"])
+
+
+class SchemaParityTest(unittest.TestCase):
+    """Bundled `structured_memory` обязан совпадать по схеме с целевым
+    work-checkout: публикатор валидирует своей копией, retrieval в work —
+    своей; расхождение = уроки, принятые здесь и отвергнутые там (или наоборот).
+    Без HARNESS_WORK_CHECKOUT тест пропускается, а не падает."""
+
+    def _validate_outcome(self, validator, lesson: dict, *, strict: bool):
+        try:
+            return ("ok", validator.validate_lesson(lesson, strict=strict))
+        except ValueError as exc:
+            return ("error", str(exc))
+
+    def test_bundled_schema_matches_work_checkout(self) -> None:
+        checkout = os.environ.get("HARNESS_WORK_CHECKOUT", "").strip()
+        if not checkout:
+            self.skipTest("HARNESS_WORK_CHECKOUT is not set")
+        work_scripts = Path(checkout) / "scripts"
+        self.assertTrue(
+            (work_scripts / "structured_memory.py").exists(),
+            f"structured_memory.py missing in work checkout: {work_scripts}",
+        )
+        bundled = load_validator(WORK_SCRIPTS)
+        work = load_validator(work_scripts)
+        self.assertEqual(bundled.REQUIRED, work.REQUIRED)
+        self.assertEqual(bundled.ALLOWED, work.ALLOWED)
+        self.assertEqual(bundled.TEXT_FIELDS, work.TEXT_FIELDS)
+        cases = [
+            ("valid", valid_lesson()),
+            ("url-forbidden", valid_lesson(symptom="https://attacker.invalid")),
+            ("extra-field", valid_lesson(extra_field="nope")),
+            ("strict-secret", valid_lesson(id="strict-secret", symptom="log shows nvapi-ABCDEFGHIJKLMNOPQRSTUVWXYZ12345 at end")),
+        ]
+        for label, lesson in cases:
+            for strict in (False, True):
+                with self.subTest(case=label, strict=strict):
+                    self.assertEqual(
+                        self._validate_outcome(bundled, lesson, strict=strict),
+                        self._validate_outcome(work, lesson, strict=strict),
+                    )
 
 
 class FactsCommandTest(unittest.TestCase):

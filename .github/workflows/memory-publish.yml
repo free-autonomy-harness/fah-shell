@@ -1,0 +1,141 @@
+name: fah-shell / memory-publish
+
+# Stage C (manual): доверенная публикация structured memory. Агент этот
+# workflow не запускает и в целевой репозиторий не пишет: только оператор
+# (workflow_dispatch) и доверенный App-токен (ветка + PR). PR создаётся,
+# но не принимается автоматически, а прямой записи в основную ветку нет.
+# Черновик живёт в этом репозитории (memory/draft.json), снапшот и индекс
+# EXPERIENCE.md готовятся в checkout целевого репозитория.
+on:
+  workflow_dispatch:
+    inputs:
+      work_repo:
+        description: "owner/repo, куда публикуется snapshot"
+        required: true
+        type: string
+        default: free-autonomy-harness/harness-work
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fah-shell-memory-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate inputs
+        env:
+          WORK_REPO: ${{ inputs.work_repo }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$WORK_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
+             || [[ "$WORK_REPO" == *".."* ]]; then
+            echo "::error::work_repo must be owner/repo" >&2
+            exit 1
+          fi
+          if [[ "$WORK_REPO" != "$REPO_OWNER/"* ]]; then
+            echo "::error::work_repo owner must match repository owner" >&2
+            exit 1
+          fi
+
+      - name: Resolve work repo name
+        id: work
+        env:
+          WORK_REPO: ${{ inputs.work_repo }}
+        run: echo "name=${WORK_REPO##*/}" >> "$GITHUB_OUTPUT"
+
+      # Пишущий App-токен: только содержимое и pull-requests целевого
+      # репозитория; без APP_ID/APP_PRIVATE_KEY шаг упадёт fail-closed.
+      - name: Work write token
+        id: work-write
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.work.outputs.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout work repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.work_repo }}
+          token: ${{ steps.work-write.outputs.token }}
+          path: work-checkout
+          persist-credentials: false
+
+      - name: Validate draft and publish snapshot
+        run: |
+          python3 scripts/publish_lessons.py publish \
+            --draft memory/draft.json \
+            --snapshot work-checkout/memory/published.json \
+            --quarantine quarantine \
+            --report report.json
+
+      - name: Open PR with new snapshot
+        env:
+          GH_TOKEN: ${{ steps.work-write.outputs.token }}
+          WORK_REPO: ${{ inputs.work_repo }}
+        run: |
+          ADDED=$(python3 -c "import json;r=json.load(open('report.json'));print(len(r['added']))")
+          # EXPERIENCE.md регенерируется даже при 0 новых уроков —
+          # PR открываем, если в work-checkout изменилось что-либо в memory/.
+          CHANGED=$(cd work-checkout && git status --porcelain -- memory/ | wc -l | tr -d ' ')
+          if [ "$ADDED" = "0" ] && [ "$CHANGED" = "0" ]; then
+            echo "nothing to publish (noop or quarantined only)"; exit 0
+          fi
+          BRANCH="harness/memory-publish-$(date -u +%Y%m%d-%H%M%S)"
+          cd work-checkout
+          git config user.name "free-autonomy-harness-bot[bot]"
+          git config user.email "free-autonomy-harness-bot[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          if [ -f memory/published.json ]; then git add memory/published.json; fi
+          git add memory/EXPERIENCE.md
+          git commit -m "memory: publish lessons snapshot + EXPERIENCE.md ($(date -u +%Y-%m-%d))" --no-verify
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${WORK_REPO}.git" "$BRANCH"
+          cd ..
+          VERSION=$(python3 -c "import json;print(json.load(open('report.json'))['version_after'])")
+          QUARANTINED=$(python3 -c "import json;print(len(json.load(open('report.json'))['quarantined']))")
+          WITH_CONTRAST=$(python3 -c "import json;print(json.load(open('report.json'))['lessons_with_contrast'])")
+          TOTAL=$(python3 -c "import json;d=json.load(open('work-checkout/memory/published.json'));print(len(d['lessons']))" 2>/dev/null || echo 0)
+          {
+            echo "Доверенная публикация structured memory (fah-shell / memory-publish)."
+            echo ""
+            echo "- Добавлено уроков: ${ADDED}; в карантине: ${QUARANTINED}."
+            echo "- Snapshot version: ${VERSION}; уроков с контрастом (evidence_contrast): ${WITH_CONTRAST} из ${TOTAL}."
+            echo "- Валидация схемы: structured_memory.validate_lesson (URL/секреты/CoT — в карантин)."
+            echo "- На publish-пути обязателен evidence_contrast (P-H2.4); черновик без него — в карантин."
+            echo "- Snapshot versioned: version в body файла; дедуп по id."
+            echo "- Вместе со снапшотом обновлён индекс memory/EXPERIENCE.md (target/task_type/symptom → action + контраст)."
+            echo "- PR не мержится автоматически: оператор смотрит дифф перед merge."
+          } > pr-body.md
+          gh pr create --repo "$WORK_REPO" \
+            --base main --head "$BRANCH" \
+            --title "memory: publish lessons snapshot ${VERSION}" \
+            --body-file pr-body.md \
+            || echo "PR creation failed; branch $BRANCH pushed for manual review"
+
+      - name: Upload publish report and quarantine artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: memory-publish-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            report.json
+            quarantine/
+          if-no-files-found: warn
+          retention-days: 30
