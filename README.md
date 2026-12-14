@@ -191,6 +191,11 @@ python3 scripts/publish_lessons.py facts --run-id 12345 --work-repo owner/repo \
 - workflow/seed для публикации снапшота в этой цепочке нет; единственный
   workflow этапа памяти — ручной `fah-shell / memory-facts` (stage B, ниже).
 
+Изменения memory-контура в этом репозитории попадают в `main` только через PR:
+native CI и независимое `meta-review` на exact head SHA, затем trusted merge по
+тому же SHA. Вердикт для предыдущего head на новый head не переносится: после
+`reject` нужен новый head и свежее ревью ровно на нём.
+
 ### Stage B: manual facts workflow
 
 `.github/workflows/memory-facts.yml` — только `workflow_dispatch`, это не
