@@ -183,6 +183,30 @@ class FactsPackageTest(unittest.TestCase):
         self.assertNotIn("nvapi-", facts["error"])
         self.assertIn("***", facts["error"])
 
+    def test_secret_in_meta_files_and_run_name_is_redacted(self) -> None:
+        """Whole-object redaction в build_facts (stage A).
+
+        Поля files/run_name проходят в facts без точечного redact_text,
+        поэтому финальный redact_obj обязан вычистить секрет из любого
+        поля, а не только из error-полей.
+        """
+        secret = "ghp_abcdefghijklmnopqrstuvwxyz012345"
+        meta = json.loads(json.dumps(META))
+        meta["files"] = [f"src/{secret}.tsx", "src/main.tsx"]
+        run = {
+            "name": f"agent {TARGET} {secret}",
+            "conclusion": "success",
+            "run_started_at": "2026-12-08T09:00:00Z",
+            "updated_at": "2026-12-08T10:05:00Z",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp), meta=meta)
+            facts = extractor.build_facts(artifact, run_id=RUN_ID, run=run)
+        self.assertNotIn(secret, json.dumps(facts))
+        self.assertNotIn("ghp_", json.dumps(facts))
+        self.assertEqual(facts["files"], ["src/***.tsx", "src/main.tsx"])
+        self.assertIn("***", facts["run_name"])
+
 
 class FailClosedParsingTest(unittest.TestCase):
     def test_garbage_empty_and_non_json_are_rejected(self) -> None:
@@ -400,6 +424,22 @@ class ExtractionFlowTest(unittest.TestCase):
             facts = json.loads(facts_out.read_text(encoding="utf-8"))
             self.assertEqual(facts["run_id"], RUN_ID)
             self.assertEqual(report["lessons"], ["pages-source-only-deploy"])
+
+    def test_non_numeric_run_id_is_rejected_before_github(self) -> None:
+        """Defense in depth: нечисловой run_id — ExtractError до GitHub."""
+        for bad in ("../escape", "abc"):
+            with self.subTest(run_id=bad), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                artifact = write_artifact(root)
+                github = FakeGitHub(artifact)
+                with self.assertRaises(extractor.ExtractError):
+                    extractor.collect_facts(
+                        run_id=bad,
+                        facts_out=root / "facts.json",
+                        github=github,
+                    )
+                self.assertEqual(github.downloaded, [])
+                self.assertFalse((root / "facts.json").exists())
 
     def test_failed_run_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

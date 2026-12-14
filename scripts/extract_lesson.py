@@ -43,6 +43,7 @@ from scripts.shell_support import (  # noqa: E402
     GitHub,
     HarnessError,
     HTTP_OPENER,
+    redact_obj,
     redact_text,
 )
 
@@ -234,7 +235,11 @@ def build_facts(
     if run:
         facts["run_conclusion"] = str(run.get("conclusion") or "") or None
         facts["run_name"] = str(run.get("name") or "") or None
-    return facts
+    # Финальная whole-object редакция: точечные redact_text выше покрывают
+    # error-поля, но поля вроде files/target/route/model/provider/run_name
+    # приходят из meta.json/run как есть — секрет в любом из них не должен
+    # попасть в facts.json (и дальше в prompt модели).
+    return redact_obj(facts)
 
 
 # ----------------------------------------------------------------------- prompt
@@ -519,6 +524,12 @@ def _load_facts(
     """
     if not run_id and not artifact_dir:
         raise ExtractError("either --run-id or --artifact-dir is required")
+
+    if run_id and not re.fullmatch(r"[0-9]+", str(run_id)):
+        # Defense in depth к workflow-валидации run_id: нечисловой id
+        # отклоняем fail-closed ДО любого вызова GitHub (иначе он уедет
+        # в URL `.../actions/runs/<id>`).
+        raise ExtractError(f"run_id must be numeric: {run_id!r}")
 
     run: dict[str, Any] | None = None
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
