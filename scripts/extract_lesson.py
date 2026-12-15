@@ -53,7 +53,7 @@ NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_MODEL = "minimaxai/minimax-m3.1-flash"
 MAX_TOKENS = 8192
 ARTIFACT_NAME = "harness-output"
-DEFAULT_WORK_REPO = "free-autonomy-harness/harness-work"
+DEFAULT_WORK_REPO = "free-autonomy-harness/fah-work"
 
 MAX_SUMMARY_CHARS = 4000
 MAX_ERROR_CHARS = 300
@@ -431,7 +431,7 @@ def validate_lesson(
     issue: int | None = None,
     target: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Проверить урок по схеме harness-work. Возвращает (lesson, error)."""
+    """Проверить урок по схеме fah-work. Возвращает (lesson, error)."""
     candidate = _coerce_ints(raw) if isinstance(raw, dict) else raw
     try:
         lesson = structured_memory.validate_lesson(candidate, strict=True)

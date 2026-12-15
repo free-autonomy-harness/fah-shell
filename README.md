@@ -2,7 +2,7 @@
 
 Python/bash-оболочка рекурсии и анализа вокруг Free Autonomy Harness. Это не
 веб-приложение и не копия `fah-core`: dispatch, publish, guard и очередь задач
-остаются в core. Задачи и надзор — в `harness-core` (`target:fah-shell`).
+остаются в core. Задачи и надзор — в `fah-core` (`target:fah-shell`).
 
 ## Сейчас в репозитории
 
@@ -184,7 +184,7 @@ python3 scripts/probe_budget.py \
 Пробами считаются только режимы `playbook` и `retrieved`; `baseline` и `shadow`
 в бюджет не входят. Если `--budget` не задан, инструмент читает
 `HARNESS_PROBE_BUDGET` из variable выбранного GitHub-репозитория (`--repo`, по
-умолчанию `free-autonomy-harness/harness-core`). Для этого нужен read-токен в
+умолчанию `free-autonomy-harness/fah-core`). Для этого нужен read-токен в
 `GH_TOKEN` или `GITHUB_TOKEN`.
 
 Коды возврата `probe_budget.py`:
@@ -245,7 +245,7 @@ native CI и независимое `meta-review` на exact head SHA, зате�
 публикация и не seed:
 
 - inputs: `run_id` (число), `work_repo` (по умолчанию
-  `free-autonomy-harness/harness-work`), `use_model=false` по умолчанию,
+  `free-autonomy-harness/fah-work`), `use_model=false` по умолчанию,
   `model` (по умолчанию `minimaxai/minimax-m3.1-flash`); все inputs идут в
   шаги только через `env`, валидация — fail-closed до любого API-вызова;
 - обычный путь — facts-only: `extract_lesson.py` без `--model`, модель не

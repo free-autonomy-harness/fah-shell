@@ -124,6 +124,10 @@ class MemoryFactsWorkflowTest(unittest.TestCase):
         self.assertTrue(inputs["run_id"]["required"])
         self.assertEqual(inputs["run_id"]["type"], "string")
         self.assertTrue(inputs["work_repo"]["required"])
+        self.assertEqual(
+            extractor.DEFAULT_WORK_REPO,
+            "free-autonomy-harness/fah-work",
+        )
         self.assertEqual(inputs["work_repo"]["default"], extractor.DEFAULT_WORK_REPO)
         self.assertEqual(inputs["use_model"]["type"], "boolean")
         self.assertEqual(inputs["use_model"]["default"], False)
@@ -253,7 +257,7 @@ class MemoryFactsWorkflowTest(unittest.TestCase):
             ({"USE_MODEL": "true", "MODEL_NAME": "x; rm -rf /"}, 1),
             ({"RUN_ID": "12a"}, 1),
             ({"RUN_ID": ""}, 1),
-            ({"WORK_REPO": "other/harness-work"}, 1),
+            ({"WORK_REPO": "other/fah-work"}, 1),
             ({"WORK_REPO": "../evil"}, 1),
             ({"WORK_REPO": "free-autonomy-harness/../x"}, 1),
         ]

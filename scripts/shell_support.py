@@ -5,7 +5,7 @@
 
 Добавляет (то, чего не было в ab_support):
 
-* имена redaction в стиле ``harness-core/scripts/common.py`` —
+* имена redaction в стиле ``fah-core/scripts/common.py`` —
   ``redact_secrets`` / ``redact_secret_values`` / ``contains_secret_value`` —
   тонкие обёртки над ``ab_support`` (единственный источник env-redaction),
   чтобы перенесённый publish_lessons не тянул весь core;
@@ -16,7 +16,7 @@
 * cross-host redirect без Authorization (артефакт-редирект на S3 ломается
   о Bearer, см. живой инцидент 2026-12-09 в core).
 
-Ничего из harness-core не импортируется: модуль самостоятелен.
+Ничего из fah-core не импортируется: модуль самостоятелен.
 """
 from __future__ import annotations
 
