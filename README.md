@@ -172,6 +172,26 @@ JSON-отчёт сохраняет верхнеуровневый контрак
 baseline-проверки. Перед записью и печатью строки проходят redaction типовых
 токенов, query-параметров и значений secret/token/key-переменных окружения.
 
+### Сравнение retrieved vs baseline (ab_compare)
+
+```bash
+python3 scripts/ab_compare.py \
+  /path/to/ab_batch_report.json \
+  --format json \
+  --min-pairs 50 \
+  --out /path/to/ab-compare.json
+```
+
+Вход — один или несколько `ab_batch_report.json` (файлы или каталоги;
+каталоги обходятся рекурсивно): отчёт производит core (`ab-batch`), в
+`fah-shell` он приходит скачанным JSON. Offline-агрегатор сравнивает руки
+`retrieved` и `baseline` только по сравнимым парам (обе дошли до
+`success`); вердикт выдаётся при не меньшем `--min-pairs` (по умолчанию 50)
+сравнимых парах, иначе `insufficient_data`. `--format` принимает `json|md`,
+`--out` пишет результат в файл вместо stdout. Ничего не запускает и не
+меняет: только читает отчёты и печатает JSON/Markdown; exit `0` — успешно,
+`2` — вход не найден или непригоден.
+
 ### Бюджет probe-прогонов
 
 ```bash
