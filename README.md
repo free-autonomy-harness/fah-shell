@@ -216,7 +216,7 @@ native CI и независимое `meta-review` на exact head SHA, зате�
 публикация и не seed:
 
 - inputs: `run_id` (число), `work_repo` (по умолчанию
-  `free-autonomy-harness/harness-work`), `use_model=false` по умолчанию,
+  `free-autonomy-harness/fah-work`), `use_model=false` по умолчанию,
   `model` (по умолчанию `minimaxai/minimax-m3.1-flash`); все inputs идут в
   шаги только через `env`, валидация — fail-closed до любого API-вызова;
 - обычный путь — facts-only: `extract_lesson.py` без `--model`, модель не
@@ -239,7 +239,7 @@ native CI и независимое `meta-review` на exact head SHA, зате�
 `.github/workflows/memory-publish.yml` — только `workflow_dispatch`, это
 доверенная публикация черновика этого репозитория в целевой work-репо:
 
-- inputs: только `work_repo` (по умолчанию `free-autonomy-harness/harness-work`);
+- inputs: только `work_repo` (по умолчанию `free-autonomy-harness/fah-work`);
   значение идёт в шаги только через `env`, валидация — fail-closed до любого
   API-вызова: формат `owner/repo` и совпадение владельца с владельцем
   этого репозитория; `permissions: contents: read`, параллельные запуски
