@@ -13,7 +13,7 @@
 - upload содержит только report.json и quarantine/ на 30 дней.
 
 И динамически: shell-валидация inputs реально принимает/отвергает
-случаи (ловит битые regex), черновик репозитория — пустой список уроков.
+случаи (ловит битые regex), черновик несёт мигрированные из fah-core уроки.
 """
 from __future__ import annotations
 
@@ -216,9 +216,12 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertNotIn("--work-scripts", self.text)
         self.assertNotIn("--model", self.text)
         self.assertFalse(publish.get("env"))
-        # Черновик этого репозитория существует и пуст на старте Stage C.
+        # Черновик этого репозитория несёт мигрированные из fah-core уроки
+        # (migrated draft lessons, byte-for-byte как в fah-core).
+        draft = json.loads(DRAFT.read_text(encoding="utf-8"))
         self.assertEqual(
-            json.loads(DRAFT.read_text(encoding="utf-8")), {"lessons": []}
+            [lesson["id"] for lesson in draft["lessons"]],
+            ["pages-source-only-deploy", "route-failure-keeps-work"],
         )
 
     def test_pr_create_only_no_merge_no_push_to_main(self) -> None:
