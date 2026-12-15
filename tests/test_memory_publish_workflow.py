@@ -34,7 +34,7 @@ if str(ROOT) not in sys.path:
 
 WF = ROOT / ".github" / "workflows" / "memory-publish.yml"
 DRAFT = ROOT / "memory" / "draft.json"
-DEFAULT_WORK_REPO = "free-autonomy-harness/harness-work"
+DEFAULT_WORK_REPO = "free-autonomy-harness/fah-work"
 
 
 class MemoryPublishWorkflowTest(unittest.TestCase):
@@ -65,6 +65,10 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertTrue(inputs["work_repo"]["required"])
         self.assertEqual(inputs["work_repo"]["type"], "string")
         self.assertEqual(inputs["work_repo"]["default"], DEFAULT_WORK_REPO)
+        self.assertEqual(
+            inputs["work_repo"]["default"], "free-autonomy-harness/fah-work"
+        )
+        self.assertNotIn("harness-work", self.text)
 
     def test_inputs_and_secrets_not_interpolated_into_run_scripts(self) -> None:
         for step in self.steps:
@@ -152,12 +156,12 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         cases = [
             ({}, 0),
             ({"WORK_REPO": "free-autonomy-harness/other-repo"}, 0),
-            ({"WORK_REPO": "other/harness-work"}, 1),
+            ({"WORK_REPO": "other/fah-work"}, 1),
             ({"WORK_REPO": "../evil"}, 1),
             ({"WORK_REPO": "free-autonomy-harness/../x"}, 1),
             ({"WORK_REPO": "free-autonomy-harness"}, 1),
             ({"WORK_REPO": ""}, 1),
-            ({"WORK_REPO": "free-autonomy-harness/harness-work; echo x"}, 1),
+            ({"WORK_REPO": "free-autonomy-harness/fah-work; echo x"}, 1),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "validate.sh"
