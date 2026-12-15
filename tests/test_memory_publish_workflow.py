@@ -128,11 +128,37 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertEqual(
             checkout["with"],
             {
-                "repository": "${{ inputs.work_repo }}",
+                "repository": "${{ steps.work.outputs.repo }}",
                 "token": "${{ steps.work-write.outputs.token }}",
                 "path": "work-checkout",
                 "persist-credentials": False,
             },
+        )
+
+    def test_resolve_work_repo_step_exposes_name_and_full_repo(self) -> None:
+        step = self._step("Resolve work repo name")
+        self.assertEqual(step["id"], "work")
+        self.assertEqual(step["env"], {"WORK_REPO": "${{ inputs.work_repo }}"})
+        run = step["run"]
+        # Оба выхода считаются из env, а не из прямой интерполяции inputs.
+        self.assertIn('name=${WORK_REPO##*/}', run)
+        self.assertIn('repo=${WORK_REPO}', run)
+        self.assertIn('>> "$GITHUB_OUTPUT"', run)
+        self.assertNotIn("${{ inputs.", run)
+
+    def test_downstream_steps_use_resolved_outputs_not_raw_inputs(self) -> None:
+        # inputs.work_repo попадает в workflow только через env; шаги ниже
+        # используют выходы шага Resolve, а не прямую интерполяцию.
+        for step in self.steps:
+            with_ = step.get("with") or {}
+            self.assertNotIn("${{ inputs.work_repo }}", with_.get("repository", ""))
+        token = self._step("Work write token")["with"]
+        self.assertEqual(token["repositories"], "${{ steps.work.outputs.name }}")
+        checkout = [
+            s for s in self.steps if (s.get("with") or {}).get("path") == "work-checkout"
+        ][0]
+        self.assertEqual(
+            checkout["with"]["repository"], "${{ steps.work.outputs.repo }}"
         )
 
     def test_input_validation_is_fail_closed(self) -> None:
@@ -201,6 +227,11 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertEqual(
             pr["env"]["GH_TOKEN"], "${{ steps.work-write.outputs.token }}"
         )
+        # Step fail-closed: явный set -euo pipefail первой строкой скрипта,
+        # ошибка gh pr create не подавляется и валит шаг.
+        self.assertEqual(run.strip().splitlines()[0], "set -euo pipefail")
+        gh_block = run[run.index("gh pr create") :]
+        self.assertNotIn("||", gh_block)
         self.assertIn('gh pr create --repo "$WORK_REPO"', run)
         self.assertIn('--base main --head "$BRANCH"', run)
         self.assertIn('--title "memory: publish lessons snapshot ${VERSION}"', run)
@@ -223,6 +254,57 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertIn("PR не мержится автоматически", run)
         # Noop-гард: без добавленных уроков и изменений PR не открывается.
         self.assertIn('[ "$ADDED" = "0" ] && [ "$CHANGED" = "0" ]', run)
+
+    def _run_open_pr_step(self, gh_rc: int) -> subprocess.CompletedProcess:
+        run = self._step("Open PR with new snapshot")["run"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "work-checkout" / "memory").mkdir(parents=True)
+        (root / "work-checkout" / "memory" / "EXPERIENCE.md").write_text("x\n")
+        (root / "work-checkout" / "memory" / "published.json").write_text(
+            json.dumps({"lessons": []})
+        )
+        (root / "report.json").write_text(
+            json.dumps(
+                {
+                    "added": ["lesson-1"],
+                    "version_after": 2,
+                    "quarantined": [],
+                    "lessons_with_contrast": 1,
+                }
+            )
+        )
+        bindir = root / "bin"
+        bindir.mkdir()
+        stubs = {
+            "git": "#!/bin/sh\nexit 0\n",
+            "gh": f"#!/bin/sh\nexit {gh_rc}\n",
+        }
+        for name, body in stubs.items():
+            stub = bindir / name
+            stub.write_text(body, encoding="utf-8")
+            stub.chmod(0o755)
+        script = root / "open-pr.sh"
+        script.write_text(run, encoding="utf-8")
+        env = {
+            **os.environ,
+            "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+            "WORK_REPO": DEFAULT_WORK_REPO,
+            "GH_TOKEN": "test-token",
+            "GITHUB_OUTPUT": str(root / "gh-output"),
+        }
+        return subprocess.run(
+            ["bash", str(script)], cwd=root, capture_output=True, text=True, env=env
+        )
+
+    def test_pr_create_failure_fails_the_step(self) -> None:
+        """gh pr create не подавляется: ненулевой rc валит шаг, а не «echo»."""
+        proc = self._run_open_pr_step(gh_rc=1)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        # Успешный путь по-прежнему проходит.
+        proc_ok = self._run_open_pr_step(gh_rc=0)
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
 
     def test_upload_contains_only_report_and_quarantine_retention_30(self) -> None:
         upload = self._step("Upload publish report and quarantine artifacts")

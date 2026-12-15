@@ -55,7 +55,10 @@ jobs:
         id: work
         env:
           WORK_REPO: ${{ inputs.work_repo }}
-        run: echo "name=${WORK_REPO##*/}" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          echo "name=${WORK_REPO##*/}" >> "$GITHUB_OUTPUT"
+          echo "repo=${WORK_REPO}" >> "$GITHUB_OUTPUT"
 
       # Пишущий App-токен: только содержимое и pull-requests целевого
       # репозитория; без APP_ID/APP_PRIVATE_KEY шаг упадёт fail-closed.
@@ -73,7 +76,7 @@ jobs:
       - name: Checkout work repo
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.work_repo }}
+          repository: ${{ steps.work.outputs.repo }}
           token: ${{ steps.work-write.outputs.token }}
           path: work-checkout
           persist-credentials: false
@@ -91,6 +94,7 @@ jobs:
           GH_TOKEN: ${{ steps.work-write.outputs.token }}
           WORK_REPO: ${{ inputs.work_repo }}
         run: |
+          set -euo pipefail
           ADDED=$(python3 -c "import json;r=json.load(open('report.json'));print(len(r['added']))")
           # EXPERIENCE.md регенерируется даже при 0 новых уроков —
           # PR открываем, если в work-checkout изменилось что-либо в memory/.
@@ -126,8 +130,7 @@ jobs:
           gh pr create --repo "$WORK_REPO" \
             --base main --head "$BRANCH" \
             --title "memory: publish lessons snapshot ${VERSION}" \
-            --body-file pr-body.md \
-            || echo "PR creation failed; branch $BRANCH pushed for manual review"
+            --body-file pr-body.md
 
       - name: Upload publish report and quarantine artifacts
         if: ${{ always() }}
