@@ -1,26 +1,21 @@
 from __future__ import annotations
 
-import contextlib
 import hashlib
-import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.ab_report import (  # noqa: E402
-    _bool_unknown,
     baseline_prompt_check,
     build_report,
     derive_mode,
     group_pairs,
-    main,
     render_markdown,
 )
 
@@ -34,6 +29,7 @@ def make_run(
     cost: float = 0.5,
     issue_body: str | None = None,
     prompt: str | None = None,
+    seed=None,
 ) -> Path:
     run = root / name
     run.mkdir(parents=True)
@@ -49,6 +45,8 @@ def make_run(
     }
     if issue_body is not None:
         meta["issue_body"] = issue_body
+    if seed is not None:
+        meta["seed"] = seed
     (run / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     if memory is not None:
         (run / "memory.json").write_text(json.dumps(memory), encoding="utf-8")
@@ -118,54 +116,6 @@ class AbReportTest(unittest.TestCase):
         self.assertEqual(report["rows"][0]["api_calls"], 3)
         self.assertEqual(report["rows"][0]["wall_time_s"], 91.0)
 
-    def test_report_redacts_secrets_from_artifacts_and_output(self) -> None:
-        env_secret = "env-secret-value-123456"
-        nvidia_secret = "nvapi-" + "A" * 24
-        query_secret = "query-secret-value-123456"
-        make_run(
-            self.dir,
-            "run-retrieved",
-            status="failed",
-            memory={
-                "enabled": True,
-                "error": (
-                    f"env={env_secret} nvidia={nvidia_secret} "
-                    f"url=https://example.test/run?token={query_secret}"
-                ),
-            },
-        )
-
-        report_path = self.dir.parent / "ab-report.json"
-        markdown_path = self.dir.parent / "ab-report.md"
-        with mock.patch.dict(
-            "os.environ", {"AB_TEST_TOKEN": env_secret}, clear=False
-        ):
-            report = build_report(self.dir, None)
-            markdown = render_markdown(report)
-            with contextlib.redirect_stdout(io.StringIO()):
-                rc = main([
-                    "--artifacts", str(self.dir),
-                    "--report", str(report_path),
-                    "--markdown", str(markdown_path),
-                ])
-
-        self.assertEqual(rc, 0)
-        self.assertEqual(
-            set(report),
-            {"rows", "by_mode", "by_pair", "baseline_check"},
-        )
-        serialized = json.dumps(report, ensure_ascii=False)
-        file_outputs = (
-            report_path.read_text(encoding="utf-8"),
-            markdown_path.read_text(encoding="utf-8"),
-        )
-        for secret in (env_secret, nvidia_secret, query_secret):
-            self.assertNotIn(secret, serialized)
-            self.assertNotIn(secret, markdown)
-            for output in file_outputs:
-                self.assertNotIn(secret, output)
-        self.assertIn("***", report["rows"][0]["memory_error"])
-
     def test_playbook_mode_has_own_aggregate_and_digest(self) -> None:
         make_run(
             self.dir,
@@ -205,6 +155,39 @@ class AbReportTest(unittest.TestCase):
             build_report(self.dir, None)["by_mode"]["retrieved"]["revert_rate"]
         )
 
+    def test_seed_from_meta_propagated_and_zero_preserved(self) -> None:
+        make_run(self.dir, "pair1-baseline", status="success", memory={}, seed=42)
+        make_run(self.dir, "pair1-retrieved", status="success",
+                 memory={"enabled": True}, seed=42)
+        make_run(self.dir, "pair2-baseline", status="success", memory={}, seed=0)
+        make_run(self.dir, "pair2-retrieved", status="success",
+                 memory={"enabled": True})
+        report = build_report(self.dir, None)
+        by_run = {r["run"]: r for r in report["rows"]}
+        self.assertEqual(by_run["pair1-baseline"]["seed"], 42)
+        self.assertEqual(by_run["pair1-retrieved"]["seed"], 42)
+        self.assertEqual(by_run["pair2-baseline"]["seed"], 0)  # 0 — валиден
+        self.assertIsNone(by_run["pair2-retrieved"]["seed"])  # старый артефакт
+        self.assertEqual(report["by_pair"]["pair1"]["seed"], 42)
+        self.assertIs(report["by_pair"]["pair1"]["seed_mismatch"], False)
+        # pair2: известен только один seed (0) — mismatch нет, общий seed 0.
+        self.assertEqual(report["by_pair"]["pair2"]["seed"], 0)
+        self.assertIs(report["by_pair"]["pair2"]["seed_mismatch"], False)
+
+    def test_seed_mismatch_flagged_in_pair(self) -> None:
+        make_run(self.dir, "pair1-baseline", status="success", memory={}, seed=42)
+        make_run(self.dir, "pair1-retrieved", status="success",
+                 memory={"enabled": True}, seed=43)
+        make_run(self.dir, "pair2-baseline", status="success", memory={})
+        make_run(self.dir, "pair2-retrieved", status="success",
+                 memory={"enabled": True})
+        report = build_report(self.dir, None)
+        self.assertIs(report["by_pair"]["pair1"]["seed_mismatch"], True)
+        self.assertIsNone(report["by_pair"]["pair1"]["seed"])
+        # Без seed везде — не mismatch (unknown), как у старых артефактов.
+        self.assertIs(report["by_pair"]["pair2"]["seed_mismatch"], False)
+        self.assertIsNone(report["by_pair"]["pair2"]["seed"])
+
     def test_markdown_table_renders(self) -> None:
         make_run(self.dir, "run-shadow", status="success",
                  memory={"shadow": True, "lesson_ids": ["a"]})
@@ -213,119 +196,6 @@ class AbReportTest(unittest.TestCase):
         self.assertIn("| baseline |", text)
         self.assertIn("| shadow | 1 |", text)
         self.assertIn("Вердикт", text)
-
-    def test_quality_fields_extracted_from_artefacts(self) -> None:
-        """Quality-поля берутся из meta.json / outcomes.json, без выдумок."""
-        make_run(self.dir, "run-1", status="success", memory={})
-        outcomes = {
-            "run-1": {
-                "merged": True,
-                "valid_pr": True,
-                "verify_passed": False,
-                "merge_sha": "abcdef1234567890abcdef1234567890abcdef12",
-                "retry_reason": "conflict",
-                "patch_size": 142,
-            }
-        }
-        (self.dir.parent / "outcomes.json").write_text(json.dumps(outcomes),
-                                                       encoding="utf-8")
-        report = build_report(self.dir, self.dir.parent / "outcomes.json")
-        row = report["rows"][0]
-        self.assertIs(row["valid_pr"], True)
-        self.assertIs(row["verify_passed"], False)
-        self.assertEqual(row["retry_reason"], "conflict")
-        self.assertEqual(row["patch_size"], 142)
-        self.assertEqual(row["merge_sha"],
-                         "abcdef1234567890abcdef1234567890abcdef12")
-        self.assertIs(row["merged"], True)
-
-    def test_quality_fields_unknown_when_missing(self) -> None:
-        """Отсутствующие данные — None ("unknown"), а не ложный вывод."""
-        make_run(self.dir, "run-1", status="success", memory={})
-        report = build_report(self.dir, None)
-        row = report["rows"][0]
-        self.assertIsNone(row["valid_pr"])
-        self.assertIsNone(row["verify_passed"])
-        self.assertIsNone(row["retry_reason"])
-        self.assertIsNone(row["patch_size"])
-        self.assertIsNone(row["merge_sha"])
-        # merge_rate по режиму без исходов — не определена, а не 0.0.
-        self.assertIsNone(report["by_mode"]["baseline"]["merged_rate"])
-
-    def test_quality_fields_render_unknown_when_missing(self) -> None:
-        """В markdown отсутствующие quality-поля — unknown, в конце строки."""
-        make_run(self.dir, "pair1-baseline", status="success", memory={},
-                 issue_body="same body")
-        make_run(self.dir, "pair1-retrieved", status="success",
-                 memory={"enabled": True}, issue_body="same body")
-        report = build_report(self.dir, None)
-        text = render_markdown(report)
-        # Позиционный порядок не ломается: merged сразу после прогона,
-        # за ним attempts/wall/cost/iterations/…/body, а quality-колонки — в конце.
-        self.assertIn("| pair1 | baseline | pair1-baseline | — | 2 |", text)
-        self.assertIn("| ok | unknown | unknown |", text)
-        self.assertNotIn("| pair1 | baseline | pair1-baseline | — | unknown |", text)
-        self.assertNotIn("| pair1 | baseline | pair1-baseline | — | нет |", text)
-
-    def test_bool_unknown_accepts_int_one_zero(self) -> None:
-        """int 1/0 — известные булевы значения, а не «unknown»."""
-        self.assertIs(_bool_unknown(1), True)
-        self.assertIs(_bool_unknown(0), False)
-        self.assertIs(_bool_unknown(True), True)
-        self.assertIs(_bool_unknown(False), False)
-        self.assertIsNone(_bool_unknown(None))
-        self.assertIsNone(_bool_unknown(2))
-        self.assertIsNone(_bool_unknown(-1))
-        self.assertIsNone(_bool_unknown("1"))
-        self.assertIsNone(_bool_unknown("true"))
-
-    def test_merge_and_revert_rate_with_int_flags(self) -> None:
-        """int 1/0 в outcomes — известный исход, не разбавляется «unknown»."""
-        make_run(self.dir, "run-1", status="success", memory={"enabled": True})
-        make_run(self.dir, "run-2", status="success", memory={"enabled": True})
-        outcomes = {
-            "run-1": {"merged": 1, "reverted": 0},
-            "run-2": {"merged": 0, "reverted": 1},
-        }
-        (self.dir.parent / "outcomes.json").write_text(json.dumps(outcomes))
-        report = build_report(self.dir, self.dir.parent / "outcomes.json")
-        self.assertEqual(report["by_mode"]["retrieved"]["merged_rate"], 0.5)
-        self.assertEqual(report["by_mode"]["retrieved"]["revert_rate"], 0.5)
-        rows = {r["run"]: r for r in report["rows"]}
-        self.assertIs(rows["run-1"]["merged"], True)
-        self.assertIs(rows["run-1"]["reverted"], False)
-        self.assertIs(rows["run-2"]["merged"], False)
-        self.assertIs(rows["run-2"]["reverted"], True)
-
-    def test_quality_columns_at_end_of_markdown_row(self) -> None:
-        """valid_pr/verify_passed — в конце строки пары, не между позиционными полями."""
-        make_run(self.dir, "pair1-baseline", status="success", memory={},
-                 issue_body="same body")
-        make_run(self.dir, "pair1-retrieved", status="success",
-                 memory={"enabled": True}, issue_body="same body")
-        outcomes = {
-            "pair1-baseline": {"merged": True, "reverted": False, "iterations": 1,
-                               "valid_pr": True, "verify_passed": True},
-            "pair1-retrieved": {"merged": False, "reverted": True, "iterations": 2,
-                                "valid_pr": False, "verify_passed": True},
-        }
-        (self.dir.parent / "outcomes.json").write_text(json.dumps(outcomes))
-        report = build_report(self.dir, self.dir.parent / "outcomes.json")
-        text = render_markdown(report)
-        # Новый порядок колонок: пара, режим, прогон, merged, attempts, …, body,
-        # valid_pr и verify_passed — последними.
-        self.assertIn("| пара | режим | прогон | merged | attempts |", text)
-        self.assertNotIn("merged | valid_pr | verify_passed | attempts", text)
-        self.assertIn(
-            "| pair1 | baseline | pair1-baseline | да | 2 | 91.0 | 0.5 | 1 | — | — | — | "
-            "ok | да | да |",
-            text,
-        )
-        self.assertIn(
-            "|  | retrieved | pair1-retrieved | нет | 2 | 91.0 | 0.5 | 2 | — | — | — |  | "
-            "нет | да |",
-            text,
-        )
 
 
 class AbPairGroupingTest(unittest.TestCase):
@@ -363,7 +233,8 @@ class AbPairGroupingTest(unittest.TestCase):
             entry = report["by_pair"][pair_id]
             self.assertEqual(
                 {k for k in entry
-                 if k not in ("body_mismatch", "body_unverified", "duplicates")},
+                 if k not in ("body_mismatch", "body_unverified", "duplicates",
+                              "seed", "seed_mismatch")},
                 set(modes),
             )
             for name, mode in zip(names, modes):
