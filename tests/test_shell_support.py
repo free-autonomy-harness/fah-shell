@@ -61,6 +61,75 @@ class RedactTest(unittest.TestCase):
         self.assertNotIn("sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ12345", out)
         self.assertIn("fine", out)
 
+    def test_redact_text_masks_bearer_tokens(self) -> None:
+        token = "abc.def-1234567890"
+        with mock.patch.dict("os.environ", {}, clear=True):
+            out = redact_text(f"Authorization: Bearer {token}")
+        self.assertNotIn(token, out)
+        self.assertIn("***", out)
+
+    def test_redact_by_secret_key_masks_values_under_secret_keys(self) -> None:
+        payload = {
+            "NVIDIA_API_KEY": "opaque-without-markers",
+            "nested": {"db_password": "also-opaque"},
+            "keep": "visible",
+            "items": [{"deploy_token": "opaque"}],
+        }
+        out = shell_support.redact_by_secret_key(payload, lambda value: value)
+        self.assertEqual(out["NVIDIA_API_KEY"], "***")
+        self.assertEqual(out["nested"]["db_password"], "***")
+        self.assertEqual(out["items"][0]["deploy_token"], "***")
+        self.assertEqual(out["keep"], "visible")
+        self.assertTrue(shell_support.is_secret_key("AWS_SECRET_ACCESS_KEY"))
+        self.assertFalse(shell_support.is_secret_key("successes"))
+
+
+class ReadLimitedTest(unittest.TestCase):
+    """Raw-ответ читается с лимитом, а не целиком в память."""
+
+    def test_reads_exactly_up_to_limit(self) -> None:
+        self.assertEqual(
+            shell_support._read_limited(io.BytesIO(b"0123456789"), 10),
+            b"0123456789",
+        )
+
+    def test_rejects_stream_over_limit(self) -> None:
+        with self.assertRaises(HarnessError):
+            shell_support._read_limited(io.BytesIO(b"x" * 11), 10)
+
+    def test_rejects_declared_content_length_over_limit(self) -> None:
+        class Response:
+            headers = {"Content-Length": "999"}
+
+            def read(self, size: int = -1) -> bytes:  # pragma: no cover
+                return b""
+
+        with self.assertRaises(HarnessError):
+            shell_support._read_limited(Response(), 10)
+
+    def test_raw_github_request_uses_limited_read(self) -> None:
+        class Response:
+            headers = {}
+
+            def __init__(self, data: bytes) -> None:
+                self._io = io.BytesIO(data)
+
+            def read(self, size: int = -1) -> bytes:
+                return self._io.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> bool:
+                return False
+
+        gh = GitHub(token="t")
+        with mock.patch.object(shell_support, "_HTTP_OPENER") as opener, \
+                mock.patch.object(shell_support, "MAX_ARTIFACT_ZIP_BYTES", 4):
+            opener.open.return_value = Response(b"x" * 9)  # limit = 8
+            with self.assertRaises(HarnessError):
+                gh._request("GET", "/repos/o/r/actions/artifacts/1/zip", raw=True)
+
 
 def make_zip_bytes(entries: dict[str, bytes], symlink: str | None = None) -> bytes:
     buf = io.BytesIO()

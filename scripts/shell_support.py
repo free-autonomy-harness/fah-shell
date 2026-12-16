@@ -23,13 +23,14 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 
 from scripts.ab_support import (  # noqa: F401  (реэкспорт: единственный источник истины)
     HarnessError,
@@ -79,6 +80,50 @@ def contains_secret_value(text: str) -> bool:
 # redact_text/redact_obj реэкспортированы из ab_support (env + паттерны +
 # query-параметры); здесь не переопределяем — единственный источник истины.
 
+# Сегменты имени ключа/переменной, по которым значение считается секретным.
+SECRET_KEY_SEGMENTS = frozenset(
+    {
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "PRIVATE",
+        "CREDENTIAL",
+        "CREDENTIALS",
+    }
+)
+
+
+def is_secret_key(key: str) -> bool:
+    """True, если имя ключа выглядит секретным (NVIDIA_API_KEY, db_password, …)."""
+    segments = re.split(r"[^A-Za-z0-9]+", str(key).upper())
+    return any(segment in SECRET_KEY_SEGMENTS for segment in segments)
+
+
+def redact_by_secret_key(
+    value: Any, redact_string: Callable[[str], str]
+) -> Any:
+    """Рекурсивно отредактировать JSON-подобную структуру.
+
+    Строки проходят через ``redact_string``, а значение под ключом-секретом
+    (NVIDIA_API_KEY, AWS_SECRET_ACCESS_KEY, deploy_token, …) заменяется на
+    ``***`` целиком: само значение может не содержать ни одного маркера,
+    поэтому текстовый redaction его не поймает.
+    """
+    if isinstance(value, dict):
+        return {
+            key: "***"
+            if is_secret_key(str(key))
+            else redact_by_secret_key(item, redact_string)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_by_secret_key(item, redact_string) for item in value]
+    if isinstance(value, str):
+        return redact_string(value)
+    return value
+
 
 # ------------------------------------------------------------------- redirect
 class CrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -107,6 +152,38 @@ _HTTP_OPENER = urllib.request.build_opener(CrossHostRedirectHandler())
 # Публичный алиас: модули пакета открывают URL через тот же opener
 # (кросс-хост редирект снимает Authorization).
 HTTP_OPENER = _HTTP_OPENER
+
+
+def _read_limited(response: Any, limit: int) -> bytes:
+    """Прочитать HTTP-ответ потоком, не больше ``limit`` байт (fail-closed).
+
+    Content-Length проверяется до чтения (если заголовок есть), затем тело
+    читается чанками: гигантский ответ не материализуется в памяти целиком.
+    """
+    declared = None
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        declared = headers.get("Content-Length")
+    if declared is not None:
+        try:
+            declared_int = int(declared)
+        except (TypeError, ValueError):
+            declared_int = None
+        if declared_int is not None and declared_int > limit:
+            raise HarnessError(
+                f"response declares {declared_int} bytes (limit {limit})"
+            )
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = response.read(min(1 << 20, limit + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HarnessError(f"response exceeds {limit} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 # ---------------------------------------------------------------------- zip
@@ -222,17 +299,17 @@ class GitHub:
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with _HTTP_OPENER.open(request, timeout=timeout) as response:
-                payload = response.read()
+                payload = (
+                    _read_limited(response, MAX_ARTIFACT_ZIP_BYTES * 2)
+                    if raw
+                    else response.read()
+                )
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")
             raise GitHubError(exc.code, detail, url) from exc
         except urllib.error.URLError as exc:
             raise HarnessError(f"network error for {url}: {exc.reason}") from exc
         if raw:
-            if len(payload) > MAX_ARTIFACT_ZIP_BYTES * 2:
-                raise HarnessError(
-                    f"response from {url} exceeds {MAX_ARTIFACT_ZIP_BYTES * 2} bytes"
-                )
             return payload
         if not payload:
             return None

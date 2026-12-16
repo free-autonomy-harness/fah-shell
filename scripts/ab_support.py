@@ -36,6 +36,8 @@ SECRET_VALUE_RES = (
     re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    # Bearer-токен: значение после схемы часто не похоже ни на один формат выше.
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"),
 )
 
 # Query-параметры часто содержат токены даже тогда, когда значение не похоже

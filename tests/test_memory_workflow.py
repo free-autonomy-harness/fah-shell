@@ -297,6 +297,15 @@ class MemoryFactsWorkflowTest(unittest.TestCase):
         self.assertNotIn("harness-output", joined)
         self.assertNotIn("meta.json", joined)
 
+    def test_readme_stage_b_contract_is_accurate(self) -> None:
+        # memory-facts.yml теперь в main (stage C merge): README описывает
+        # реальный файл, а «inputs только через env» относится к shell.
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        flat = " ".join(readme.split())
+        self.assertIn("`.github/workflows/memory-facts.yml`", flat)
+        self.assertIn("в shell-скрипты inputs идут только через `env`", flat)
+        self.assertNotIn("все inputs идут в шаги только через `env`", flat)
+
     def test_job_bounds(self) -> None:
         self.assertEqual(self.job["runs-on"], "ubuntu-latest")
         self.assertEqual(self.job["timeout-minutes"], 30)

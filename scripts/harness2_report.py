@@ -14,7 +14,7 @@ Scans a `runs/jb` directory produced by `harness2 --bench jb` (+ `harness2-judge
       "task": "<task_id[,task_id...]>",
       "solver_model": "...",
       "judge_model": "...",
-      "k": 1,
+      "k": <int | null>,                  # null: нет k или несколько разных
       "rows": <int>, "graded": <int>,
       "lab": {...},                      # run conditions from lab-manifest.json
       "tasks": [{"task_id": "...", "domain": "...", "rows": <int>,
@@ -189,6 +189,9 @@ def _read_json(path: Path):
     except FileNotFoundError:
         return None, f"missing: {path}"
     except json.JSONDecodeError as exc:
+        return None, f"unreadable JSON {path}: {exc}"
+    except UnicodeDecodeError as exc:
+        # Файл с не-UTF-8 байтами не должен ронять весь отчёт.
         return None, f"unreadable JSON {path}: {exc}"
     except OSError as exc:
         return None, f"unreadable {path}: {exc}"
@@ -514,6 +517,9 @@ def scan(root: Path) -> dict:
 
     graded = [r for r in rows if _is_graded(r)]
     ungraded = [r for r in rows if not _is_graded(r)]
+    # Поля есть, но вне 0..n_criteria / bool / не число: такие строки не graded
+    # и не должны молча давать score > 1 или отрицательный.
+    invalid_score_rows = [r for r in ungraded if _invalid_score_row(r)]
     score = round(sum(_frac(r) for r in graded) / len(graded), 4) if graded else None
 
     # --- judge detail files (per-criterion results) ----------------------
@@ -552,7 +558,7 @@ def scan(root: Path) -> dict:
         if task_id:
             tasks.add(task_id)
             domains.add(str(data.get("domain") or task_id.split("/", 1)[0]))
-        if isinstance(data.get("k"), int):
+        if isinstance(data.get("k"), int) and not isinstance(data.get("k"), bool):
             ks.add(data["k"])
         for e in data.get("errors") or []:
             summary_errors.append(str(e))
@@ -580,7 +586,7 @@ def scan(root: Path) -> dict:
             if task_id:
                 tasks.add(task_id)
                 domains.add(task_id.split("/", 1)[0])
-            if isinstance(row.get("k"), int):
+            if isinstance(row.get("k"), int) and not isinstance(row.get("k"), bool):
                 ks.add(row["k"])
 
     # --- namespace identity (models) --------------------------------------
@@ -627,6 +633,9 @@ def scan(root: Path) -> dict:
     elif runner_reason and _is_provider_reason(runner_reason):
         status = "provider_error"
         reason = runner_reason
+    elif invalid_score_rows:
+        status = "error"
+        reason = "invalid judged rows"
     elif rows or selections or artifacts["summaries"] or log_texts:
         status = "no_score"
         reason = judge_reason or "unknown"
@@ -670,6 +679,13 @@ def scan(root: Path) -> dict:
         errors.append(f"provider_error reason: {reason} (from runner output)")
     elif status == "error":
         errors.append(reason or "unknown error")
+    if invalid_score_rows:
+        entry = (
+            f"invalid judged rows: {len(invalid_score_rows)} row(s) with "
+            "n_passed/n_criteria outside 0..n_criteria or non-numeric/bool"
+        )
+        if entry not in errors:
+            errors.append(entry)
     if criteria_error:
         criteria_message = f"criteria breakdown unavailable: {criteria_error}"
         if criteria_message not in errors:
@@ -686,7 +702,9 @@ def scan(root: Path) -> dict:
         "task": ",".join(sorted(tasks)) or "unknown",
         "solver_model": solver_model or "unknown",
         "judge_model": judge_model or "unknown",
-        "k": sorted(ks)[0] if len(ks) == 1 else (sorted(ks) or None),
+        # Один тип во всех случаях: int или null. Несколько разных k
+        # несводимы к одному числу — null, а не список.
+        "k": sorted(ks)[0] if len(ks) == 1 else None,
         "rows": len(rows),
         "graded": len(graded),
         "lab": _lab_section(root),
@@ -704,9 +722,24 @@ def scan(root: Path) -> dict:
     return _redact_obj(report, collect_secrets())
 
 
+def _is_score_number(value) -> bool:
+    """Число, но не bool: True/False не являются счётом критериев."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def _is_graded(row: dict) -> bool:
+    """Строка даёт дробь только при 0 <= n_passed <= n_criteria."""
     n_passed, n_criteria = row.get("n_passed"), row.get("n_criteria")
-    return isinstance(n_passed, (int, float)) and isinstance(n_criteria, (int, float)) and n_criteria > 0
+    if not (_is_score_number(n_passed) and _is_score_number(n_criteria)):
+        return False
+    return n_criteria > 0 and 0 <= n_passed <= n_criteria
+
+
+def _invalid_score_row(row: dict) -> bool:
+    """Score-поля присутствуют, но не проходят тип/границы (не просто absent)."""
+    if row.get("n_passed") is None and row.get("n_criteria") is None:
+        return False
+    return not _is_graded(row)
 
 
 def _frac(row: dict) -> float:

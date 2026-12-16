@@ -43,6 +43,7 @@ from scripts.shell_support import (  # noqa: E402
     GitHub,
     HarnessError,
     contains_secret_value,
+    redact_by_secret_key,
     redact_obj,
     redact_secret_values,
     redact_secrets,
@@ -80,7 +81,10 @@ def load_validator(work_scripts: Path) -> Any:
 
 
 def load_draft(path: Path) -> list[dict[str, Any]]:
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HarnessError(f"draft {path} is not valid JSON: {exc}") from exc
     if isinstance(raw, dict):
         raw = raw.get("lessons")
     if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
@@ -91,9 +95,18 @@ def load_draft(path: Path) -> list[dict[str, Any]]:
 def load_snapshot(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"version": "empty", "lessons": []}
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or not isinstance(raw.get("lessons"), list):
-        raise HarnessError(f"snapshot {path} must contain a lessons list")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HarnessError(f"snapshot {path} is not valid JSON: {exc}") from exc
+    if (
+        not isinstance(raw, dict)
+        or not isinstance(raw.get("lessons"), list)
+        or not all(isinstance(item, dict) for item in raw["lessons"])
+    ):
+        raise HarnessError(
+            f"snapshot {path} must contain a lessons list of objects"
+        )
     return raw
 
 
@@ -135,35 +148,15 @@ def redact_quarantine_text(text: str) -> str:
     return _ENV_ASSIGNMENT.sub(lambda m: m.group(1) + "***", out)
 
 
-# Сегменты имени переменной, по которым считаем значение секретным.
-_SECRET_KEY_SEGMENTS = {"KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PRIVATE", "CREDENTIAL", "CREDENTIALS"}
-
-
-def _is_secret_key(key: str) -> bool:
-    segments = re.split(r"[^A-Za-z0-9]+", key.upper())
-    return any(segment in _SECRET_KEY_SEGMENTS for segment in segments)
-
-
 def redact_quarantine_value(value: Any) -> Any:
     """Рекурсивно отредатить строки в структуре карантинной записи.
 
-    Словарь с ключом-секретом (NVIDIA_API_KEY, AWS_SECRET_ACCESS_KEY, …):
-    значение заменяется на *** целиком — значение само по себе env-присваивания
-    не содержит и inline-regex его не поймал бы.
+    Общий helper redact_by_secret_key (shell_support) дополнительно маскирует
+    значение под ключом-секретом (NVIDIA_API_KEY, AWS_SECRET_ACCESS_KEY, …)
+    целиком: значение само по себе env-присваивания не содержит, и
+    inline-regex его не поймал бы.
     """
-    if isinstance(value, str):
-        return redact_quarantine_text(value)
-    if isinstance(value, list):
-        return [redact_quarantine_value(item) for item in value]
-    if isinstance(value, dict):
-        out = {}
-        for key, item in value.items():
-            if _is_secret_key(str(key)):
-                out[key] = "***"
-            else:
-                out[key] = redact_quarantine_value(item)
-        return out
-    return value
+    return redact_by_secret_key(value, redact_quarantine_text)
 
 
 def quarantine(
@@ -360,13 +353,20 @@ def facts(
         meta_path = tmp / "meta.json"
         if not meta_path.exists():
             raise HarnessError(f"run {run_id}: artifact has no meta.json")
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HarnessError(
+                f"run {run_id}: meta.json is not valid JSON: {exc}"
+            ) from exc
+        if not isinstance(meta, dict):
+            raise HarnessError(f"run {run_id}: meta.json must be an object")
 
         usage_rows: list[dict[str, Any]] = []
         for path in sorted(tmp.glob("usage*.json")):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
+            except (OSError, json.JSONDecodeError):
                 continue
             if isinstance(data, dict):
                 usage_rows.append(
@@ -380,6 +380,9 @@ def facts(
                 )
         checks: list[dict[str, Any]] = []
         for attempt in meta.get("attempts") or []:
+            if not isinstance(attempt, dict):
+                # attempts в артефакте не гарантированно список объектов.
+                continue
             if isinstance(attempt.get("verify"), list):
                 checks.extend(attempt["verify"])
         facts = {
@@ -401,6 +404,7 @@ def facts(
                     "error": a.get("error"),
                 }
                 for a in (meta.get("attempts") or [])
+                if isinstance(a, dict)
             ],
             "verify_checks": checks,
             "subagents": meta.get("subagents"),

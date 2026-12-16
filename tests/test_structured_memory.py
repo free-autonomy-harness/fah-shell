@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import tempfile
@@ -81,6 +82,63 @@ class StructuredMemoryTest(unittest.TestCase):
         self.assertEqual(
             [item["id"] for item in found], ["pages-source-only", "same-issue"]
         )
+
+    def test_exclude_issue_none_keeps_lessons_without_source_issue(self) -> None:
+        # exclude_issue=None означает «не исключать ничего»: урок без
+        # source_issue не должен пропадать из-за сравнения None == None.
+        without_issue = lesson()
+        without_issue.pop("source_issue")
+        items = [without_issue, lesson(id="same-issue", source_issue=10)]
+        common = dict(
+            target="sandbox",
+            title="Loading production Vite app",
+            body="Собранный dist на Pages",
+            task_type="frontend",
+            language="typescript",
+        )
+        found = memory.retrieve(items, exclude_issue=None, **common)
+        self.assertEqual(
+            sorted(item["id"] for item in found),
+            ["pages-source-only", "same-issue"],
+        )
+        # Явный exclude_issue по-прежнему исключает только совпавший урок.
+        found = memory.retrieve(items, exclude_issue=10, **common)
+        self.assertEqual([item["id"] for item in found], ["pages-source-only"])
+
+    def test_snapshot_skips_invalid_lesson_instead_of_failing(self) -> None:
+        # Один битый урок не отменяет всю память: контракт толерантности
+        # согласован с retrieve/eligible_lessons (fail-closed per lesson).
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.json"
+            raw = {
+                "version": "2026-12-02.1",
+                "lessons": [lesson(), {"id": "broken"}, "not-a-lesson"],
+            }
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            report: dict = {}
+            digest, lessons = memory.load_snapshot(path, report=report)
+            self.assertEqual([item["id"] for item in lessons], ["pages-source-only"])
+            self.assertEqual(report["skipped_invalid"], 2)
+            # Digest считается по сырому содержимому и не зависит от пропусков.
+            expected = hashlib.sha256(
+                json.dumps(raw, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            self.assertEqual(digest, expected)
+
+    def test_retrieve_orders_by_parsed_datetime(self) -> None:
+        # Строковая сортировка поставила бы "…T02:00:00+02:00" (== 00:00Z)
+        # выше "…T00:30:00Z", хотя второй момент позже.
+        older_tz = lesson(id="older-tz", created_at="2026-12-02T02:00:00+02:00")
+        newer_utc = lesson(id="newer-utc", created_at="2026-12-02T00:30:00Z")
+        found = memory.retrieve(
+            [older_tz, newer_utc],
+            target="sandbox",
+            title="Loading production Vite app",
+            body="Собранный dist на Pages",
+            task_type="frontend",
+            language="typescript",
+        )
+        self.assertEqual([item["id"] for item in found], ["newer-utc", "older-tz"])
 
     def test_render_marks_untrusted_and_hides_provenance_url(self) -> None:
         rendered = memory.render([lesson(source_run="https://secret.invalid/run")])
@@ -223,6 +281,14 @@ class RetrievalEnforcementTest(unittest.TestCase):
                 found, report = self.retrieve([lesson(created_at=bad)])
                 self.assertEqual(found, [])
                 self.assertEqual(report["skipped"], {"invalid": 1})
+
+    def test_ttl_days_and_source_issue_reject_bool(self) -> None:
+        # bool — подкласс int, но не счётчик дней и не номер issue.
+        for field in ("ttl_days", "source_issue"):
+            for value in (True, False):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaises(ValueError):
+                        memory.validate_lesson(lesson(**{field: value}))
 
     def test_invalid_outcomes_schema_fails_snapshot_load(self) -> None:
         bad = lesson(outcomes={"successes": "many"})

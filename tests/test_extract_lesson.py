@@ -167,6 +167,26 @@ class FactsPackageTest(unittest.TestCase):
             second = extractor.build_facts(artifact, run_id=RUN_ID)
         self.assertEqual(first, second)
 
+    def test_wall_seconds_mixed_naive_and_aware(self) -> None:
+        # naive трактуется как UTC: смешанные даты не дают TypeError.
+        run = {
+            "run_started_at": "2026-12-08T09:00:00",
+            "updated_at": "2026-12-08T10:05:00Z",
+        }
+        self.assertEqual(extractor._wall_seconds(run, []), 3900.0)
+        # Разные смещения одного момента приводятся к UTC до вычитания.
+        run = {
+            "run_started_at": "2026-12-08T09:00:00+00:00",
+            "updated_at": "2026-12-08T11:05:00+02:00",
+        }
+        self.assertEqual(extractor._wall_seconds(run, []), 300.0)
+        # Мусорная дата — fallback на сумму длительностей попыток.
+        run = {
+            "run_started_at": "not-a-date",
+            "updated_at": "2026-12-08T10:05:00Z",
+        }
+        self.assertEqual(extractor._wall_seconds(run, [{"duration_s": 12.0}]), 12.0)
+
     def test_missing_meta_is_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             empty = Path(tmp) / "empty"
@@ -242,6 +262,27 @@ class FailClosedParsingTest(unittest.TestCase):
                 extractor.call_nvidia("facts", model="m", api_key="k")
         finally:
             extractor.post_json = original
+
+    def test_empty_or_missing_choices_is_extract_error(self) -> None:
+        # choices=[] раньше давал IndexError вместо доменной ошибки.
+        for payload in (
+            {},
+            {"choices": []},
+            {"choices": "nope"},
+            {"choices": [None]},
+            {"choices": [{"message": None}]},
+            {"choices": [{"message": {"content": "  "}}]},
+        ):
+            with self.subTest(payload=payload):
+                original = extractor.post_json
+                extractor.post_json = (
+                    lambda url, body, headers, timeout, payload=payload: payload
+                )
+                try:
+                    with self.assertRaises(extractor.ExtractError):
+                        extractor.call_nvidia("facts", model="m", api_key="k")
+                finally:
+                    extractor.post_json = original
 
 
 class SchemaValidationTest(unittest.TestCase):
@@ -369,6 +410,25 @@ class QuarantineTest(unittest.TestCase):
             # Структура урока сохраняется (outcomes — словарь, а не строка).
             self.assertEqual(payload["lesson"]["outcomes"], {"successes": 1, "failures": 0})
 
+    def test_quarantine_masks_values_under_secret_key_names(self) -> None:
+        # Значение под ключом-секретом маскируется целиком, даже если само по
+        # себе не похоже на секрет (нет маркеров, которые ловит redaction).
+        opaque = "opaque-value-without-any-marker"
+        raw = valid_lesson(
+            outcomes={"successes": 1, "deploy_token": opaque},
+            extra_nested={"NVIDIA_API_KEY": opaque},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = extractor.quarantine_lesson(raw, "bad", Path(tmp) / "q")
+            blob = Path(path).read_text(encoding="utf-8")
+        self.assertNotIn(opaque, blob)
+        self.assertIn("***", blob)
+        payload = json.loads(blob)
+        self.assertEqual(payload["lesson"]["outcomes"]["deploy_token"], "***")
+        self.assertEqual(payload["lesson"]["extra_nested"]["NVIDIA_API_KEY"], "***")
+        # Обычные значения и структура сохраняются.
+        self.assertEqual(payload["lesson"]["outcomes"]["successes"], 1)
+
     def test_mixed_lessons_publish_only_valid_one(self) -> None:
         bad = valid_lesson(id="bad-lesson-id", action="https://example.invalid/x")
         good = valid_lesson(id="good-lesson-one")
@@ -455,6 +515,100 @@ class ExtractionFlowTest(unittest.TestCase):
                 json.loads(draft.read_text(encoding="utf-8")), {"lessons": []}
             )
 
+    def test_reextraction_merges_existing_draft_by_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            draft = root / "draft.json"
+            draft.write_text(
+                json.dumps(
+                    {
+                        "lessons": [
+                            valid_lesson(id="kept-lesson"),
+                            valid_lesson(id="same-lesson", symptom="старый симптом"),
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stub = NIMStub(
+                json.dumps(
+                    {
+                        "lessons": [
+                            valid_lesson(id="new-lesson"),
+                            valid_lesson(id="same-lesson", symptom="новый симптом"),
+                        ]
+                    }
+                )
+            )
+            original = extractor.post_json
+            extractor.post_json = stub
+            try:
+                report = extractor.extract_lesson(
+                    artifact_dir=artifact,
+                    out_path=draft,
+                    quarantine_dir=root / "quarantine",
+                    api_key="test-key",
+                )
+            finally:
+                extractor.post_json = original
+            data = json.loads(draft.read_text(encoding="utf-8"))
+            by_id = {item["id"]: item for item in data["lessons"]}
+            self.assertEqual(
+                sorted(by_id), ["kept-lesson", "new-lesson", "same-lesson"]
+            )
+            # Новое значение для того же id побеждает, старые записи живы.
+            self.assertEqual(by_id["same-lesson"]["symptom"], "новый симптом")
+            self.assertEqual(report["lesson_count"], 2)
+            self.assertEqual(report["draft_lesson_count"], 3)
+
+    def test_reextraction_force_overwrites_draft(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            draft = root / "draft.json"
+            draft.write_text(
+                json.dumps({"lessons": [valid_lesson(id="old-lesson")]}),
+                encoding="utf-8",
+            )
+            stub = NIMStub(json.dumps({"lessons": [valid_lesson(id="new-lesson")]}))
+            original = extractor.post_json
+            extractor.post_json = stub
+            try:
+                extractor.extract_lesson(
+                    artifact_dir=artifact,
+                    out_path=draft,
+                    quarantine_dir=root / "quarantine",
+                    api_key="test-key",
+                    force=True,
+                )
+            finally:
+                extractor.post_json = original
+            data = json.loads(draft.read_text(encoding="utf-8"))
+            self.assertEqual([item["id"] for item in data["lessons"]], ["new-lesson"])
+
+    def test_reextraction_with_broken_draft_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            draft = root / "draft.json"
+            draft.write_text("{not json", encoding="utf-8")
+            stub = NIMStub(json.dumps({"lessons": [valid_lesson()]}))
+            original = extractor.post_json
+            extractor.post_json = stub
+            try:
+                with self.assertRaises(extractor.ExtractError):
+                    extractor.extract_lesson(
+                        artifact_dir=artifact,
+                        out_path=draft,
+                        quarantine_dir=root / "quarantine",
+                        api_key="test-key",
+                    )
+            finally:
+                extractor.post_json = original
+            # Курированный (пусть и битый) draft не перезаписан.
+            self.assertEqual(draft.read_text(encoding="utf-8"), "{not json")
+
     def test_non_numeric_run_id_is_rejected_before_github(self) -> None:
         """Defense in depth: нечисловой run_id — ExtractError до GitHub."""
         for bad in ("../escape", "abc"):
@@ -498,6 +652,64 @@ class ExtractionFlowTest(unittest.TestCase):
                     out_path=root / "draft.json",
                     quarantine_dir=root / "quarantine",
                     api_key="test-key",
+                    github=github,
+                )
+
+    def test_run_name_must_be_explicit_agent_run(self) -> None:
+        # Пустое/отсутствующее имя раньше проходило (fail-open).
+        for name in ("", None, "core / lessons"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                artifact = write_artifact(root)
+                github = FakeGitHub(
+                    artifact, run={"name": name, "conclusion": "success"}
+                )
+                with self.assertRaises(extractor.ExtractError):
+                    extractor.extract_lesson(
+                        run_id=RUN_ID,
+                        out_path=root / "draft.json",
+                        quarantine_dir=root / "quarantine",
+                        api_key="test-key",
+                        github=github,
+                    )
+
+    def test_run_conclusion_must_be_explicit_success(self) -> None:
+        # Отсутствующий conclusion раньше трактовался как успех (fail-open).
+        for conclusion in ("", None, "failure", "cancelled"):
+            with self.subTest(conclusion=conclusion), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                artifact = write_artifact(root)
+                github = FakeGitHub(
+                    artifact,
+                    run={"name": f"agent {TARGET} issue-{ISSUE}", "conclusion": conclusion},
+                )
+                with self.assertRaises(extractor.ExtractError):
+                    extractor.extract_lesson(
+                        run_id=RUN_ID,
+                        out_path=root / "draft.json",
+                        quarantine_dir=root / "quarantine",
+                        api_key="test-key",
+                        github=github,
+                    )
+
+    def test_missing_artifact_status_allowed_only_for_local_artifact_dir(self) -> None:
+        meta = json.loads(json.dumps(META))
+        meta.pop("status")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root, meta=meta)
+            # Локальный --artifact-dir: status может отсутствовать (явный вход
+            # оператора, в т.ч. ручная фикстура)...
+            report = extractor.collect_facts(
+                artifact_dir=artifact, facts_out=root / "facts.json"
+            )
+            self.assertEqual(report["mode"], "facts")
+            # ...но скачанный run-артефакт обязан явно фиксировать success.
+            github = FakeGitHub(artifact)
+            with self.assertRaises(extractor.ExtractError):
+                extractor.collect_facts(
+                    run_id=RUN_ID,
+                    facts_out=root / "facts-run.json",
                     github=github,
                 )
 

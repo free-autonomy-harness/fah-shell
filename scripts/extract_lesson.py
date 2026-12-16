@@ -43,6 +43,7 @@ from scripts.shell_support import (  # noqa: E402
     GitHub,
     HarnessError,
     HTTP_OPENER,
+    redact_by_secret_key,
     redact_obj,
     redact_text,
 )
@@ -149,17 +150,29 @@ def _final_summary(artifact_dir: Path) -> str:
     return ""
 
 
+def _wall_timestamp(value: Any) -> datetime | None:
+    """ISO-8601 момент в UTC; naive трактуется как UTC, мусор → None.
+
+    Приведение к одной (aware UTC) шкале до вычитания: смешанные naive/aware
+    даты иначе дают TypeError вместо best-effort wall time.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
 def _wall_seconds(run: dict[str, Any] | None, attempts: list[dict[str, Any]]) -> Any:
     if run:
-        started = str(run.get("run_started_at") or "").strip()
-        updated = str(run.get("updated_at") or "").strip()
-        if started and updated:
-            try:
-                start_dt = datetime.fromisoformat(started.replace("Z", "+00:00"))
-                end_dt = datetime.fromisoformat(updated.replace("Z", "+00:00"))
-                return round((end_dt - start_dt).total_seconds(), 1)
-            except ValueError:
-                pass
+        start_dt = _wall_timestamp(run.get("run_started_at"))
+        end_dt = _wall_timestamp(run.get("updated_at"))
+        if start_dt is not None and end_dt is not None:
+            return round((end_dt - start_dt).total_seconds(), 1)
     durations = [
         item["duration_s"]
         for item in attempts
@@ -363,9 +376,17 @@ def call_nvidia(
         },
         timeout,
     )
-    choices = data.get("choices") or []
-    message = choices[0].get("message") if isinstance(choices[0], dict) else None
-    content = str((message or {}).get("content") or "").strip()
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        # Пустой/отсутствующий choices — ошибка формата ответа, а не IndexError.
+        raise ExtractError("NVIDIA API returned no choices")
+    first = choices[0]
+    message = first.get("message") if isinstance(first, dict) else None
+    content = (
+        str(message.get("content") or "").strip()
+        if isinstance(message, dict)
+        else ""
+    )
     if not content:
         raise ExtractError("NVIDIA API returned an empty answer")
     return content
@@ -473,15 +494,19 @@ def _safe_id(raw: Any) -> str:
 URL_RES = re.compile(r"https?://\S+", re.IGNORECASE)
 
 
+def _sanitize_quarantine_string(value: str) -> str:
+    return URL_RES.sub("[url-redacted]", redact_text(value))
+
+
 def _sanitize_quarantine_value(value: Any) -> Any:
-    """Рекурсивно вычистить секреты и URL из карантинной записи."""
-    if isinstance(value, str):
-        return URL_RES.sub("[url-redacted]", redact_text(value))
-    if isinstance(value, list):
-        return [_sanitize_quarantine_value(item) for item in value]
-    if isinstance(value, dict):
-        return {str(k): _sanitize_quarantine_value(v) for k, v in value.items()}
-    return value
+    """Рекурсивно вычистить секреты и URL из карантинной записи.
+
+    Общий helper shell_support.redact_by_secret_key дополнительно маскирует
+    значение под ключом-секретом (NVIDIA_API_KEY, deploy_token, …) целиком:
+    само значение может не содержать маркеров, и текстовый redaction его
+    не поймает.
+    """
+    return redact_by_secret_key(value, _sanitize_quarantine_string)
 
 
 def quarantine_lesson(raw: dict[str, Any], error: str, directory: Path) -> str:
@@ -537,7 +562,11 @@ def _load_facts(
 
     run: dict[str, Any] | None = None
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
-    if artifact_dir is None:
+    # Артефакт, скачанный из GitHub run, обязан быть явно успешным; локальный
+    # --artifact-dir оператор указывает сам, и у hand-made фикстуры status
+    # может отсутствовать (см. ниже). Если задан artifact_dir, run не качаем.
+    from_run = artifact_dir is None
+    if from_run:
         if not run_id:
             raise ExtractError("--run-id is required to download the artifact")
         client = github if github is not None else GitHub(os.environ.get("GH_TOKEN", ""))
@@ -545,11 +574,14 @@ def _load_facts(
             run = client.get_workflow_run(work_repo, run_id)
         except HarnessError as exc:
             raise ExtractError(f"GitHub API error for {work_repo}: {exc}") from exc
-        name = str(run.get("name") or "")
-        if name and not name.startswith("agent "):
+        # Fail-closed: пустое имя или отсутствующий conclusion не проходят.
+        # Раньше пустые значения пропускались, и любой run (в т.ч. чужой
+        # workflow) считался work/agent-прогоном.
+        name = str(run.get("name") or "").strip()
+        if not name.startswith("agent "):
             raise ExtractError(f"run {run_id} is not a work/agent run: {name!r}")
-        conclusion = str(run.get("conclusion") or "")
-        if conclusion and conclusion != "success":
+        conclusion = str(run.get("conclusion") or "").strip()
+        if conclusion != "success":
             raise ExtractError(
                 f"run {run_id} is not successful (conclusion={conclusion!r}): "
                 "уроки публикуются только по зелёному прогону"
@@ -569,13 +601,16 @@ def _load_facts(
         if temp_dir is not None:
             temp_dir.cleanup()
         raise
-    status = str(facts.get("status") or "")
-    if status and status != "success":
+    status = str(facts.get("status") or "").strip()
+    if status != "success" and (status or from_run):
         if temp_dir is not None:
             temp_dir.cleanup()
+        # Отсутствие status разрешено только для локального --artifact-dir:
+        # это явный вход оператора (в т.ч. ручная фикстура). Для скачанного
+        # run-артефакта meta.json обязан явно фиксировать success.
         raise ExtractError(
-            f"artifact status is {status!r}: уроки публикуются только по "
-            "успешному прогону"
+            f"artifact status is {status or None!r}: уроки публикуются только "
+            "по успешному прогону"
         )
     if facts_out is not None:
         write_json_atomic(facts_out, facts)
@@ -614,6 +649,30 @@ def collect_facts(
             temp_dir.cleanup()
 
 
+def _load_existing_draft(path: Path) -> list[dict[str, Any]]:
+    """Существующий draft для merge по id; битый файл — fail-closed.
+
+    Молча перезаписывать курированный черновик нельзя, поэтому нечитаемый
+    JSON или не-список уроков — ошибка с подсказкой про --force.
+    """
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ExtractError(
+            f"existing draft {path} is unreadable ({exc}); use --force to overwrite"
+        ) from exc
+    if isinstance(raw, dict):
+        raw = raw.get("lessons")
+    if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
+        raise ExtractError(
+            f"existing draft {path} must contain a lessons list; "
+            "use --force to overwrite"
+        )
+    return raw
+
+
 def extract_lesson(
     *,
     run_id: str | None = None,
@@ -626,8 +685,14 @@ def extract_lesson(
     api_key: str = "",
     timeout: int = 300,
     github: Any = None,
+    force: bool = False,
 ) -> dict[str, Any]:
-    """Opt-in путь с моделью: факты → NIM → валидация → draft.json."""
+    """Opt-in путь с моделью: факты → NIM → валидация → draft.json.
+
+    Повторное извлечение не затирает draft: новые уроки сливаются с уже
+    записанными по id (новое значение для того же id побеждает). ``force=True``
+    перезаписывает файл целиком.
+    """
     facts, temp_dir = _load_facts(
         run_id=run_id, artifact_dir=artifact_dir,
         work_repo=work_repo, facts_out=facts_out, github=github,
@@ -665,7 +730,14 @@ def extract_lesson(
                 f"(quarantined: {len(quarantined)}) — draft.json не создан"
             )
 
-        write_json_atomic(out_path, {"lessons": valid})
+        existing = [] if force else _load_existing_draft(out_path)
+        merged: dict[str, dict[str, Any]] = {
+            str(item.get("id")): item for item in existing
+        }
+        for item in valid:
+            merged[str(item["id"])] = item
+        draft_lessons = list(merged.values())
+        write_json_atomic(out_path, {"lessons": draft_lessons})
         return {
             "mode": "extract",
             "run_id": run_id,
@@ -674,6 +746,7 @@ def extract_lesson(
             "target": facts.get("target"),
             "issue": facts.get("issue"),
             "lesson_count": len(valid),
+            "draft_lesson_count": len(draft_lessons),
             "lessons": [item["id"] for item in valid],
             "quarantined": quarantined,
             "draft": str(out_path),
@@ -714,6 +787,11 @@ def main(argv: list[str] | None = None) -> int:
             "Без значения — DEFAULT_MODEL."
         ),
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="перезаписать --out целиком вместо merge по id с существующим draft",
+    )
     parser.add_argument("--timeout", type=int, default=300)
     args = parser.parse_args(argv)
 
@@ -743,6 +821,7 @@ def main(argv: list[str] | None = None) -> int:
                 model=model,
                 api_key=os.environ.get("NVIDIA_API_KEY", ""),
                 timeout=args.timeout,
+                force=args.force,
             )
     except ExtractError as exc:
         print(f"error: {exc}", file=sys.stderr)
