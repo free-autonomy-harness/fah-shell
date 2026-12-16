@@ -422,6 +422,26 @@ class SeedAndManifestTest(LabFixture):
         self.assertNotIn(FAKE_SECRET, text)
         self.assertNotIn("https://", text)
 
+    def test_memory_mode_recorded_in_manifest_and_report_lab(self):
+        proc = self._run({"HARNESS2_MEMORY_MODE": "retrieved"})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(self.manifest_path().read_text(encoding="utf-8"))
+        self.assertEqual(data["memory_mode"], "retrieved")
+        report = json.loads(
+            (self.lab / "runs" / self.run_id / "jb" / "sanitized" / "harness2-report.json")
+            .read_text(encoding="utf-8")
+        )
+        self.assertEqual(report["lab"]["memory_mode"], "retrieved")
+
+    def test_memory_mode_defaults_to_null_and_invalid_rejected(self):
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(self.manifest_path().read_text(encoding="utf-8"))
+        self.assertIsNone(data["memory_mode"])
+        proc = self._run({"HARNESS2_MEMORY_MODE": "shadow"})
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("HARNESS2_MEMORY_MODE must be baseline or retrieved", proc.stderr)
+
     def test_manifest_is_written_before_model_commands(self):
         proc = self._run()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

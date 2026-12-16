@@ -87,6 +87,7 @@ LAB_FIELDS = (
     "k",
     "mode",
     "offline",
+    "memory_mode",
     "upstream_commit",
     "dataset_revision",
     "solver_model",

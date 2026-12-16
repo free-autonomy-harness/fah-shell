@@ -45,6 +45,17 @@
 #   import harness2; для setup/check/run ещё install-check). Холодный или
 #   неполный снапшот → rc 5 с рецептом прогрева. setup в offline = verify-only.
 #
+# MEMORY MODE (AB, #195 slice 2):
+#   HARNESS2_MEMORY_MODE=baseline|retrieved — явный различитель режимов
+#   памяти поверх этого lab (baseline=без памяти, retrieved=с памятью, по
+#   конвенции ab_report.derive_mode). Пустое значение допустимо для обычных
+#   lab-прогонов вне A/B. Lab значение валидирует (иначе rc 2 до любых
+#   команд) и пишет в lab-manifest.json; переменная наследуется дочерними
+#   harness2-командами. Честное ограничение: pinned upstream harness2 в
+#   этом репо уроков в solver не инжектит — инъекция памяти остаётся
+#   ответственностью вызывающего harness/upstream, lab только фиксирует
+#   и пробрасывает режим.
+#
 # SEED / DATASET (M1):
 #   HARNESS2_SEED=<int> передаётся ОДИНАКОВО в harness2, harness2-judge и
 #   harness2-report (--seed); без переменной seed не передаётся.
@@ -72,6 +83,7 @@ RUN_ID="${HARNESS2_RUN_ID-local-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 COMMIT="6868817518876de8fd170c6a8354daca273b6191"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OFFLINE="${HARNESS2_OFFLINE:-0}"
+MEMORY_MODE="${HARNESS2_MEMORY_MODE:-}"
 SEED="${HARNESS2_SEED:-}"
 EXPECTED_DATASET_REVISION="${HARNESS2_EXPECTED_DATASET_REVISION:-}"
 
@@ -88,6 +100,16 @@ case "$OFFLINE" in
   0|1) ;;
   *)
     echo "HARNESS2_OFFLINE must be 0 or 1" >&2
+    exit 2
+    ;;
+esac
+
+# Memory mode — строго baseline|retrieved (или пусто вне A/B): неизвестный
+# режим не должен молча превращаться в один из двух A/B-режимов.
+case "$MEMORY_MODE" in
+  ""|baseline|retrieved) ;;
+  *)
+    echo "HARNESS2_MEMORY_MODE must be baseline or retrieved" >&2
     exit 2
     ;;
 esac
@@ -256,6 +278,7 @@ write_manifest() {
   H2_MAX_TASKS="$MAX_TASKS" \
   H2_SEED="$SEED" \
   H2_OFFLINE="$OFFLINE" \
+  H2_MEMORY_MODE="$MEMORY_MODE" \
   H2_COMMIT="$COMMIT" \
   H2_DATASET_REVISION="$DATASET_REVISION" \
   H2_SOLVER="$HARNESS2_SOLVER_MODEL" \
@@ -279,6 +302,7 @@ manifest = {
     "k": 1,
     "mode": "run",
     "offline": os.environ["H2_OFFLINE"] == "1",
+    "memory_mode": os.environ.get("H2_MEMORY_MODE") or None,
     "upstream_commit": os.environ["H2_COMMIT"],
     "dataset_revision": os.environ.get("H2_DATASET_REVISION") or None,
     "solver_model": os.environ["H2_SOLVER"],
@@ -343,6 +367,7 @@ if [ "$MODE" = "path" ]; then
   echo "RUNS_DIR=$RUNS_DIR"
   echo "SANITIZED_DIR=$SANITIZED_DIR"
   echo "OFFLINE=$OFFLINE"
+  echo "MEMORY_MODE=$MEMORY_MODE"
   echo "SEED=$SEED"
   echo "MANIFEST=$MANIFEST"
   exit 0

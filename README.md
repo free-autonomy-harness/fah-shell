@@ -12,6 +12,9 @@ Python/bash-оболочка рекурсии и анализа вокруг Fre
 - `scripts/harness2_report.py` — machine-readable отчёт с redaction секретов;
 - `scripts/ab_report.py` — агрегаты по режимам памяти, парные сравнения и
   baseline-проверки;
+- `scripts/ab_benchmark.py` + `benchmarks/ab_subset.json` — benchmark-контур
+  для A/B (#195, slices 1–2: фиксированное подмножество, пины model/seed/base SHA,
+  per-task quality-отчёт и исполнение плана через `harness2_lab.sh run`);
 - `scripts/probe_budget.py` — подсчёт экспериментальных probe-прогонов и их
   стоимости;
 - `scripts/structured_memory.py` — схема и retrieval опубликованных уроков
@@ -125,7 +128,8 @@ bash scripts/harness2_lab.sh demo
 ```
 
 Каждый run пишет metadata-only `runs/<run-id>/lab-manifest.json`: schema,
-run_id, bench, domain, max_tasks, seed, k, mode, offline, upstream_commit,
+run_id, bench, domain, max_tasks, seed, k, mode, offline, memory_mode,
+upstream_commit,
 dataset_revision, solver/improver/judge_model, judge_base_url_host, lab_dir —
 без ключей и полных URL. `harness2_report.py` выдаёт schema v2 с секциями
 `lab` и `tasks` (per-task rows); сохранённые v1-отчёты читаются через
@@ -194,6 +198,123 @@ python3 scripts/ab_compare.py \
 `--out` пишет результат в файл вместо stdout. Ничего не запускает и не
 меняет: только читает отчёты и печатает JSON/Markdown; exit `0` — успешно,
 `2` — вход не найден или непригоден.
+
+### Benchmark для A/B (#195, slices 1–2)
+
+`scripts/ab_benchmark.py` — benchmark-контур из `fah-core#195`:
+детерминированный subset loader, адаптер с фиксированным подмножеством
+задач, per-task отчёт и (slice 2) исполнение плана через существующий
+JobBench lab. Тело #195 предпочитает внешний SWE-bench Lite, но он целиком
+не тянется (инфраструктура и датасеты), поэтому офлайн-исполнение —
+локальные фикстуры поверх fallback-адаптера, живое исполнение — lab,
+а SWE-bench Lite/HumanEval+/MBPP+/LiveCodeBench принимаются loader-ом как
+backend пина фиксированного подмножества. Зафиксированное
+подмножество — `benchmarks/ab_subset.json`: пины model/seed/base SHA и список
+задач в манифесте (`subset_sha256` считается от канонического содержимого,
+порядок задач — порядок объявления; дубли запрещены).
+
+```bash
+# проверить пин подмножества (манифест без сети и модели)
+python3 scripts/ab_benchmark.py check --subset benchmarks/ab_subset.json
+
+# детерминированный план вызовов существующего JobBench lab (без запуска):
+# offline=1, один seed/модель, чанки по 1..3 задач на домен, timeout_s на вызов
+python3 scripts/ab_benchmark.py plan --subset benchmarks/ab_subset.json
+
+# живое исполнение плана через scripts/harness2_lab.sh run (slice 2;
+# нужны ключи lab в окружении, offline=1 по умолчанию):
+python3 scripts/ab_benchmark.py run-lab \
+  --subset benchmarks/ab_subset.json \
+  --report /tmp/ab-benchmark-report.json \
+  --markdown /tmp/ab-benchmark-report.md --strict
+
+# офлайн-прогон FixtureRunner по локальным фикстурам (пример, НЕ живые
+# результаты) с JSON+Markdown отчётом
+python3 scripts/ab_benchmark.py run \
+  --subset benchmarks/ab_subset.json \
+  --fixtures benchmarks/ab_fixture_results.example.json \
+  --report /tmp/ab-benchmark-report.json \
+  --markdown /tmp/ab-benchmark-report.md
+```
+
+Per-task результат фиксирует pass/fail, patch (`patch_ref`/`patch_size`),
+verify, retry (`attempts`/`pr_iterations`/`retry_count`), merge
+(`merged`/`merge_sha`) и `log_ref`. Отчёт `fah-shell-ab-benchmark-report/v1`
+показывает quality-метрики по режимам `baseline`/`retrieved` (pass rate,
+retry rate, verify success, реальный merge rate, размер патча) и сравнение
+по задачам (regressions/improvements, `comparable` только при совпадающих
+пинах и полных парах). Поля строк и агрегатов повторяют контракт
+`ab_report.py` (`rows`/`by_mode`/`by_pair`/`baseline_check`, unknown =
+`None`), поэтому benchmark-строки читаются теми же потребителями полей.
+
+#### Исполнение lab (slice 2): режимы, парсинг, таймауты
+
+`JobBenchLabRunner.run_task(task, mode, subset)` находит в плане полного
+subset чанк, содержащий задачу, и исполняет его существим вызовом
+`bash scripts/harness2_lab.sh run` с env плана (`HARNESS2_OFFLINE`,
+`HARNESS2_SEED`, `HARNESS2_DOMAIN`, `HARNESS2_MAX_TASKS=размер чанка`,
+модели) плюс свежими `HARNESS2_RUN_ID`/`HARNESS2_LAB_DIR`.
+`run_plan(subset, tasks)` исполняет все чанки по обоим режимам (порядок
+задача × baseline/retrieved); внутри одного инстанса чанк кэшируется на
+режим (`use_cache=False` отключает), поэтому `run_benchmark` не гоняет
+один lab-вызов по разу на задачу чанка.
+
+Режимы памяти. Существующий lab режимов baseline/retrieved не различал,
+поэтому slice 2 закладывает явный параметр `HARNESS2_MEMORY_MODE`:
+`baseline` — память выключена, `retrieved` — память включена (конвенция
+`ab_report.derive_mode`: baseline = `enabled=false, playbook=false`,
+retrieved = `enabled=true`). Lab значение строго валидирует
+(неизвестное — rc 2 до любых команд, включая `path`), пишет в
+`lab-manifest.json` (`memory_mode`) и пробрасывает дочерним командам;
+план публикует манифест режимов (`memory_modes`). Честное ограничение:
+pinned upstream harness2 уроков в solver через этот env не инжектит —
+инъекция памяти остаётся ответственностью вызывающего harness/upstream,
+а lab только фиксирует и пробрасывает режим. До появления такой инъекции
+`baseline` и `retrieved` прогоны lab сами по себе не являются научным
+A/B-доказательством эффекта памяти.
+
+Ограничение выбора задач. Lab выбирает задачи только доменом и числом
+(`--only-domains`/`--max-tasks`), task_id-селектора у него нет. Runner
+поэтому исполняет весь чанк и извлекает нужную задачу из per-task
+`tasks[]` в `harness2-report.json`; если задачи в отчёте нет (например,
+subset — не первые задачи домена в lab-порядке) — `BenchmarkError`,
+а не выдуманный результат.
+
+Маппинг lab-отчёта в per-task схему среза 1: `passed` — только при
+rc=0, `status=success`, `graded>=1` и `score==1.0`; `verify_passed` —
+то же условие (отдельного verify-suite в lab-отчёте нет, есть только
+judge-оценки); `attempts=1` (k=1); `patch_*`/`merged`/`pr_iterations` —
+`None` (lab-отчёт их не содержит); `wall_time_s` проставляется только
+для однозадачного чанка (иначе это время чанка, не задачи);
+`log_ref` — путь к sanitized `harness2-report.json` (или `lab-run:<id>`,
+если отчёт пришёл только в stdout); `model`/`seed` берутся из
+lab-манифеста, если есть, иначе из пина (env runner выставляет сам);
+`base_sha` — effective пин задачи (lab такого поля не имеет, а его
+`upstream_commit` пином subset не считается и в пин не подмешивается).
+Lab с ненулевым rc, но с разбираемым отчётом, даёт failed-результат
+(падение lab — данные прогона, `retry_reason` содержит rc/status/lab
+ошибку); расхождения model/seed из lab сохраняются и ловятся отчётом
+как `pinning_ok=false`, а не затираются.
+
+Таймауты и fail-closed. Каждый вызов плана несёт `timeout_s`
+(по умолчанию 3600; `--timeout-s` у `plan`/`run-lab` или параметр
+конструктора `JobBenchLabRunner(timeout_s=...)` переопределяет план);
+по таймауту убивается вся группа процесса lab. `BenchmarkError`
+(fail-closed, без имитации результата) — при отсутствии lab-скрипта,
+пустом плане, задаче вне subset/плана, недопустимом режиме, таймауте,
+нечитаемом/отсутствующем lab-отчёте и отсутствии задачи в отчёте.
+По умолчанию runner ставит `HARNESS2_OFFLINE=1` (`offline=False` /
+`run-lab --online` — явный opt-in в сеть/setup lab).
+
+Per-task `base_sha` override сохранён: если задача задаёт свой
+`base_sha`, проверка пинов в отчёте сверяет строку именно с effective
+пином этой задачи (override или глобальный пин subset), а регистр SHA
+канонизируется к lower-case везде (loader, нормализация, сверка).
+Глобальный пин в манифесте при этом остаётся пином по умолчанию.
+
+Осталось за slice 2 (#195): инъекция памяти в upstream/harness для
+настоящего A/B на lab-солвере и (при готовой инфраструктуре) замена
+fallback-подмножества на фиксированное подмножество SWE-bench Lite.
 
 ### Бюджет probe-прогонов
 
