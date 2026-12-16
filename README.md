@@ -12,6 +12,9 @@ Python/bash-оболочка рекурсии и анализа вокруг Fre
 - `scripts/harness2_report.py` — machine-readable отчёт с redaction секретов;
 - `scripts/ab_report.py` — агрегаты по режимам памяти, парные сравнения и
   baseline-проверки;
+- `scripts/ab_benchmark.py` + `benchmarks/ab_subset.json` — benchmark-контур
+  для A/B (#195, slice 1: фиксированное подмножество, пины model/seed/base SHA,
+  per-task quality-отчёт; живой baseline/retrieved — шаг 2);
 - `scripts/probe_budget.py` — подсчёт экспериментальных probe-прогонов и их
   стоимости;
 - `scripts/structured_memory.py` — схема и retrieval опубликованных уроков
@@ -194,6 +197,52 @@ python3 scripts/ab_compare.py \
 `--out` пишет результат в файл вместо stdout. Ничего не запускает и не
 меняет: только читает отчёты и печатает JSON/Markdown; exit `0` — успешно,
 `2` — вход не найден или непригоден.
+### Benchmark для A/B (#195, slice 1 — каркас без живого прогона)
+
+`scripts/ab_benchmark.py` — минимальный офлайн-каркас benchmark-контура из
+`fah-core#195`: детерминированный subset loader, адаптер с фиксированным
+подмножеством задач и per-task отчётом. Тело #195 предпочитает внешний
+SWE-bench Lite, но на slice 1 он целиком не тянется (инфраструктура и
+датасеты), поэтому исполнение — локальные фикстуры поверх fallback-адаптера,
+а SWE-bench Lite/HumanEval+/MBPP+/LiveCodeBench принимаются loader-ом как
+backend пина фиксированного подмножества для шага 2. Зафиксированное
+подмножество — `benchmarks/ab_subset.json`: пины model/seed/base SHA и список
+задач в манифесте (`subset_sha256` считается от канонического содержимого,
+порядок задач — порядок объявления; дубли запрещены).
+
+```bash
+# проверить пин подмножества (манифест без сети и модели)
+python3 scripts/ab_benchmark.py check --subset benchmarks/ab_subset.json
+
+# детерминированный план вызовов существующего JobBench lab (без запуска):
+# offline=1, один seed/модель, чанки по 1..3 задач на домен
+python3 scripts/ab_benchmark.py plan --subset benchmarks/ab_subset.json
+
+# офлайн-прогон FixtureRunner по локальным фикстурам (пример, НЕ живые
+# результаты) с JSON+Markdown отчётом
+python3 scripts/ab_benchmark.py run \
+  --subset benchmarks/ab_subset.json \
+  --fixtures benchmarks/ab_fixture_results.example.json \
+  --report /tmp/ab-benchmark-report.json \
+  --markdown /tmp/ab-benchmark-report.md
+```
+
+Per-task результат фиксирует pass/fail, patch (`patch_ref`/`patch_size`),
+verify, retry (`attempts`/`pr_iterations`/`retry_count`), merge
+(`merged`/`merge_sha`) и `log_ref`. Отчёт `fah-shell-ab-benchmark-report/v1`
+показывает quality-метрики по режимам `baseline`/`retrieved` (pass rate,
+retry rate, verify success, реальный merge rate, размер патча) и сравнение
+по задачам (regressions/improvements, `comparable` только при совпадающих
+пинах и полных парах). Поля строк и агрегатов повторяют контракт
+`ab_report.py` (`rows`/`by_mode`/`by_pair`/`baseline_check`, unknown =
+`None`), поэтому benchmark-строки читаются теми же потребителями полей.
+
+Осталось на шаг 2 (#195): живой baseline/retrieved прогон на модели —
+исполнение плана `plan` через `harness2_lab.sh run` с различителем режимов
+памяти и (при готовой инфраструктуре) замена fallback-подмножества на
+фиксированное подмножество SWE-bench Lite. `JobBenchLabRunner.run_task`
+этот шаг пока честно не имитирует (`BenchmarkError`), а не выдаёт фикстуру
+за живой результат.
 
 ### Бюджет probe-прогонов
 
