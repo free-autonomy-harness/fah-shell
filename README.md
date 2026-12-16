@@ -286,8 +286,10 @@ native CI и независимое `meta-review` на exact head SHA, зате�
   credentials; публикатор валидирует bundled-схемой этого репозитория
   (`scripts/structured_memory.py` рядом с `publish_lessons.py`): модель не
   вызывается, ключ модели шагу не виден;
-- публикация: `memory/draft.json` (в этом репозитории, стартовое значение
-  `{"lessons": []}`) → валидация → карантин невалидных → дедуп → versioned
+- публикация: `memory/draft.json` (в этом репозитории; мигрированный из
+  fah-core черновик — 2 урока без `evidence_contrast`, поэтому publish до
+  operator evidence уходит в карантин) → валидация → карантин невалидных →
+  дедуп → versioned
   snapshot `work-checkout/memory/published.json` + регенерация
   `work-checkout/memory/EXPERIENCE.md`; при пустом/без изменений результате
   — noop без PR;
