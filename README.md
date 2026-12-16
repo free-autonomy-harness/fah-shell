@@ -26,6 +26,9 @@ Python/bash-оболочка рекурсии и анализа вокруг Fre
   (offline/seed inputs; model secret только у run);
 - `.github/workflows/memory-facts.yml` — ручной stage B: facts-only выжимка
   прогона по `run_id`/`work_repo` (модель — только отдельный opt-in шаг);
+- `.github/workflows/memory-publish.yml` — ручной stage C: публикация
+  `memory/draft.json` этого репозитория в snapshot целевого work-репо
+  через PR (без авто-merge и без записи в основную ветку);
 - `tests/` — offline unit tests и проверки durable-путей/workflow.
 
 Отдельный аддитивный этап #231: MetaEvo/publishing-memory добавлен в этот
@@ -231,8 +234,9 @@ python3 scripts/publish_lessons.py facts --run-id 12345 --work-repo owner/repo \
   с TTL/outcomes/supersedes-фильтрами; уроки помечены как untrusted data;
 - на publish-пути обязателен `evidence_contrast` (P-H2.4); retrieval старых
   уроков без этого поля не ломается;
-- workflow/seed для публикации снапшота в этой цепочке нет; единственный
-  workflow этапа памяти — ручной `fah-shell / memory-facts` (stage B, ниже).
+- публикация снапшота — ручной доверенный `fah-shell / memory-publish`
+  (stage C, ниже): PR только создаётся, автоматически не принимается и в
+  основную ветку целевого репозитория напрямую не пишется.
 
 Изменения memory-контура в этом репозитории попадают в `main` только через PR:
 native CI и независимое `meta-review` на exact head SHA, затем trusted merge по
@@ -262,3 +266,34 @@ native CI и независимое `meta-review` на exact head SHA, зате�
 - в artifacts (`actions/upload-artifact`, 30 дней) попадают только redacted
   `facts.json`, `report.json` и `model-report.json` из `memory-stage-out/` —
   без сырого артефакта прогона, без draft и без карантина.
+
+### Stage C: manual memory-publish workflow
+
+`.github/workflows/memory-publish.yml` — только `workflow_dispatch`, это
+доверенная публикация черновика этого репозитория в целевой work-репо:
+
+- inputs: только `work_repo` (по умолчанию `free-autonomy-harness/fah-work`);
+  значение идёт в шаги только через `env`, валидация — fail-closed до любого
+  API-вызова: формат `owner/repo` и совпадение владельца с владельцем
+  этого репозитория; `permissions: contents: read`, параллельные запуски
+  не отменяются (`fah-shell-memory-publish`, `cancel-in-progress: false`);
+- запись — App token существующего pattern (`APP_ID`/`APP_PRIVATE_KEY`,
+  `actions/create-github-app-token@v2`), scoped ровно на репозиторий из
+  `work_repo` и ровно на `contents: write` + `pull-requests: write`;
+  без секретов шаг создания токена упадёт fail-closed;
+- целевой репозиторий чекаутится этим токеном в `work-checkout`
+  (`persist-credentials: false`), свой репозиторий — без persisted
+  credentials; публикатор валидирует bundled-схемой этого репозитория
+  (`scripts/structured_memory.py` рядом с `publish_lessons.py`): модель не
+  вызывается, ключ модели шагу не виден;
+- публикация: `memory/draft.json` (в этом репозитории, стартовое значение
+  `{"lessons": []}`) → валидация → карантин невалидных → дедуп → versioned
+  snapshot `work-checkout/memory/published.json` + регенерация
+  `work-checkout/memory/EXPERIENCE.md`; при пустом/без изменений результате
+  — noop без PR;
+- итог — только PR (`gh pr create` в `work_repo`, base `main`, новая ветка
+  `harness/memory-publish-*`): авто-merge нет, прямой записи в основную
+  ветку нет; оператор смотрит дифф перед принятием вручную;
+- в artifacts (`actions/upload-artifact`, 30 дней) попадают только
+  `report.json` и `quarantine/` из runner'а — без draft и без сырого
+  целевого checkout'а.
