@@ -28,9 +28,11 @@ def main() -> int:
         from harness2.preflight import check
 
         adapter = make_adapter("jb", None, "oc")
+        if adapter is None:
+            raise RuntimeError("make_adapter('jb', None, 'oc') returned None")
         errors = check(adapter, judge=False)
-    except (OSError, RuntimeError, ValueError) as exc:
-        errors = [str(exc)]
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        errors = [str(exc) or type(exc).__name__]
     for error in errors:
         print(f"FAIL: {error}")
     if errors:
