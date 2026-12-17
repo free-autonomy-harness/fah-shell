@@ -63,9 +63,18 @@ P-H2.1 (парная группировка): опциональный `--pairs 
 - `retrieved` — enabled=true (уроки в промпте);
 - `playbook`  — playbook=true, shadow=false, enabled=false (статические правила
   в промпте, снапшот не читается);
+- `full`      — enabled=true и playbook=true (обе memory-секции в промпте);
 - `shadow`    — shadow=true, enabled=false (отчёт пишется, prompt не менялся;
   это также playbook+shadow, где правила намеренно не попали в prompt);
 - `baseline`  — все режимы выключены или memory.json отсутствует.
+
+Фичи arm'а (features) берутся по приоритету: `--arms` (явный JSON
+`run -> [features]`) → `features.json` прогона → запись `ab_batch_report.json`
+(`--batch-report`) → вывод из memory.json (`derive_mode`). Агрегат
+`by_features` группирует прогоны по набору фич и считает tri-state rate
+(valid PR, verify): неизвестное значение не считается провалом и не занижает
+долю. Quality-поля остаются за `ab_quality` (детерминированно из артефактов
+прогона); батч-отчёт добавляет только features-разметку.
 """
 from __future__ import annotations
 
@@ -109,7 +118,21 @@ from scripts.ab_support import (  # noqa: E402
 )
 from scripts.usage import aggregate, number  # noqa: E402
 
-MODES = ("baseline", "shadow", "playbook", "retrieved")
+MODES = ("baseline", "shadow", "playbook", "retrieved", "full")
+
+#: Фичи arm'а по режиму памяти (features.json отсутствует → fallback).
+MODE_FEATURES: dict[str, list[str]] = {
+    "baseline": [],
+    "shadow": ["memory_shadow"],
+    "playbook": ["meta_evo_playbook"],
+    "retrieved": ["memory_lessons"],
+    "full": ["memory_full"],
+}
+#: Флаги, которые features.json добавляет к memory-режиму.
+FLAG_FEATURES = (
+    ("en_prompt", "en_prompt_ru_response"),
+    ("complexity_grading", "complexity_grading"),
+)
 
 # Конвенция имён подкаталогов артефактов: `pair<N>-<суффикс>` → пара `pair<N>`.
 PAIR_NAME_RE = re.compile(r"^(pair\d+)-")
@@ -119,15 +142,80 @@ def derive_mode(memory: dict[str, Any]) -> str:
     enabled = bool(memory.get("enabled"))
     shadow = bool(memory.get("shadow"))
     playbook = bool(memory.get("playbook"))
+    if shadow and not enabled:
+        # Shadow означает «prompt не менять»: playbook+shadow остаётся shadow.
+        return "shadow"
+    if enabled and playbook:
+        # Обе memory-секции в prompt: отдельный экспериментальный режим full.
+        return "full"
     if enabled:
         return "retrieved"
-    # playbook+shadow не меняет prompt и поэтому остаётся shadow-прогоном,
-    # а не отдельным экспериментальным режимом.
-    if playbook and not shadow:
+    if playbook:
         return "playbook"
-    if shadow:
-        return "shadow"
     return "baseline"
+
+
+def _flag_on(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() not in {"", "0", "false", "off", "no", "none"}
+
+
+def features_from_memory(memory: dict[str, Any]) -> list[str]:
+    """Фичи arm'а из memory.json (fallback, когда features.json нет)."""
+    return list(MODE_FEATURES.get(derive_mode(memory), []))
+
+
+def features_from_flags(data: dict[str, Any]) -> list[str]:
+    """Фичи arm'а из features.json: memory-режим + флаги Agent-шага."""
+    if not isinstance(data, dict) or not data:
+        return []
+    features: list[str] = []
+    mode = str(data.get("memory_mode") or "").strip().lower()
+    memory = data.get("memory") if isinstance(data.get("memory"), dict) else {}
+    if mode:
+        flags = {
+            "enabled": mode in {"retrieved", "full"},
+            "playbook": mode in {"playbook", "full"},
+            "shadow": mode == "shadow",
+        }
+        features.extend(features_from_memory(flags))
+    elif memory:
+        features.extend(features_from_memory(memory))
+    else:
+        features.extend(features_from_memory(data))
+    for feature, key in FLAG_FEATURES:
+        if _flag_on(data.get(key)):
+            features.append(feature)
+    return list(dict.fromkeys(features))
+
+
+def feature_key(features: list[str] | tuple[str, ...] | None) -> str:
+    """Ключ группы by_features: отсортированные фичи или bare."""
+    return "+".join(sorted(str(f) for f in (features or []))) or "bare"
+
+
+def features_of(
+    memory: dict[str, Any],
+    features_data: dict[str, Any] | None = None,
+    batch_info: dict[str, Any] | None = None,
+    arms_features: list[str] | None = None,
+) -> tuple[list[str], str]:
+    """Фичи arm'а и источник: --arms → features.json → batch report → memory.
+
+    Последняя ступень выводит memory-режим из memory.json (derive_mode):
+    без features.json и батч-отчёта старые прогоны группируются как раньше,
+    поэтому by_mode не меняется.
+    """
+    if arms_features is not None:
+        return list(arms_features), "arms"
+    if features_data:
+        return features_from_flags(features_data), "features.json"
+    if batch_info is not None:
+        return list(batch_info.get("features") or []), "batch-report"
+    return features_from_memory(memory), "memory"
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -229,6 +317,96 @@ def load_pairs(path: Path | None, strict: bool = False) -> dict[str, str]:
             )
         return {}
     return {str(k): str(v) for k, v in raw.items() if isinstance(v, (str, int))}
+
+
+def load_batch_index(path: Path | None, strict: bool = False) -> dict[str, Any]:
+    """Индекс ab_batch_report.json: features по issue и run_id.
+
+    Артефакты прогонов не всегда знают run_id (meta.json содержит issue), а
+    батч-отчёт содержит и issue, и run_id — индексируем по обоим ключам.
+    Quality-поля сюда намеренно не входят: лист сам считает их из артефактов
+    (`ab_quality.compute_valid_pr`), батч-отчёт даёт только features-разметку.
+    """
+    empty: dict[str, Any] = {"by_issue": {}, "by_run": {}, "pairs": {}}
+    if not path:
+        return empty
+    if not path.exists():
+        if strict:
+            raise ValueError(f"--batch-report: файл не найден: {path}")
+        return empty
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        if strict:
+            raise ValueError(f"--batch-report: не читается JSON ({path}): {exc}") from exc
+        return empty
+    if not isinstance(data, dict) or not isinstance(data.get("pairs"), list):
+        if strict:
+            raise ValueError(
+                f"--batch-report: ожидается JSON ab_batch_report.json с pairs[], "
+                f"получено {type(data).__name__}: {path}"
+            )
+        return empty
+    index: dict[str, Any] = {"by_issue": {}, "by_run": {}, "pairs": {}}
+    for entry in data["pairs"]:
+        if not isinstance(entry, dict):
+            continue
+        pair_name = entry.get("pair")
+        if pair_name:
+            index["pairs"][str(pair_name)] = entry
+        raw_features = entry.get("features")
+        features = raw_features if isinstance(raw_features, dict) else {}
+        for mode in MODES:
+            record = entry.get(mode)
+            if not isinstance(record, dict):
+                continue
+            info = {
+                "pair": pair_name,
+                "mode": mode,
+                "features": list(features.get(mode) or record.get("features") or []),
+                "arm_inputs": record.get("arm_inputs"),
+                "wall_s": record.get("wall_s"),
+                "cost_usd": record.get("cost_usd"),
+            }
+            issue = record.get("issue")
+            if issue is not None:
+                index["by_issue"][str(issue)] = info
+            run_id = record.get("run_id")
+            if run_id is not None:
+                index["by_run"][str(run_id)] = info
+    return index
+
+
+def load_arms(path: Path | None, strict: bool = False) -> dict[str, list[str]]:
+    """JSON ``run -> [features]`` из --arms (альтернатива --batch-report)."""
+    if not path:
+        return {}
+    if not path.exists():
+        if strict:
+            raise ValueError(f"--arms: файл не найден: {path}")
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        if strict:
+            raise ValueError(f"--arms: не читается JSON ({path}): {exc}") from exc
+        return {}
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError(
+                f"--arms: ожидается JSON-объект run -> [features], получено "
+                f"{type(raw).__name__}: {path}"
+            )
+        return {}
+    out: dict[str, list[str]] = {}
+    for run, value in raw.items():
+        if isinstance(value, str):
+            out[str(run)] = [value] if value else []
+        elif isinstance(value, list):
+            out[str(run)] = [str(item) for item in value if str(item).strip()]
+        elif strict:
+            raise ValueError(f"--arms: у {run!r} ожидается список фич, получено {value!r}")
+    return out
 
 
 def group_pairs(
@@ -348,11 +526,14 @@ def summarize_run(
     run_dir: Path,
     outcomes: dict[str, Any],
     dry_run_entry: dict[str, Any] | None = None,
+    batch: dict[str, Any] | None = None,
+    arms: dict[str, list[str]] | None = None,
 ) -> dict[str, Any] | None:
     meta = load_json(run_dir / "meta.json")
     if not meta:
         return None
     memory = load_json(run_dir / "memory.json")
+    features_data = load_json(run_dir / "features.json")
     usage = aggregate(run_dir)
     filtered = memory.get("filtered") or {}
     skipped = filtered.get("skipped") or {}
@@ -415,13 +596,31 @@ def summarize_run(
         # Явный valid_pr (конвенция fah-shell) — только fallback, когда
         # вычислить нечего; вычисленное значение всегда побеждает.
         valid_pr = bool_from_sources(sources, "valid_pr")
+    # features: явный --arms → features.json → ab_batch_report.json → memory.
+    info = None
+    if batch:
+        run_id = meta.get("run_id")
+        if run_id is None and isinstance(meta.get("run"), dict):
+            run_id = meta["run"].get("id")
+        if run_id is not None:
+            info = batch["by_run"].get(str(run_id))
+        if info is None and meta.get("issue") is not None:
+            info = batch["by_issue"].get(str(meta["issue"]))
+    arms_features = (
+        arms.get(run_dir.name) if arms and run_dir.name in arms else None
+    )
+    features, features_source = features_of(memory, features_data, info, arms_features)
     row = {
         "run": run_dir.name,
         "pair": None,
         "mode": derive_mode(memory),
+        "features": features,
+        "feature_key": feature_key(features),
+        "features_source": features_source,
         "status": meta.get("status"),
         "route": meta.get("route"),
         "model": meta.get("model"),
+        "issue": meta.get("issue"),
         "attempts": len([a for a in attempts if isinstance(a, dict) and a.get("kind") == "route"]),
         "wall_time_s": round(
             sum(number(a.get("duration_s")) for a in attempts if isinstance(a, dict)), 1
@@ -463,6 +662,8 @@ def build_report(
     outcomes_path: Path | None,
     pairs_path: Path | None = None,
     strict: bool = False,
+    batch_report_path: Path | None = None,
+    arms_path: Path | None = None,
 ) -> dict[str, Any]:
     outcomes: dict[str, Any] = {}
     if outcomes_path is None:
@@ -493,10 +694,14 @@ def build_report(
                     f"iterations}}, получено {type(raw).__name__}: {outcomes_path}"
                 )
     pairs = load_pairs(pairs_path, strict=strict)
+    batch = load_batch_index(batch_report_path, strict=strict)
+    arms = load_arms(arms_path, strict=strict)
     dry_run_entries = load_dry_run_entries(artifact_dir)
     rows: list[dict[str, Any]] = []
     for run_dir in sorted(p for p in artifact_dir.iterdir() if p.is_dir()):
-        row = summarize_run(run_dir, outcomes, dry_run_entries.get(run_dir.name))
+        row = summarize_run(
+            run_dir, outcomes, dry_run_entries.get(run_dir.name), batch, arms
+        )
         if row:
             rows.append(row)
     by_mode: dict[str, list[dict[str, Any]]] = {mode: [] for mode in MODES}
@@ -546,6 +751,33 @@ def build_report(
         values = [number(i.get(field)) for i in items if i.get(field) is not None]
         return round(sum(values) / len(values), 2) if values else None
 
+    def rate_summary(items: list[dict[str, Any]], field: str) -> dict[str, Any]:
+        """Tri-state rate: знаменатель — только известные True/False."""
+        known = [i[field] for i in items if isinstance(i.get(field), bool)]
+        if not known:
+            return {"known": 0, "passed": 0, "rate": None}
+        passed = sum(1 for value in known if value)
+        return {
+            "known": len(known),
+            "passed": passed,
+            "rate": round(passed / len(known), 4),
+        }
+
+    def regressions_of(items: list[dict[str, Any]]) -> tuple[int, int]:
+        """(прогонов с регрессией, прогонов с известным списком файлов)."""
+        known = [
+            i.get("regression_files") for i in items
+            if i.get("regression_files") is not None
+        ]
+        return sum(1 for files in known if files), len(known)
+
+    def avg_patch_files(items: list[dict[str, Any]]) -> float | None:
+        values = [
+            len(i["patch_files"]) for i in items
+            if isinstance(i.get("patch_files"), list)
+        ]
+        return round(sum(values) / len(values), 2) if values else None
+
     summary: dict[str, Any] = {}
     for mode in MODES:
         items = by_mode.get(mode) or []
@@ -579,10 +811,41 @@ def build_report(
             "retries_known_runs": len(known_retries),
             "cost_known_runs": len(known_costs),
         }
+
+    by_features: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_features.setdefault(row["feature_key"], []).append(row)
+    features_summary: dict[str, Any] = {}
+    for key, items in sorted(by_features.items()):
+        regressions, regression_known = regressions_of(items)
+        known_costs = [
+            float(i["cost_usd"]) for i in items
+            if isinstance(i.get("cost_usd"), (int, float))
+            and not isinstance(i.get("cost_usd"), bool)
+        ]
+        features_summary[key] = {
+            "features": list(items[0]["features"]),
+            "runs": len(items),
+            "little_data": len(items) < 3,
+            "valid_pr": rate_summary(items, "valid_pr"),
+            "verify_passed": rate_summary(items, "verify_passed"),
+            "merged_rate": merged_rate(items),
+            "revert_rate": revert_rate(items),
+            "avg_patch_size": avg(items, "patch_size"),
+            "avg_patch_files": avg_patch_files(items),
+            "regressions": regressions,
+            "regression_known": regression_known,
+            "avg_attempts": avg(items, "attempts"),
+            "avg_wall_time_s": avg(items, "wall_time_s"),
+            "total_cost_usd": round(sum(known_costs), 4) if known_costs else None,
+            "cost_known_runs": len(known_costs),
+            "avg_lessons_selected": avg(items, "lessons_selected"),
+        }
     by_pair = group_pairs(rows, pairs)
     report = {
         "rows": rows,
         "by_mode": summary,
+        "by_features": features_summary,
         "by_pair": by_pair,
         "baseline_check": baseline_prompt_check(artifact_dir, pairs),
     }
@@ -603,6 +866,20 @@ def _fmt_rate(value: Any) -> str:
     return f"{float(value):.0%}"
 
 
+def _fmt_tri_rate(value: Any) -> str:
+    """Tri-state rate из by_features: «50% (1/2)», «—» при нуле известных."""
+    if not isinstance(value, dict) or not value.get("known"):
+        return "—"
+    rate = value.get("rate")
+    if rate is None:
+        return "—"
+    return f"{rate:.0%} ({value.get('passed')}/{value.get('known')})"
+
+
+def _fmt_any(value: Any) -> str:
+    return "—" if value is None else str(value)
+
+
 def _fmt_quality(value: Any) -> str:
     if isinstance(value, bool):
         return "да" if value else "нет"
@@ -613,7 +890,33 @@ def render_markdown(report: dict[str, Any]) -> str:
     # Библиотечный вызов может получить неотредактированную структуру, поэтому
     # редактирование выполняется и на границе Markdown, а не только в CLI.
     report = redact_obj(report)
-    lines = ["# A/B: память агента (baseline vs shadow vs playbook vs retrieved)", ""]
+    lines = ["# A/B: память агента (baseline vs shadow vs playbook vs retrieved vs full)", ""]
+    features_agg = report.get("by_features") or {}
+    if features_agg:
+        lines += ["## По фичам arm'а: качество кода", ""]
+        lines.append(
+            "| features | runs | valid PR | verify | avg patch size/files "
+            "| regressions | merge/revert |"
+        )
+        lines.append("|---|---|---|---|---|---|---|")
+        for key, agg in features_agg.items():
+            marker = " ⚠ мало данных" if agg.get("little_data") else ""
+            merged, reverted = agg.get("merged_rate"), agg.get("revert_rate")
+            lines.append(
+                f"| {key}{marker} | {agg['runs']} "
+                f"| {_fmt_tri_rate(agg.get('valid_pr'))} "
+                f"| {_fmt_tri_rate(agg.get('verify_passed'))} "
+                f"| {_fmt_any(agg.get('avg_patch_size'))} / {_fmt_any(agg.get('avg_patch_files'))} "
+                f"| {agg.get('regressions', 0)}/{agg.get('regression_known', 0)} "
+                f"| {'—' if merged is None else f'{merged:.0%}'}/"
+                f"{'—' if reverted is None else f'{reverted:.0%}'} |"
+            )
+        lines += [
+            "",
+            "Rate считается только по известным значениям (tri-state: неизвестное "
+            "не считается провалом). При runs < 3 — «мало данных», выводов не делать.",
+        ]
+    lines += ["", "## По режимам памяти", ""]
     lines.append("| режим | прогонов | merged rate | revert rate | avg attempts | avg wall, с | cost, $ | уроков в промпте | valid PR rate | verify rate | merge rate |")
     lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
     for mode, agg in report["by_mode"].items():
@@ -712,6 +1015,17 @@ def render_markdown(report: dict[str, Any]) -> str:
                 "Нарушений нет: baseline-промпты побайтово идентичны внутри "
                 "каждой пары, флаги памяти (enabled/playbook) выключены."
             )
+    if features_agg:
+        lines += ["", "## Диагностика (не решающие метрики: wall-time и cost)", ""]
+        lines.append("| features | avg wall, с | cost, $ | avg attempts | avg уроков |")
+        lines.append("|---|---|---|---|---|")
+        for key, agg in features_agg.items():
+            lines.append(
+                f"| {key} | {_fmt_any(agg.get('avg_wall_time_s'))} "
+                f"| {_fmt_any(agg.get('total_cost_usd'))} "
+                f"| {_fmt_any(agg.get('avg_attempts'))} "
+                f"| {_fmt_any(agg.get('avg_lessons_selected'))} |"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -725,6 +1039,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pairs", type=Path, default=None,
                          help="JSON: run -> pair_id (пары A/B); fallback — имя "
                               "подкаталога pair<N>-...")
+    parser.add_argument("--batch-report", type=Path, default=None,
+                         help="ab_batch_report.json: features по issue/run_id")
+    parser.add_argument("--arms", type=Path, default=None,
+                         help="JSON: run -> [features] (альтернатива --batch-report)")
     parser.add_argument("--report", type=Path, default=None,
                         help="куда записать JSON-отчёт")
     parser.add_argument("--markdown", type=Path, default=None,
@@ -736,7 +1054,14 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 1
     try:
-        report = build_report(args.artifacts, args.outcomes, args.pairs, strict=True)
+        report = build_report(
+            args.artifacts,
+            args.outcomes,
+            args.pairs,
+            strict=True,
+            batch_report_path=args.batch_report,
+            arms_path=args.arms,
+        )
     except ValueError as exc:
         print(f"error: {redact_text(exc)}", file=sys.stderr)
         return 1
