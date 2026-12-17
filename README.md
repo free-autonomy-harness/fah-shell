@@ -416,13 +416,16 @@ native CI и независимое `meta-review` на exact head SHA, зате�
 
 - inputs: только `work_repo` (по умолчанию `free-autonomy-harness/fah-work`);
   значение идёт в шаги только через `env`, валидация — fail-closed до любого
-  API-вызова: формат `owner/repo` и совпадение владельца с владельцем
-  этого репозитория; `permissions: contents: read`, параллельные запуски
-  не отменяются (`fah-shell-memory-publish`, `cancel-in-progress: false`);
+  API-вызова: формат `owner/repo` и allowlist ровно `<owner>/fah-work`
+  (case-insensitive); downstream использует канонические outputs
+  `repo=<owner-lower>/fah-work` и `name=fah-work`; `permissions:
+  contents: read`, параллельные запуски не отменяются
+  (`fah-shell-memory-publish`, `cancel-in-progress: false`);
 - запись — App token существующего pattern (`APP_ID`/`APP_PRIVATE_KEY`,
-  `actions/create-github-app-token@v2`), scoped ровно на репозиторий из
-  `work_repo` и ровно на `contents: write` + `pull-requests: write`;
-  без секретов шаг создания токена упадёт fail-closed;
+  `actions/create-github-app-token@v2`), scoped ровно на канонический
+  `<owner>/fah-work` (output `name` шага Resolve) и ровно на
+  `contents: write` + `pull-requests: write`; без секретов шаг создания
+  токена упадёт fail-closed;
 - целевой репозиторий чекаутится этим токеном в `work-checkout`
   (`persist-credentials: false`), свой репозиторий — без persisted
   credentials; публикатор валидирует bundled-схемой этого репозитория
@@ -437,7 +440,23 @@ native CI и независимое `meta-review` на exact head SHA, зате�
   — noop без PR;
 - итог — только PR (`gh pr create` в `work_repo`, base `main`, новая ветка
   `harness/memory-publish-*`): авто-merge нет, прямой записи в основную
-  ветку нет; оператор смотрит дифф перед принятием вручную;
+  ветку нет; оператор смотрит дифф перед принятием вручную; шаг Open PR
+  строгий (`set -euo pipefail`) — битый `report.json` или ошибка
+  `gh pr create` валят шаг, безопасный fallback (`|| echo 0`) есть только
+  у `TOTAL`;
 - в artifacts (`actions/upload-artifact`, 30 дней) попадают только
   `report.json` и `quarantine/` из runner'а — без draft и без сырого
   целевого checkout'а.
+
+Job `publish` запускается только с `refs/heads/main` (`if: github.ref ==
+'refs/heads/main'`, полный ref, не `ref_name`) и объявляет
+`environment: memory-publish`. Это defense-in-depth от случайного запуска,
+а не граница безопасности: `workflow_dispatch` исполняет workflow-файл
+выбранного ref, поэтому кто может пушить в ветку, может запустить оттуда
+изменённую копию без guard'а. Настоящая граница — настройки environment
+`memory-publish` (deployment branch policy только `main`, required
+reviewers, environment secrets `APP_ID`/`APP_PRIVATE_KEY`) и/или branch
+protection + `CODEOWNERS` на `.github/workflows/`. Их задаёт только
+владелец в GitHub UI/API; код лишь объявляет environment, и тест проверяет
+только декларацию. Пока настройки не сделаны, GitHub создаст environment
+при первом запуске без защиты, и guard остаётся speed bump'ом.

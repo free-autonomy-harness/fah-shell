@@ -48,19 +48,28 @@ jobs:
             echo "::error::work_repo must be owner/repo" >&2
             exit 1
           fi
-          if [[ "$WORK_REPO" != "$REPO_OWNER/"* ]]; then
-            echo "::error::work_repo owner must match repository owner" >&2
+          # Allowlist ровно <owner>/fah-work: GitHub owner/repo
+          # регистронезависимы, поэтому сравнение в нижнем регистре.
+          if [[ "${WORK_REPO,,}" != "${REPO_OWNER,,}/fah-work" ]]; then
+            echo "::error::work_repo must be ${REPO_OWNER}/fah-work" >&2
             exit 1
           fi
 
+      # Канонические outputs для downstream: owner всегда из
+      # github.repository_owner в lower-case, имя репозитория всегда
+      # fah-work. Сырой input сюда не попадает (он может быть в другом
+      # регистре или с лишними сегментами).
       - name: Resolve work repo name
         id: work
         env:
           WORK_REPO: ${{ inputs.work_repo }}
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
-          echo "name=${WORK_REPO##*/}" >> "$GITHUB_OUTPUT"
-          echo "repo=${WORK_REPO}" >> "$GITHUB_OUTPUT"
+          {
+            echo "repo=${REPO_OWNER,,}/fah-work"
+            echo "name=fah-work"
+          } >> "$GITHUB_OUTPUT"
 
       # Пишущий App-токен: только содержимое и pull-requests целевого
       # репозитория; без APP_ID/APP_PRIVATE_KEY шаг упадёт fail-closed.
@@ -94,7 +103,7 @@ jobs:
       - name: Open PR with new snapshot
         env:
           GH_TOKEN: ${{ steps.work-write.outputs.token }}
-          WORK_REPO: ${{ inputs.work_repo }}
+          WORK_REPO: ${{ steps.work.outputs.repo }}
         run: |
           set -euo pipefail
           ADDED=$(python3 -c "import json;r=json.load(open('report.json'));print(len(r['added']))")
