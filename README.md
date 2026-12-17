@@ -22,7 +22,8 @@ Python/bash-оболочка рекурсии и анализа вокруг Fre
 - `scripts/extract_lesson.py` — facts-only по умолчанию; модель (NVIDIA NIM)
   вызывается только по явному opt-in флагу `--model`;
 - `scripts/publish_lessons.py` — доверенный offline-публикатор: валидация →
-  карантин невалидных → дедуп по id → versioned snapshot + `EXPERIENCE.md`;
+  карантин невалидных → канонический дедуп/конфликты по id → GC снапшота по
+  retention → versioned snapshot + `EXPERIENCE.md`;
 - `scripts/shell_support.py` — минимальные redaction/GitHub/zip-хелперы для
   memory-инструментов (реэкспорт из `ab_support`, без дублирования);
 - `.github/workflows/harness2-lab.yml` — ручной setup/check/demo/run
@@ -375,6 +376,25 @@ python3 scripts/publish_lessons.py facts --run-id 12345 --work-repo owner/repo \
   с TTL/outcomes/supersedes-фильтрами; уроки помечены как untrusted data;
 - на publish-пути обязателен `evidence_contrast` (P-H2.4); retrieval старых
   уроков без этого поля не ломается;
+- дедуп по id канонический: сравниваются нормализованные записи (strip
+  текстовых полей, `status`, `created_at` в aware UTC ISO, порядок ключей).
+  Совпавший id с идентичным содержимым — `duplicates`; id с другим
+  содержимым (или битый legacy-урок/дубль id в снапшоте) не перезаписывается
+  и попадает в `conflicts` отчёта с подсказкой `supersedes_hints` (новый id +
+  `supersedes: X`; старый останется для аудита и уйдёт из retrieval только
+  после публикации замены). Второй id автоматически не создаётся;
+- GC снапшота при публикации: удаляются только уроки, загруженные из
+  исходного снапшота, и только retired по `eligible_lessons(now)`
+  (superseded/expired/outcome_blocked/invalid) при возрасте строго > 180
+  дней (UTC; ровно 180 и меньше — keep). Keep-правила: подтверждённые
+  outcomes (`successes < 1`/`reverted`/`negative`, не-dict или
+  `successes: "many"` — keep без падения), битый/naive/будущий `created_at`,
+  дубли id в снапшоте, fixpoint по supersedes-цепочкам (заместитель, который
+  сам удаляется, не уносит замещаемого). Если в снапшоте нет ни одного
+  схемно-валидного урока, GC пропускается целиком (`no_valid_lessons`), а не
+  «удаляет всё». Отчёт: `gc.removed`, `gc.kept_by_reason`,
+  `conflicts`, `supersedes_hints`; `noop =` нет добавлений и нет GC-удалений
+  (карантин и конфликты сами по себе `noop` не сбрасывают);
 - публикация снапшота — ручной доверенный `fah-shell / memory-publish`
   (stage C, ниже): PR только создаётся, автоматически не принимается и в
   основную ветку целевого репозитория напрямую не пишется.
@@ -434,10 +454,12 @@ native CI и независимое `meta-review` на exact head SHA, зате�
 - публикация: `memory/draft.json` (в этом репозитории; мигрированный из
   fah-core черновик — 2 урока без `evidence_contrast`, поэтому publish до
   operator evidence уходит в карантин) → валидация → карантин невалидных →
-  дедуп → versioned
-  snapshot `work-checkout/memory/published.json` + регенерация
+  канонический дедуп/конфликты → GC снапшота по retention (>180 дней,
+  keep-правила и fixpoint; см. раздел памяти) → versioned snapshot
+  `work-checkout/memory/published.json` + регенерация
   `work-checkout/memory/EXPERIENCE.md`; при пустом/без изменений результате
-  — noop без PR;
+  — noop без PR. GC-only прогон (0 добавлений, но удаления есть) тоже
+  записывает снапшот и открывает PR: удаления не теряются;
 - итог — только PR (`gh pr create` в `work_repo`, base `main`, новая ветка
   `harness/memory-publish-*`): авто-merge нет, прямой записи в основную
   ветку нет; оператор смотрит дифф перед принятием вручную; шаг Open PR
