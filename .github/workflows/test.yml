@@ -28,3 +28,30 @@ jobs:
         run: bash -n scripts/harness2_lab.sh
       - name: No-model lab path smoke
         run: bash scripts/harness2_lab.sh path
+
+  # Schema parity vs fah-work (§7.2/§9.2 SHELL_MEMORY_HARDENING): SchemaParityTest
+  # сравнивает REQUIRED/ALLOWED/TEXT_FIELDS и validate_lesson bundled-копии с
+  # work-копией и skip'ается без HARNESS_WORK_CHECKOUT. Пин — exact SHA
+  # fah-work@origin/main на момент T34 (ff95a78c…); бампить осознанно вместе
+  # со схемой, а не следить за main молча.
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout pinned fah-work
+        uses: actions/checkout@v4
+        with:
+          repository: free-autonomy-harness/fah-work
+          ref: ff95a78c99a10f9ff2b5a3b59a2ddf5bc27cc4f5
+          path: fah-work-pin
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Schema parity vs pinned fah-work
+        env:
+          HARNESS_WORK_CHECKOUT: ${{ github.workspace }}/fah-work-pin
+        run: python -m unittest tests.test_publish_lessons.SchemaParityTest -v
