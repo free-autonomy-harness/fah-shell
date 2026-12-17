@@ -76,6 +76,57 @@ class PatchStatsTest(unittest.TestCase):
                          (5, ["src/a.py", "src/b.py"]))
         self.assertEqual(ab_quality.parse_patch_text(""), (0, []))
 
+    def test_hunk_content_looking_like_headers_counted(self) -> None:
+        """Внутри hunk'а `+++`/`---` — строки патча, а не заголовки файлов."""
+        patch = (
+            "diff --git a/f.py b/f.py\n"
+            "--- a/f.py\n"
+            "+++ b/f.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            "-old\n"
+            "+++ added content\n"
+            "--- removed content\n"
+        )
+        self.assertEqual(ab_quality.parse_patch_text(patch), (3, ["f.py"]))
+
+    def test_patch_path_with_spaces(self) -> None:
+        """Пробелы в имени файла не режут путь из diff --git."""
+        patch = (
+            "diff --git a/a b.txt b/a b.txt\n"
+            "--- a/a b.txt\t\n"
+            "+++ b/a b.txt\t\n"
+            "@@ -1 +1,2 @@\n"
+            "-old\n"
+            "+new\n"
+            "+second\n"
+        )
+        self.assertEqual(ab_quality.parse_patch_text(patch), (3, ["a b.txt"]))
+
+    def test_plain_unified_diff_two_files(self) -> None:
+        """Без diff --git: hunk заканчивается по счётчикам @@, заголовки файлов
+        следующего файла не считаются строками патча."""
+        patch = (
+            "--- a/x.py\n"
+            "+++ b/x.py\n"
+            "@@ -1 +1 @@\n"
+            "-a\n"
+            "+b\n"
+            "--- a/y.py\n"
+            "+++ b/y.py\n"
+            "@@ -1 +1 @@\n"
+            "-c\n"
+            "+d\n"
+        )
+        self.assertEqual(ab_quality.parse_patch_text(patch), (4, ["x.py", "y.py"]))
+
+    def test_binary_diff_without_headers_keeps_path(self) -> None:
+        patch = (
+            "diff --git a/img.png b/img.png\n"
+            "index 1111111..2222222 100644\n"
+            "Binary files a/img.png and b/img.png differ\n"
+        )
+        self.assertEqual(ab_quality.parse_patch_text(patch), (0, ["img.png"]))
+
     def test_patch_stats_from_dir_missing_and_empty(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp)
@@ -537,10 +588,12 @@ class AggregatesCompatTest(QualityFixture):
         path = self.write_outcomes({"run-det": {"scope_files": ["src/keep.py"]}})
         first = build_report(self.dir, path)
         second = build_report(self.dir, path)
+        # Без sort_keys: стабилен сам порядок ключей/списков, не только значения.
         self.assertEqual(
-            json.dumps(first, sort_keys=True),
-            json.dumps(second, sort_keys=True),
+            json.dumps(first, ensure_ascii=False),
+            json.dumps(second, ensure_ascii=False),
         )
+        self.assertEqual(render_markdown(first), render_markdown(second))
         self.assertEqual(
             by_run(first)["run-det"]["regression_files"],
             ["src/a.py", "src/z.py"],
