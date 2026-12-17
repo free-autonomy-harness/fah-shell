@@ -14,10 +14,13 @@
   persisted credentials;
 - publish запускается по bundled-схеме этого репозитория (без лишних
   publisher-флагов и без модели), PR создаётся, но не принимается;
-- upload содержит только report.json и quarantine/ на 30 дней.
+- upload содержит только report.json и quarantine/ на 30 дней;
+- F7: Open PR стартует с `set -euo pipefail`, счётчики из report.json
+  fail-closed (fallback только у TOTAL), `gh pr create` не подавляется.
 
 И динамически: shell-валидация inputs реально принимает/отвергает
-случаи (ловит битые regex), черновик несёт мигрированные из fah-core уроки.
+случаи (ловит битые regex), `bash -n` проходит по каждому run-блоку,
+черновик несёт мигрированные из fah-core уроки.
 """
 from __future__ import annotations
 
@@ -332,6 +335,48 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertIn("PR не мержится автоматически", run)
         # Noop-гард: без добавленных уроков и изменений PR не открывается.
         self.assertIn('[ "$ADDED" = "0" ] && [ "$CHANGED" = "0" ]', run)
+
+    def test_open_pr_step_strict_shell_with_only_safe_fallbacks(self) -> None:
+        """F7: строгий shell; fallback только у TOTAL, остальные счётчики падают.
+
+        §6 предполагал `gh pr create … || echo`; живой контракт fail-closed
+        (коммит 6fbf0ae) сохранён намеренно и проверяется выше отдельным
+        тестом. Здесь — вторая половина §6: безопасный `TOTAL=… || echo 0`
+        и отсутствие `||` у остальных присваиваний из report.json.
+        """
+        run = self._step("Open PR with new snapshot")["run"]
+        self.assertEqual(run.strip().splitlines()[0], "set -euo pipefail")
+        total_lines = [
+            line for line in run.splitlines() if line.strip().startswith("TOTAL=")
+        ]
+        self.assertEqual(len(total_lines), 1)
+        self.assertIn("2>/dev/null || echo 0", total_lines[0])
+        # ADDED/VERSION/QUARANTINED/WITH_CONTRAST намеренно без fallback:
+        # битый report.json валит шаг, частичный PR не публикуется.
+        for var in ("ADDED", "VERSION", "QUARANTINED", "WITH_CONTRAST"):
+            lines = [
+                line
+                for line in run.splitlines()
+                if line.strip().startswith(f"{var}=")
+            ]
+            self.assertEqual(len(lines), 1, var)
+            self.assertNotIn("||", lines[0], var)
+
+    def test_every_run_block_is_valid_bash(self) -> None:
+        """F7: `bash -n` по каждому run-блоку workflow."""
+        run_steps = [step for step in self.steps if step.get("run")]
+        self.assertTrue(run_steps)
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "step.sh"
+            for step in run_steps:
+                with self.subTest(step=step.get("name")):
+                    script.write_text(step["run"], encoding="utf-8")
+                    proc = subprocess.run(
+                        ["bash", "-n", str(script)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def _run_open_pr_step(self, gh_rc: int) -> subprocess.CompletedProcess:
         run = self._step("Open PR with new snapshot")["run"]
