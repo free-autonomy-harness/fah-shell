@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""Harness² candidate report (slice 1) for a two-candidate run directory.
+
+Reads a run directory of the Harness² "two candidates + final assembler"
+stage, validates it, and writes a machine-readable JSON report plus a
+markdown table.  The script is a pure reader: patches are measured and
+hashed, never executed, and no network call is made.
+
+Run directory layout (exactly two candidates)::
+
+    <run-dir>/
+      A/
+        patch.diff
+        meta.json          # {"model": "...", "strategy": "...",
+                           #  "verify": {"verdict": "pass"|"fail",
+                           #             "attempts": <int >= 0>}}
+      B/
+        patch.diff
+        meta.json
+      assembler/           # optional assembler output
+        decision.md        # DECISION: A|B|MERGED|REWRITTEN + rationale
+        patch.diff         # final patch: required (non-empty) for
+                           # MERGED/REWRITTEN, absent/empty for A|B
+
+Validation is fail-closed: anything other than exactly the candidates ``A``
+and ``B`` with distinct ``model`` and ``strategy`` values and non-empty
+patches exits with code 2 and writes nothing.
+
+The assembler ``DECISION`` line is parsed strictly as data (never as an
+instruction) and kept verbatim in ``decision_raw``.  A missing, conflicting
+or unsupported decision falls back to a deterministic ranking:
+
+    verify pass > fail, then attempts ascending, then patch size
+    ascending, then candidate name ascending.
+
+The fallback winner is written as ``fallback_decision`` (only when the
+fallback is actually used; ``decision``/``decision_source`` always describe
+the effective decision).
+
+Outputs (inside ``--out``):
+  - ``candidate_report.json`` -- schema ``harness2-candidate-report/v1``;
+  - ``candidate_report.md``   -- markdown summary and candidate table.
+
+Secrets: values of ``*_KEY``/``*_TOKEN``/``*_SECRET`` environment variables
+and credential-shaped tokens are redacted from every string in both outputs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.ab_support import redact_obj  # noqa: E402
+
+SCHEMA = "harness2-candidate-report/v1"
+CANDIDATE_NAMES = ("A", "B")
+DECISIONS = ("A", "B", "MERGED", "REWRITTEN")
+VERDICTS = ("pass", "fail")
+ASSEMBLER_DIR = "assembler"
+META_FILE = "meta.json"
+PATCH_FILE = "patch.diff"
+DECISION_FILE = "decision.md"
+JSON_NAME = "candidate_report.json"
+MARKDOWN_NAME = "candidate_report.md"
+
+# DECISION is a data marker at the start of a line; only the first token is
+# the decision, the rest of the line (if any) is kept in the raw text.
+DECISION_RE = re.compile(r"^[ \t]*DECISION[ \t]*:[ \t]*(\S+)")
+
+
+class ReportError(Exception):
+    """Fail-closed input error; the CLI turns it into exit code 2."""
+
+
+# --------------------------------------------------------------------------- helpers
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise ReportError(f"missing: {path}") from exc
+    except json.JSONDecodeError as exc:
+        raise ReportError(f"invalid JSON in {path}: {exc}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ReportError(f"unreadable {path}: {exc}") from exc
+
+
+def _non_empty_str(meta: dict, key: str, where: Path) -> str:
+    value = meta.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ReportError(f"{where}: '{key}' must be a non-empty string")
+    return value.strip()
+
+
+def _verify(meta: dict, where: Path) -> dict:
+    verify = meta.get("verify")
+    if not isinstance(verify, dict):
+        raise ReportError(f"{where}: 'verify' must be an object with verdict/attempts")
+    verdict = verify.get("verdict")
+    if not isinstance(verdict, str) or verdict.strip().lower() not in VERDICTS:
+        raise ReportError(
+            f"{where}: 'verify.verdict' must be one of {'/'.join(VERDICTS)}"
+        )
+    attempts = verify.get("attempts")
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
+        raise ReportError(f"{where}: 'verify.attempts' must be a non-negative integer")
+    return {"verdict": verdict.strip().lower(), "attempts": attempts}
+
+
+def _patch_summary(path: Path) -> dict:
+    """Size/hash of a candidate patch; empty patches fail closed."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError as exc:
+        raise ReportError(f"missing: {path}") from exc
+    except OSError as exc:
+        raise ReportError(f"unreadable {path}: {exc}") from exc
+    if not raw.strip():
+        raise ReportError(f"empty patch: {path}")
+    return {
+        "bytes": len(raw),
+        "lines": len(raw.splitlines()),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+# --------------------------------------------------------------------------- input
+def collect_candidates(run_dir: Path) -> list[dict]:
+    """Read and validate exactly the candidates A and B (fail closed)."""
+    if not run_dir.is_dir():
+        raise ReportError(f"run dir not found: {run_dir}")
+    try:
+        entries = sorted(run_dir.iterdir(), key=lambda entry: entry.name)
+    except OSError as exc:
+        raise ReportError(f"unreadable run dir {run_dir}: {exc}") from exc
+
+    names: list[str] = []
+    for entry in entries:
+        if not entry.is_dir() or entry.name == ASSEMBLER_DIR:
+            continue
+        if (entry / META_FILE).exists() or (entry / PATCH_FILE).exists():
+            names.append(entry.name)
+
+    if len(names) != 2:
+        found = f" ({', '.join(names)})" if names else ""
+        raise ReportError(f"expected exactly 2 candidates, found {len(names)}{found}")
+    if set(names) != set(CANDIDATE_NAMES):
+        raise ReportError(
+            "candidate directories must be named A and B, "
+            f"found: {', '.join(names)}"
+        )
+
+    candidates: list[dict] = []
+    for name in CANDIDATE_NAMES:
+        base = run_dir / name
+        meta_path = base / META_FILE
+        meta = _read_json(meta_path)
+        if not isinstance(meta, dict):
+            raise ReportError(f"{meta_path}: meta.json must be a JSON object")
+        candidates.append(
+            {
+                "name": name,
+                "model": _non_empty_str(meta, "model", meta_path),
+                "strategy": _non_empty_str(meta, "strategy", meta_path),
+                "verify": _verify(meta, meta_path),
+                "patch": _patch_summary(base / PATCH_FILE),
+            }
+        )
+
+    if candidates[0]["model"] == candidates[1]["model"]:
+        raise ReportError("candidates must use different models")
+    if candidates[0]["strategy"] == candidates[1]["strategy"]:
+        raise ReportError("candidates must use different strategies")
+    return candidates
+
+
+def read_assembler(run_dir: Path) -> dict | None:
+    """Read the optional assembler output; invalid output never decides."""
+    assembler_dir = run_dir / ASSEMBLER_DIR
+    decision_path = assembler_dir / DECISION_FILE
+    patch_path = assembler_dir / PATCH_FILE
+    decision_exists = decision_path.is_file()
+    patch_exists = patch_path.is_file()
+    if not decision_exists and not patch_exists:
+        return None
+
+    notes: list[str] = []
+    text = ""
+    if decision_exists:
+        try:
+            text = decision_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            notes.append(f"unreadable assembler decision: {exc}")
+
+    lines = text.splitlines()
+    matches = [
+        (index, line, match.group(1))
+        for index, line in enumerate(lines)
+        if (match := DECISION_RE.match(line))
+    ]
+    tokens = {token for _, _, token in matches}
+    decision = next(iter(tokens)) if len(tokens) == 1 else None
+    if len(tokens) > 1:
+        notes.append("conflicting DECISION lines")
+    elif not matches:
+        notes.append(f"no DECISION line in {ASSEMBLER_DIR}/{DECISION_FILE}")
+    if decision is not None and decision not in DECISIONS:
+        notes.append(f"unsupported DECISION value: {decision}")
+        decision = None
+
+    patch: dict | None = None
+    patch_error = False
+    if patch_exists:
+        try:
+            raw = patch_path.read_bytes()
+            patch = {
+                "bytes": len(raw),
+                "lines": len(raw.splitlines()),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "empty": not raw.strip(),
+            }
+        except OSError as exc:
+            notes.append(f"unreadable assembler patch: {exc}")
+            patch_error = True
+
+    valid = False
+    final_patch_source: str | None = None
+    if decision in ("A", "B"):
+        if patch is not None and not patch["empty"]:
+            notes.append("assembler patch must be empty for DECISION A|B")
+        else:
+            valid = True
+            final_patch_source = decision
+    elif decision in ("MERGED", "REWRITTEN"):
+        if patch is None or patch["empty"]:
+            notes.append(f"DECISION {decision} requires a non-empty assembler patch")
+        else:
+            valid = True
+            final_patch_source = "assembler"
+    if patch_error:
+        valid = False
+
+    matched_indexes = {index for index, _, _ in matches}
+    rationale = "\n".join(
+        line for index, line in enumerate(lines) if index not in matched_indexes
+    ).strip()
+
+    return {
+        "present": True,
+        "valid": valid,
+        "decision": decision,
+        "decision_raw": matches[0][1] if matches else None,
+        "rationale": rationale or None,
+        "patch": patch,
+        "final_patch_source": final_patch_source,
+        "notes": notes,
+    }
+
+
+# --------------------------------------------------------------------------- report
+def rank_candidates(candidates: list[dict]) -> list[dict]:
+    """Deterministic fallback order: verify pass > fail, attempts, size, name."""
+
+    def sort_key(candidate: dict) -> tuple:
+        return (
+            0 if candidate["verify"]["verdict"] == "pass" else 1,
+            candidate["verify"]["attempts"],
+            candidate["patch"]["bytes"],
+            candidate["name"],
+        )
+
+    ranking = []
+    for rank, candidate in enumerate(sorted(candidates, key=sort_key), start=1):
+        ranking.append(
+            {
+                "rank": rank,
+                "name": candidate["name"],
+                "verify": candidate["verify"]["verdict"],
+                "attempts": candidate["verify"]["attempts"],
+                "patch_bytes": candidate["patch"]["bytes"],
+            }
+        )
+    return ranking
+
+
+def build_report(run_dir: Path) -> dict:
+    """Validate the run directory and build the (redacted) report document."""
+    candidates = collect_candidates(run_dir)
+    assembler = read_assembler(run_dir)
+    ranking = rank_candidates(candidates)
+    fallback = ranking[0]["name"]
+
+    if assembler is not None and assembler["valid"]:
+        decision = assembler["decision"]
+        decision_source = "assembler"
+        fallback_decision = None
+        final_source = assembler["final_patch_source"]
+    else:
+        decision = fallback
+        decision_source = "fallback"
+        fallback_decision = fallback
+        final_source = fallback
+
+    by_name = {candidate["name"]: candidate for candidate in candidates}
+    if final_source == "assembler":
+        chosen = assembler["patch"]
+    else:
+        chosen = by_name[final_source]["patch"]
+    final_patch = {
+        "source": final_source,
+        "bytes": chosen["bytes"],
+        "sha256": chosen["sha256"],
+    }
+
+    report = {
+        "schema": SCHEMA,
+        "run_dir": str(run_dir),
+        "candidates": candidates,
+        "assembler": assembler,
+        "decision": decision,
+        "decision_source": decision_source,
+        "fallback_decision": fallback_decision,
+        "ranking": ranking,
+        "final_patch": final_patch,
+    }
+    return redact_obj(report)
+
+
+# --------------------------------------------------------------------------- output
+def _cell(value: Any) -> str:
+    """One markdown table cell: no newlines, pipes escaped, no backticks."""
+    text = " ".join(str(value).split()).replace("`", "'")
+    return text.replace("|", "\\|")
+
+
+def render_markdown(report: dict) -> str:
+    lines = ["# Harness² candidate report", ""]
+    lines.append(f"- Run dir: `{_cell(report['run_dir'])}`")
+    lines.append(
+        f"- Decision: **{_cell(report['decision'])}** "
+        f"({_cell(report['decision_source'])})"
+    )
+    if report.get("fallback_decision"):
+        lines.append(f"- Fallback decision: **{_cell(report['fallback_decision'])}**")
+    final = report.get("final_patch") or {}
+    if final:
+        lines.append(
+            f"- Final patch: {_cell(final['source'])} "
+            f"({final['bytes']} bytes, sha256 `{final['sha256'][:12]}`)"
+        )
+    lines.extend(
+        [
+            "",
+            "## Candidates",
+            "",
+            "| Rank | Name | Model | Strategy | Verify | Attempts | Patch bytes | Patch sha256 |",
+            "|------|------|-------|----------|--------|----------|-------------|--------------|",
+        ]
+    )
+    by_name = {candidate["name"]: candidate for candidate in report["candidates"]}
+    for row in report["ranking"]:
+        candidate = by_name[row["name"]]
+        lines.append(
+            f"| {row['rank']} | {_cell(candidate['name'])} "
+            f"| {_cell(candidate['model'])} | {_cell(candidate['strategy'])} "
+            f"| {_cell(row['verify'])} | {row['attempts']} | {row['patch_bytes']} "
+            f"| `{candidate['patch']['sha256'][:12]}` |"
+        )
+
+    lines.extend(["", "## Assembler", ""])
+    assembler = report.get("assembler")
+    if not assembler:
+        lines.append("No assembler output.")
+    else:
+        lines.append(f"- Valid: {'yes' if assembler['valid'] else 'no'}")
+        raw = assembler.get("decision_raw")
+        lines.append(f"- DECISION raw: {_cell(raw) if raw else 'n/a'}")
+        lines.append(f"- Parsed decision: {_cell(assembler.get('decision') or 'n/a')}")
+        rationale = assembler.get("rationale")
+        lines.append(f"- Rationale: {_cell(rationale) if rationale else 'n/a'}")
+        patch = assembler.get("patch")
+        if patch:
+            lines.append(
+                f"- Assembler patch: {patch['bytes']} bytes, "
+                f"sha256 `{patch['sha256'][:12]}`"
+            )
+        else:
+            lines.append("- Assembler patch: none")
+        for note in assembler.get("notes") or []:
+            lines.append(f"- Note: {_cell(note)}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_outputs(report: dict, out_dir: Path) -> tuple[Path, Path]:
+    """Write both artifacts; a failure never leaves a partial pair behind."""
+    json_path = out_dir / JSON_NAME
+    markdown_path = out_dir / MARKDOWN_NAME
+    json_text = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+    markdown_text = render_markdown(report) + "\n"
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json_text, encoding="utf-8")
+        try:
+            markdown_path.write_text(markdown_text, encoding="utf-8")
+        except OSError:
+            json_path.unlink(missing_ok=True)
+            raise
+    except OSError as exc:
+        raise ReportError(f"cannot write output to {out_dir}: {exc}") from exc
+    return json_path, markdown_path
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--run-dir",
+        type=Path,
+        required=True,
+        help="run directory with candidates A/ and B/ (and optional assembler/)",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help=f"output directory for {JSON_NAME} and {MARKDOWN_NAME}",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        report = build_report(args.run_dir)
+        json_path, markdown_path = write_outputs(report, args.out)
+    except ReportError as exc:
+        print(f"candidate_report: {exc}", file=sys.stderr)
+        return 2
+
+    print(
+        f"decision={report['decision']} source={report['decision_source']} "
+        f"-> {json_path}, {markdown_path}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
