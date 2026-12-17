@@ -179,11 +179,21 @@ def list_from_sources(
     return None
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
 def parse_patch_text(text: str) -> tuple[int, list[str]]:
     """(patch_size, patch_files) из unified diff.
 
     patch_size — insertions+deletions (строки +/- без +++/--- заголовков);
     patch_files — пути из `diff --git`/`+++ b/...` в порядке появления.
+
+    Границы hunk'а берутся из его заголовка `@@ -a,b +c,d @@`: внутри hunk'а
+    любая строка — строка патча, даже если она начинается с `+++ `/`--- `
+    (добавленная строка с содержимым `++ ...`). Поэтому `+++ `/`--- ` вне
+    hunk'а распознаются как заголовки файлов, а внутри — только считаются.
+    Путь из `diff --git` берётся после последнего ` b/`, поэтому пробелы в
+    имени файла не режут путь.
     """
     size = 0
     files: list[str] = []
@@ -197,11 +207,41 @@ def parse_patch_text(text: str) -> tuple[int, list[str]]:
             seen.add(path)
             files.append(path)
 
+    in_hunk = False
+    old_left = new_left = 0
     for line in str(text or "").splitlines():
         if line.startswith("diff --git "):
-            parts = line.split()
-            if parts:
-                _add_file(parts[-1])
+            in_hunk = False
+            rest = line[len("diff --git "):]
+            split_at = rest.rfind(" b/")
+            if split_at >= 0:
+                _add_file(rest[split_at:])
+            else:
+                parts = rest.split()
+                if parts:
+                    _add_file(parts[-1])
+            continue
+        if not in_hunk and line.startswith("@@"):
+            match = _HUNK_HEADER_RE.match(line)
+            if match:
+                in_hunk = True
+                old_left = int(match.group(1) or 1)
+                new_left = int(match.group(2) or 1)
+            continue
+        if in_hunk:
+            if line.startswith("\\"):  # "\ No newline at end of file"
+                continue
+            if line.startswith("+"):
+                new_left -= 1
+                size += 1
+            elif line.startswith("-"):
+                old_left -= 1
+                size += 1
+            else:  # context (включая пустую строку)
+                old_left -= 1
+                new_left -= 1
+            if old_left <= 0 and new_left <= 0:
+                in_hunk = False
             continue
         if line.startswith("+++ "):
             _add_file(line[4:])

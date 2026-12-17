@@ -28,6 +28,9 @@ Seed-пин: пара с разными известными seed ног (ног
 Ничего не запускает и не меняет: только читает отчёты и печатает JSON/Markdown.
 Перед выводом все строки проходят redaction секретов и query-параметров
 ``api_key``/``token`` — в отчёт не попадают ни токены, ни ссылки с ними.
+
+CLI: exit 0 при успехе; exit 2 при ошибке входа или записи ``--out``
+(сообщение в stderr, без traceback).
 """
 from __future__ import annotations
 
@@ -44,7 +47,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.ab_quality import seed_or_none  # noqa: E402
+from scripts.ab_quality import bool_or_none, int_or_none, seed_or_none  # noqa: E402
 from scripts.ab_support import redact_obj  # noqa: E402
 
 MODES = ("baseline", "retrieved")
@@ -307,23 +310,40 @@ def mode_stats(states: list[dict[str, Any]], mode: str, comparable: list[dict[st
                 out.append(value)
         return out
 
+    def int_values(field: str) -> list[int]:
+        out: list[int] = []
+        for result in results:
+            value = int_or_none(result.get(field))
+            if value is not None:
+                out.append(value)
+        return out
+
     wall = values("wall_s")
     attempts = values("attempts")
     cost = values("cost_usd")
     lessons = values("lessons")
-    patch_sizes = values("patch_size")
-    retries = values("retries")
+    # patch_size/retries нормализуются так же, как в ab_report (int_or_none):
+    # bool/дроби/отрицательные значения не превращаются в числа молча.
+    patch_sizes = int_values("patch_size")
+    retries = int_values("retries")
 
     def bool_known(field: str) -> list[bool]:
-        return [r[field] for r in results if isinstance(r.get(field), bool)]
+        # Та же нормализация, что у строк ab_report: bool или int 1/0.
+        out: list[bool] = []
+        for result in results:
+            value = bool_or_none(result.get(field))
+            if value is not None:
+                out.append(value)
+        return out
 
     def known_rate(field: str) -> float | None:
         known = bool_known(field)
         return round(sum(1 for value in known if value) / len(known), 4) if known else None
 
     def effective_merged(result: dict[str, Any]) -> bool | None:
-        if isinstance(result.get("merged"), bool):
-            return result["merged"]
+        merged = bool_or_none(result.get("merged"))
+        if merged is not None:
+            return merged
         merge_sha = result.get("merge_sha") or result.get("merge_commit_sha")
         if isinstance(merge_sha, str) and merge_sha.strip():
             return True
@@ -550,7 +570,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         result = compare(args.paths, min_pairs=args.min_pairs)
-    except FileNotFoundError as exc:
+    except OSError as exc:
         print(f"ошибка: {exc}", file=sys.stderr)
         return 2
 
@@ -559,7 +579,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         text = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
     if args.out:
-        Path(args.out).write_text(text, encoding="utf-8")
+        try:
+            Path(args.out).write_text(text, encoding="utf-8")
+        except OSError as exc:
+            print(f"ошибка: не удалось записать {args.out}: {exc}", file=sys.stderr)
+            return 2
         print(json.dumps({"written": args.out, "winner": result["winner"]}, ensure_ascii=False))
     else:
         print(text, end="")
