@@ -6,6 +6,43 @@
 Факт публикации (merge/revert/итерации) — опциональный `outcomes.json` рядом
 с отчётом, заполняется оператором по факту PR.
 
+Quality-поля (#208) вычисляются детерминированно из артефактов, без сети.
+Источники фактов по каждому прогону в порядке приоритета (первое известное
+значение поля побеждает): запись в `outcomes.json` → per-run `ab_report.json`
+→ per-run `dry_run_prs.json` → общий `dry_run_prs.json` каталога артефактов
+→ `meta.json`. Если `--outcomes` не задан, `outcomes.json`
+ищется в каталоге артефактов. Формы dry_run/ab_report:
+run -> запись, список записей с полем `run` или одиночная запись прогона.
+
+- `pr` — номер PR (`pr`/`pr_number`/`pr_url` в источниках);
+- `valid_pr` — трёхзначная AND: PR существует, patch непустой, `status=success`,
+  review PASS (`review_passed` или `review`/`review_verdict` PASS…). Любой
+  компонент False → False; все True → True; иначе None (unknown), а не ложное
+  «нет». Явный `valid_pr` из источников — только fallback, когда вычисление
+  неизвестно (конвенция fah-shell: passthrough заменён вычислением);
+- `verify_passed` — все checks последнего непустого verify-среза True
+  (`meta.attempts[].verify`, `verify_checks`, `verify_report`); пустой список
+  чеков — unknown, не «пройдено». Явный флаг — только fallback без чеков;
+- `merge_sha` — `merge_sha`/`merge_commit_sha`; агрегат `merge_rate` учитывает
+  его как merged, даже если `outcomes.merged` неизвестен (`merged_rate`
+  сохраняет прежний смысл: только явный `outcomes.merged`);
+- `retries`/`retry_reason` — только явные поля источников; из числа attempts
+  не выводятся (attempts — попытки маршрутов, не повторы задачи);
+- `patch_size` — insertions+deletions из `patch.diff`/`patch` прогона (строки
+  +/- без заголовков +++/---); `patch_files` — файлы из diff-заголовков. Без
+  файла патча — явный `patch_size`/`patch_files`/`files` источников, иначе None;
+- `regression_files` — `patch_files` вне `scope_files`/`allowed_files`
+  источников; без scope или без списка файлов — None (unknown), не [];
+- `cost_usd` — "unknown", если нет ни одного usable `usage*.json`; 0.0 при
+  наличии usage-записи — известное значение (бесплатный маршрут).
+
+Старые поля (wall_time_s, attempts, merged/reverted, merged_rate/revert_rate)
+сохраняют прежний смысл; quality-поля и агрегаты — только добавление.
+
+Seed-пин (AB-NEW): строка прогона несёт аддитивное `seed` (первый валидный
+из источников/meta, 0 валиден), пара — общий `seed` и `seed_mismatch`
+(известные разные seed внутри пары); отсутствие seed — None, не mismatch.
+
 P-H2.1 (парная группировка): опциональный `--pairs FILE` (JSON `run -> pair_id`)
 или конвенция имён подкаталогов `pair<N>-<что-то>` → pair=`pair<N>`. Внутри пары
 режимы сравниваются напрямую (один и тот же issue). Тело issue берётся из
@@ -44,6 +81,26 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.ab_quality import (  # noqa: E402
+    COST_UNKNOWN,
+    _entry_from_loaded,
+    bool_from_sources,
+    compute_valid_pr,
+    first_present,
+    int_from_sources,
+    list_from_sources,
+    load_dry_run_entries,
+    load_json_any,
+    patch_stats_from_dir,
+    pr_from_sources,
+    regression_from,
+    review_passed_from_sources,
+    seed_from_sources,
+    seed_or_none,
+    str_from_sources,
+    str_or_none,
+    verify_passed_from_sources,
+)
 from scripts.ab_support import (  # noqa: E402
     SUMMARY_END,
     SUMMARY_START,
@@ -81,14 +138,6 @@ def load_json(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _first(*values: Any) -> Any:
-    """Первое не-None значение (False/0/пустая строка считаются значением)."""
-    for value in values:
-        if value is not None:
-            return value
-    return None
-
-
 def _bool_unknown(value: Any) -> bool | None:
     """Явный bool или int 1/0, иначе None (отсутствие данных ≠ ложно).
 
@@ -100,28 +149,6 @@ def _bool_unknown(value: Any) -> bool | None:
         return value
     if isinstance(value, int) and value in (0, 1):
         return bool(value)
-    return None
-
-
-def _int_unknown(value: Any) -> int | None:
-    """Целое число, иначе None (отсутствие данных ≠ 0)."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        try:
-            return int(value.strip())
-        except ValueError:
-            return None
-    return None
-
-
-def _str_unknown(value: Any) -> str | None:
-    """Непустая строка, иначе None (отсутствие данных ≠ «»)."""
-    if isinstance(value, str):
-        v = value.strip()
-        return v or None
     return None
 
 
@@ -244,6 +271,14 @@ def group_pairs(
         }
         entry["body_mismatch"] = len(hashes) > 1
         entry["body_unverified"] = not hashes
+        # Seed-пин пары (аддитивно): общий известный seed или mismatch.
+        # Отсутствие seed у старых прогонов — не mismatch (unknown).
+        seeds = {
+            seed for r in all_rows
+            if (seed := seed_or_none(r.get("seed"))) is not None
+        }
+        entry["seed"] = next(iter(seeds)) if len(seeds) == 1 else None
+        entry["seed_mismatch"] = len(seeds) > 1
     return by_pair
 
 
@@ -309,7 +344,11 @@ def baseline_prompt_check(
     return violations
 
 
-def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | None:
+def summarize_run(
+    run_dir: Path,
+    outcomes: dict[str, Any],
+    dry_run_entry: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     meta = load_json(run_dir / "meta.json")
     if not meta:
         return None
@@ -323,6 +362,59 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
     oc = outcomes.get(run_dir.name)
     if not isinstance(oc, dict):
         oc = {}
+    # Слои evidence по приоритету (см. заголовок модуля); meta — последний.
+    sources: list[dict[str, Any]] = []
+    if oc:
+        sources.append(oc)
+    ab_entry = _entry_from_loaded(
+        load_json_any(run_dir / "ab_report.json") if (run_dir / "ab_report.json").is_file() else None,
+        run_dir.name,
+    )
+    if ab_entry:
+        sources.append(ab_entry)
+    per_run_dry = _entry_from_loaded(
+        load_json_any(run_dir / "dry_run_prs.json") if (run_dir / "dry_run_prs.json").is_file() else None,
+        run_dir.name,
+    )
+    if per_run_dry:
+        sources.append(per_run_dry)
+    if isinstance(dry_run_entry, dict) and dry_run_entry:
+        sources.append(dry_run_entry)
+    sources.append(meta)
+
+    computed_patch_size, computed_patch_files = patch_stats_from_dir(run_dir)
+    patch_size = (
+        computed_patch_size
+        if computed_patch_size is not None
+        else int_from_sources(sources, "patch_size")
+    )
+    patch_files = (
+        computed_patch_files
+        if computed_patch_files is not None
+        else list_from_sources(sources, "patch_files", "files")
+    )
+    scope_files = list_from_sources(sources, "scope_files", "allowed_files")
+    pr_number, pr_exists = pr_from_sources(sources)
+    review_passed = review_passed_from_sources(sources)
+    retries = int_from_sources(sources, "retries", "retry_count")
+    retry_reason = (
+        None if retries == 0
+        else str_from_sources(sources, "retry_reason")
+    )
+    status_value = meta.get("status")
+    if status_value is None:
+        status_value = first_present(sources, "status")
+    valid_pr = compute_valid_pr(
+        pr_exists=pr_exists,
+        patch_size=patch_size,
+        patch_files=patch_files,
+        status=status_value,
+        review_passed=review_passed,
+    )
+    if valid_pr is None:
+        # Явный valid_pr (конвенция fah-shell) — только fallback, когда
+        # вычислить нечего; вычисленное значение всегда побеждает.
+        valid_pr = bool_from_sources(sources, "valid_pr")
     row = {
         "run": run_dir.name,
         "pair": None,
@@ -336,7 +428,10 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
         ),
         "api_calls": usage["totals"]["api_calls"],
         "tokens": usage["totals"]["input_tokens"] + usage["totals"]["output_tokens"],
-        "cost_usd": usage["totals"]["estimated_cost_usd"],
+        # Нет ни одной usable usage-записи — стоимость неизвестна, а не 0.
+        "cost_usd": (
+            usage["totals"]["estimated_cost_usd"] if usage["rows"] else COST_UNKNOWN
+        ),
         "lessons_selected": len(memory.get("lesson_ids") or []),
         "lessons_skipped": sum(int(v) for v in skipped.values()),
         "playbook": bool(memory.get("playbook")),
@@ -346,22 +441,19 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
         "reverted": _bool_unknown(oc.get("reverted")),
         "pr_iterations": oc.get("iterations"),
         "memory_error": memory.get("error"),
-        # Детерминированные quality-поля: берутся только из артефактов прогона
-        # (meta.json / outcomes.json). Отсутствующие данные — None ("unknown"),
-        # никогда не подменяются ложным True/False/0/«».
-        "valid_pr": _bool_unknown(_first(oc.get("valid_pr"), meta.get("valid_pr"))),
-        "verify_passed": _bool_unknown(
-            _first(oc.get("verify_passed"), meta.get("verify_passed"))
-        ),
-        "retry_reason": _str_unknown(
-            _first(meta.get("retry_reason"), oc.get("retry_reason"))
-        ),
-        "patch_size": _int_unknown(
-            _first(meta.get("patch_size"), oc.get("patch_size"))
-        ),
-        "merge_sha": _str_unknown(
-            _first(meta.get("merge_sha"), oc.get("merge_sha"))
-        ),
+        # Seed-пин прогона (аддитивно): первый валидный из источников/meta;
+        # старые артефакты без seed — None (unknown), не 0.
+        "seed": seed_from_sources(sources, "seed"),
+        # Quality-поля #208: вычисленные; отсутствие данных — None (unknown).
+        "pr": pr_number,
+        "valid_pr": valid_pr,
+        "verify_passed": verify_passed_from_sources(sources),
+        "merge_sha": str_from_sources(sources, "merge_sha", "merge_commit_sha"),
+        "retries": retries,
+        "retry_reason": retry_reason,
+        "regression_files": regression_from(patch_files, scope_files),
+        "patch_size": patch_size,
+        "patch_files": patch_files,
     }
     return row
 
@@ -373,6 +465,13 @@ def build_report(
     strict: bool = False,
 ) -> dict[str, Any]:
     outcomes: dict[str, Any] = {}
+    if outcomes_path is None:
+        # Auto-discovery: только outcomes.json внутри каталога артефактов.
+        # Родитель не просматривается: build_report(dir, None) — «исходов нет».
+        for candidate in (artifact_dir / "outcomes.json",):
+            if candidate.is_file():
+                outcomes_path = candidate
+                break
     if outcomes_path:
         if not outcomes_path.exists():
             if strict:
@@ -394,32 +493,54 @@ def build_report(
                     f"iterations}}, получено {type(raw).__name__}: {outcomes_path}"
                 )
     pairs = load_pairs(pairs_path, strict=strict)
+    dry_run_entries = load_dry_run_entries(artifact_dir)
     rows: list[dict[str, Any]] = []
     for run_dir in sorted(p for p in artifact_dir.iterdir() if p.is_dir()):
-        row = summarize_run(run_dir, outcomes)
+        row = summarize_run(run_dir, outcomes, dry_run_entries.get(run_dir.name))
         if row:
             rows.append(row)
     by_mode: dict[str, list[dict[str, Any]]] = {mode: [] for mode in MODES}
     for row in rows:
         by_mode.setdefault(row["mode"], []).append(row)
 
-    def merge_rate(items: list[dict[str, Any]]) -> float | None:
+    def merged_rate(items: list[dict[str, Any]]) -> float | None:
+        # Прежняя семантика: только явный outcomes.merged (int 1/0 — тоже
+        # известный исход, как в строке отчёта).
         known = [_bool_unknown(i.get("merged")) for i in items]
-        known = [v for v in known if v is not None]
+        known = [value for value in known if value is not None]
         if not known:
             return None
-        return sum(1 for v in known if v) / len(known)
+        return sum(1 for value in known if value) / len(known)
+
+    def rate_of_known(items: list[dict[str, Any]], field: str) -> float | None:
+        # Как merged/revert rates: знаменатель — только известные исходы.
+        known = [i[field] for i in items if isinstance(i.get(field), bool)]
+        if not known:
+            return None
+        return sum(1 for value in known if value) / len(known)
+
+    def merge_rate(items: list[dict[str, Any]]) -> float | None:
+        # merge_sha — факт merge из артефакта: засчитывается, даже если
+        # outcomes.merged неизвестен. Явный merged важнее merge_sha.
+        known: list[bool] = []
+        for item in items:
+            merged = _bool_unknown(item.get("merged"))
+            if merged is not None:
+                known.append(merged)
+            elif str_or_none(item.get("merge_sha")):
+                known.append(True)
+        if not known:
+            return None
+        return sum(1 for value in known if value) / len(known)
 
     def revert_rate(items: list[dict[str, Any]]) -> float | None:
         # Знаменатель — только прогоны с известным исходом: иначе неполный
         # outcomes.json занижает долю откатов (2 unknown + 1 revert = 33%).
-        # int 1/0 считается известным исходом так же, как JSON-bool
-        # (_bool_unknown), и не разбавляет долю «unknown»-прогонами.
         known = [_bool_unknown(i.get("reverted")) for i in items]
-        known = [v for v in known if v is not None]
+        known = [value for value in known if value is not None]
         if not known:
             return None
-        return sum(1 for v in known if v) / len(known)
+        return sum(1 for value in known if value) / len(known)
 
     def avg(items: list[dict[str, Any]], field: str) -> float | None:
         values = [number(i.get(field)) for i in items if i.get(field) is not None]
@@ -428,14 +549,35 @@ def build_report(
     summary: dict[str, Any] = {}
     for mode in MODES:
         items = by_mode.get(mode) or []
+        known_costs = [
+            float(i["cost_usd"]) for i in items
+            if isinstance(i.get("cost_usd"), (int, float))
+            and not isinstance(i.get("cost_usd"), bool)
+        ]
+        known_retries = [
+            int(i["retries"]) for i in items
+            if isinstance(i.get("retries"), int)
+            and not isinstance(i.get("retries"), bool)
+        ]
         summary[mode] = {
             "runs": len(items),
-            "merged_rate": merge_rate(items),
+            "merged_rate": merged_rate(items),
             "revert_rate": revert_rate(items),
             "avg_attempts": avg(items, "attempts"),
             "avg_wall_time_s": avg(items, "wall_time_s"),
-            "total_cost_usd": round(sum(number(i.get("cost_usd")) for i in items), 4),
+            # Сумма только по известным стоимостям; ни одной — None (unknown),
+            # а не ложный 0. Полнота суммы видна по cost_known_runs.
+            "total_cost_usd": (
+                round(sum(known_costs), 4) if known_costs else None
+            ),
             "avg_lessons_selected": avg(items, "lessons_selected"),
+            "valid_pr_rate": rate_of_known(items, "valid_pr"),
+            "verify_pass_rate": rate_of_known(items, "verify_passed"),
+            "merge_rate": merge_rate(items),
+            "avg_patch_size": avg(items, "patch_size"),
+            "retries_total": sum(known_retries) if known_retries else None,
+            "retries_known_runs": len(known_retries),
+            "cost_known_runs": len(known_costs),
         }
     by_pair = group_pairs(rows, pairs)
     report = {
@@ -455,6 +597,12 @@ def _fmt_merged(value: Any) -> str:
     return "да" if value else "нет"
 
 
+def _fmt_rate(value: Any) -> str:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return "—"
+    return f"{float(value):.0%}"
+
+
 def _fmt_quality(value: Any) -> str:
     if isinstance(value, bool):
         return "да" if value else "нет"
@@ -466,20 +614,24 @@ def render_markdown(report: dict[str, Any]) -> str:
     # редактирование выполняется и на границе Markdown, а не только в CLI.
     report = redact_obj(report)
     lines = ["# A/B: память агента (baseline vs shadow vs playbook vs retrieved)", ""]
-    lines.append("| режим | прогонов | merge rate | revert rate | avg attempts | avg wall, с | cost, $ | уроков в промпте |")
-    lines.append("|---|---|---|---|---|---|---|---|")
+    lines.append("| режим | прогонов | merged rate | revert rate | avg attempts | avg wall, с | cost, $ | уроков в промпте | valid PR rate | verify rate | merge rate |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
     for mode, agg in report["by_mode"].items():
         merged = agg["merged_rate"]
         reverted = agg["revert_rate"]
         lessons = agg["avg_lessons_selected"]
+        total_cost = agg.get("total_cost_usd")
         lines.append(
             f"| {mode} | {agg['runs']} "
             f"| {'—' if merged is None else f'{merged:.0%}'} "
             f"| {'—' if reverted is None else f'{reverted:.0%}'} "
             f"| {agg['avg_attempts'] if agg['avg_attempts'] is not None else '—'} "
             f"| {agg['avg_wall_time_s'] if agg['avg_wall_time_s'] is not None else '—'} "
-            f"| {agg['total_cost_usd']} "
-            f"| {'—' if lessons is None else lessons} |"
+            f"| {'unknown' if total_cost is None else total_cost} "
+            f"| {'—' if lessons is None else lessons} "
+            f"| {_fmt_rate(agg.get('valid_pr_rate'))} "
+            f"| {_fmt_rate(agg.get('verify_pass_rate'))} "
+            f"| {_fmt_rate(agg.get('merge_rate'))} |"
         )
     lines += [
         "",
@@ -568,7 +720,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--artifacts", required=True, type=Path,
                          help="каталог: подкаталог на прогон с meta.json/memory.json")
     parser.add_argument("--outcomes", type=Path, default=None,
-                         help="JSON: run -> {merged, reverted, iterations}")
+                         help="JSON: run -> {merged, reverted, iterations, ...}; "
+                              "без флага ищется outcomes.json в каталоге артефактов")
     parser.add_argument("--pairs", type=Path, default=None,
                          help="JSON: run -> pair_id (пары A/B); fallback — имя "
                               "подкаталога pair<N>-...")
