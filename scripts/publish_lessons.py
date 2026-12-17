@@ -9,8 +9,9 @@
   помогающий материал для кураторства даёт subcommand `facts` — детерминированная
   выжимка из артефакта верифицированного прогона, без авторского текста;
 - пайплайн публикатора: validate (structured_memory — тот же schema-модуль,
-  он теперь живёт рядом в этом репозитории) → карантин невалидных → дедуп по
-  id → versioned snapshot → EXPERIENCE.md рядом со snapshot.
+  он теперь живёт рядом в этом репозитории) → карантин невалидных →
+  канонический дедуп/конфликты по id → GC снапшота по retention →
+  versioned snapshot → EXPERIENCE.md рядом со snapshot.
 
 Политика источников (v1, операторская): в draft попадают только уроки,
 подтверждённые зелёным `external/verify` на merge SHA (или живым post-deploy
@@ -31,7 +32,9 @@ import os
 import re
 import sys
 import tempfile
-from datetime import datetime, timezone
+import traceback
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -110,12 +113,53 @@ def load_snapshot(path: Path) -> dict[str, Any]:
     return raw
 
 
-def snapshot_version(lessons: list[dict[str, Any]]) -> str:
-    """Версия = дата публикации + короткий sha содержимого уроков."""
+def lesson_id(item: Any) -> str:
+    """id записи снапшота защитно: не-dict → "", отсутствующий id → "".
+
+    Буква спеки (§4.2): `str(item.get("id", "")) if isinstance(item, dict)
+    else ""`. При `id: null` это даёт строку "None" — валидный draft-id
+    (`LESSON_ID` — только lower-case) с ней совпасть не может, поэтому
+    поведение безопасно; для report пустой id отображается как `<no-id>`.
+    """
+    return str(item.get("id", "")) if isinstance(item, dict) else ""
+
+
+def canonical_lesson(memory: Any, lesson: Any) -> str:
+    """Каноническая форма урока для сравнения (§4.1).
+
+    `validate_lesson(non-strict)` нормализует текстовые поля, `language` и
+    `status`, но не `created_at` — дата отдельно приводится к aware UTC ISO.
+    Битый `created_at` не повод падать при сравнении: остаётся сырым, и тогда
+    «одинаково битые» уроки равны, а битый vs валидный — конфликт. Сами записи
+    снапшота не переписываются: это только ключ сравнения.
+    """
+    norm = dict(memory.validate_lesson(lesson, strict=False))
+    try:
+        # parse_created_at возвращает aware datetime; naive/битый → исключение.
+        created = memory.parse_created_at(norm.get("created_at"))
+        norm["created_at"] = created.astimezone(timezone.utc).isoformat()
+    except (ValueError, TypeError, OverflowError):
+        pass  # битый created_at не повод падать при сравнении
+    return json.dumps(
+        norm, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+
+
+def snapshot_version(
+    lessons: list[dict[str, Any]], *, now: datetime | None = None
+) -> str:
+    """Версия = дата публикации + короткий sha содержимого уроков.
+
+    `now` инжектируется тестами (без реальных часов); None → текущее
+    UTC-время. Дата всегда нормализуется в UTC.
+    """
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(timezone.utc)
     digest = hashlib.sha256(
         json.dumps(lessons, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()[:8]
-    return f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.{digest}"
+    return f"{moment.strftime('%Y-%m-%d')}.{digest}"
 
 
 def write_text_atomic(path: Path, text: str) -> None:
@@ -217,42 +261,288 @@ def render_experience(lessons: list[dict[str, Any]]) -> str:
         lines.append("(пока нет опубликованных уроков)")
         return "\n".join(lines) + "\n"
     for item in lessons:
-        contrast = str(item.get("evidence_contrast") or "").strip()
-        lines.extend(
-            [
-                f"## {item.get('id', '?')}",
-                "",
-                f"- target: {item.get('target', '?')}",
-                f"- task_type: {item.get('task_type', '?')}",
-                f"- symptom: {item.get('symptom', '')}",
-                f"- action: {item.get('action', '')}",
-                f"- evidence_contrast: {contrast or '(контраст не указан)'}",
-                "",
-            ]
-        )
+        try:
+            if not isinstance(item, dict):
+                raise TypeError(
+                    f"lesson record is not an object: {type(item).__name__}"
+                )
+            contrast = str(item.get("evidence_contrast") or "").strip()
+            lines.extend(
+                [
+                    f"## {item.get('id', '?')}",
+                    "",
+                    f"- target: {item.get('target', '?')}",
+                    f"- task_type: {item.get('task_type', '?')}",
+                    f"- symptom: {item.get('symptom', '')}",
+                    f"- action: {item.get('action', '')}",
+                    f"- evidence_contrast: {contrast or '(контраст не указан)'}",
+                    "",
+                ]
+            )
+        except Exception as exc:  # noqa: BLE001 - один битый legacy не роняет индекс
+            print(
+                f"warning: skipping unrenderable lesson record ({exc})",
+                file=sys.stderr,
+            )
+            continue
     return "\n".join(lines)
 
 
-def publish(
-    *,
-    draft_path: Path,
-    snapshot_path: Path,
-    quarantine_dir: Path,
-    work_scripts: Path,
-    report_path: Path | None = None,
-) -> dict[str, Any]:
-    """Валидация → карантин → дедуп → versioned snapshot. Атомарная запись."""
-    memory = load_validator(work_scripts)
-    draft = load_draft(draft_path)
-    snapshot = load_snapshot(snapshot_path)
-    existing = {str(item.get("id")) for item in snapshot["lessons"]}
+RETENTION = timedelta(days=180)
 
-    valid: list[dict[str, Any]] = []
+# Стабильная схема report.gc.kept_by_reason: все причины присутствуют всегда.
+# Порядок — приоритет при разборе: gc_error > no_valid_lessons > duplicate_id >
+# outcome_blocked > invalid_created_at > future_created_at > retention >
+# superseded_by_removed. Спекой пинованы: outcome над retention/superseded,
+# retention над superseded.
+GC_REASONS = (
+    "gc_error",
+    "no_valid_lessons",
+    "duplicate_id",
+    "outcome_blocked",
+    "invalid_created_at",
+    "future_created_at",
+    "retention",
+    "superseded_by_removed",
+)
+
+
+def display_lesson_id(item: Any) -> str:
+    """id для report: пустой/отсутствующий → `<no-id>` (запись всё равно видна)."""
+    return lesson_id(item) or "<no-id>"
+
+
+def outcome_blocked(lesson: Any) -> bool:
+    """Defensive-проверка outcomes ДО удаления (§5.2): любая неуверенность → keep.
+
+    Схемно-битые outcomes/successes отсекает validate_lesson ещё до
+    кандидатства; эти ветки — defense-in-depth для legacy-снапшотов.
+    """
+    if not isinstance(lesson, dict):
+        return True                       # keep: запись не разобрали
+    outcomes = lesson.get("outcomes")
+    if outcomes is None:
+        return False
+    if not isinstance(outcomes, dict):
+        return True                       # keep: outcomes не объект
+    try:
+        successes = int(outcomes.get("successes") or 0)
+    except (TypeError, ValueError):
+        return True                       # keep: "many" и т.п.
+    return (
+        successes < 1
+        or bool(outcomes.get("reverted"))
+        or bool(outcomes.get("negative"))
+    )
+
+
+def static_keep_reason(
+    lesson: dict[str, Any],
+    memory: Any,
+    now: datetime,
+    duplicate_ids: set[str],
+) -> str | None:
+    """Keep-правила кандидата (§2.3 п.3–7), кроме fixpoint-защиты.
+
+    Порядок причин фиксирован (см. GC_REASONS); любая причина означает keep,
+    поэтому комбинации безопасны.
+    """
+    lid = lesson_id(lesson)
+    if lid and lid in duplicate_ids:
+        return "duplicate_id"
+    if outcome_blocked(lesson):
+        return "outcome_blocked"
+    try:
+        created = memory.parse_created_at(lesson.get("created_at"))
+    except (ValueError, TypeError, OverflowError):
+        return "invalid_created_at"
+    if created.tzinfo is None:
+        return "invalid_created_at"
+    if created > now:
+        return "future_created_at"
+    if now - created <= RETENTION:
+        return "retention"
+    return None
+
+
+def superseded_by_candidate(
+    remaining: list[tuple[int, Any]],
+    candidates: list[tuple[int, Any]],
+    memory: Any,
+) -> set[str]:
+    """id, защищённые заместителем, который сам кандидат этого раунда.
+
+    Зеркало supersedes-блока `structured_memory.eligible_lessons`: строго
+    более поздняя дата заместителя («older < newer»); битые даты не защищают.
+    """
+    protected: set[str] = set()
+    for _, superseder in candidates:
+        if not isinstance(superseder, dict):
+            continue
+        target = superseder.get("supersedes")
+        if not isinstance(target, str):
+            continue
+        try:
+            newer = memory.parse_created_at(superseder.get("created_at"))
+        except Exception:  # noqa: BLE001 - битый заместитель просто не защищает
+            continue
+        for _, other in remaining:
+            if lesson_id(other) != target:
+                continue
+            try:
+                older = memory.parse_created_at(
+                    other.get("created_at") if isinstance(other, dict) else None
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            if older < newer:
+                protected.add(target)
+                break
+    return protected
+
+
+def collect_garbage(
+    lessons: list[Any],
+    *,
+    memory: Any,
+    now: datetime,
+) -> tuple[list[Any], dict[str, Any]]:
+    """GC снапшота с retention и fixpoint (§5).
+
+    Кандидат = схемно-валидная запись, чей id не входит в id-множество
+    `eligible_lessons(remaining, now)`. Кандидат удаляется только если ни одно
+    keep-правило не сработало и его не защищает другой кандидат этого раунда
+    (цепочки supersedes). Работа идёт по индексам, а не по равенству dict:
+    уроки-близнецы с одним id иначе удалились бы вместе. Возвращает
+    (оставшиеся записи в исходном порядке, report gc).
+    """
+    kept_by_reason: dict[str, list[str]] = {reason: [] for reason in GC_REASONS}
+    report: dict[str, Any] = {"removed": [], "kept_by_reason": kept_by_reason}
+    if not lessons:
+        return list(lessons), report
+
+    entries = list(enumerate(lessons))
+    records = dict(entries)
+    valid_idx: set[int] = set()
+    for i, record in entries:
+        try:
+            memory.validate_lesson(record)
+        except Exception:  # noqa: BLE001 - схемно-битая запись не кандидат
+            continue
+        valid_idx.add(i)
+    if not valid_idx:
+        # Снапшот не разобрали: ничего не удаляем (guard от «удалить всё»).
+        kept_by_reason["no_valid_lessons"] = [
+            display_lesson_id(record) for _, record in entries
+        ]
+        return list(lessons), report
+
+    id_counts = Counter(
+        lesson_id(record) for _, record in entries if lesson_id(record)
+    )
+    duplicate_ids = {lid for lid, count in id_counts.items() if count > 1}
+    keep_reason: dict[int, str] = {}
+    remaining = entries
+    final_eligible: set[str] = set()
+    rounds = 0
+    while True:
+        rounds += 1
+        if rounds > len(lessons) + 1:  # защита от не-терминации (недостижима)
+            break
+        try:
+            eligible = memory.eligible_lessons(
+                [record for _, record in remaining], now=now
+            )
+        except Exception:  # noqa: BLE001 - отбор сломался: не удалять ничего
+            traceback.print_exc()
+            keep_reason.clear()
+            for i, _ in remaining:
+                if i in valid_idx:
+                    kept_by_reason["gc_error"].append(display_lesson_id(records[i]))
+            return [record for _, record in remaining], report
+        final_eligible = {lesson_id(lesson) for lesson in eligible}
+        candidates: list[tuple[int, Any]] = []
+        for i, record in remaining:
+            if i not in valid_idx or lesson_id(record) in final_eligible:
+                continue
+            try:
+                reason = static_keep_reason(record, memory, now, duplicate_ids)
+            except Exception:  # noqa: BLE001 - один битый урок не роняет publish
+                traceback.print_exc()
+                reason = "gc_error"
+            if reason is not None:
+                keep_reason[i] = reason
+                continue
+            candidates.append((i, record))
+        if not candidates:
+            break
+        protected = superseded_by_candidate(remaining, candidates, memory)
+        remove = [
+            (i, record) for i, record in candidates
+            if lesson_id(record) not in protected
+        ]
+        for i, _ in candidates:
+            if lesson_id(records[i]) in protected:
+                keep_reason[i] = "superseded_by_removed"
+        if not remove:
+            break
+        removed_idx = {i for i, _ in remove}
+        report["removed"].extend(lesson_id(record) for _, record in remove)
+        remaining = [
+            (i, record) for i, record in remaining if i not in removed_idx
+        ]
+
+    remaining_idx = {i for i, _ in remaining}
+    for i, reason in keep_reason.items():
+        if i not in remaining_idx:
+            continue  # позже удалён: финального keep-решения нет
+        if lesson_id(records[i]) in final_eligible:
+            continue  # стал eligible в следующих раундах
+        kept_by_reason[reason].append(display_lesson_id(records[i]))
+    return [record for _, record in remaining], report
+
+
+def supersedes_hint(lid: str, kind: str) -> str:
+    """Текст подсказки для report.supersedes_hints (§4.3)."""
+    if kind == "snapshot":
+        return (
+            f"id '{lid}' уже есть в снапшоте с другим содержимым. Если это "
+            f"замена, опубликуйте урок с НОВЫМ id и полем supersedes: {lid}. "
+            f"Старый {lid} останется в снапшоте и уйдёт из retrieval только "
+            f"после публикации нового урока; GC удалит его после retention "
+            f"(>180 дней)."
+        )
+    return (
+        f"несколько черновиков с id '{lid}' различаются по содержимому: "
+        f"оставьте один вариант или разведите id"
+    )
+
+
+def classify_draft(
+    draft: list[dict[str, Any]],
+    snapshot_lessons: list[Any],
+    memory: Any,
+) -> tuple[
+    list[dict[str, Any]],
+    int,
+    list[str],
+    dict[str, str],
+    list[tuple[dict[str, Any], str]],
+]:
+    """F5: strict-валидация draft и канонический дедуп/конфликты (§4.2).
+
+    Возвращает `(valid, duplicates, conflicts, conflict_kinds, bad)`:
+    `valid` — уроки к добавлению (по одному на id); `duplicates` — счётчик
+    канонически идентичных повторов; `conflicts` — id в порядке первого
+    появления в draft; `conflict_kinds` — id → "snapshot" | "draft" (для
+    текста подсказки); `bad` — (raw, error) для карантина.
+
+    Сравнение с снапшотом идёт по сырым id (`lesson_id`, включая битые
+    записи): второй id не создаётся даже при невалидном legacy-уроке.
+    """
+    accepted: list[dict[str, Any]] = []
     bad: list[tuple[dict[str, Any], str]] = []
-    duplicate = 0
-    seen: set[str] = set()
     for raw in draft:
-        lesson_id = str(raw.get("id") or "")
         try:
             # strict: высоконадёжные маркеры секретов (nvapi-/ghp_/sk-/AKIA/…)
             # и KEY=VALUE-маркеры отклоняются ещё до квотирования/снапшота.
@@ -266,23 +556,89 @@ def publish(
             # снапшота (уроки без поля) не трогаем.
             bad.append((raw, "evidence_contrast required on publish"))
             continue
-        if lesson["id"] in existing or lesson["id"] in seen:
-            duplicate += 1
-            continue
-        seen.add(lesson["id"])
-        valid.append(lesson)
+        accepted.append(lesson)
 
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for lesson in accepted:
+        groups.setdefault(lesson["id"], []).append(lesson)
+
+    valid: list[dict[str, Any]] = []
+    duplicates = 0
+    conflicts: list[str] = []
+    conflict_kinds: dict[str, str] = {}
+    for lid, group in groups.items():
+        try:
+            canons = [canonical_lesson(memory, lesson) for lesson in group]
+        except Exception:  # noqa: BLE001 - сравнить не смогли → консервативно конфликт
+            canons = None
+        records = [item for item in snapshot_lessons if lesson_id(item) == lid]
+        conflict = False
+        if len(records) > 1:
+            # Дубль id в снапшоте: конфликт даже при совпадении canonical.
+            conflict = True
+        elif records:
+            try:
+                snapshot_canon = canonical_lesson(memory, records[0])
+            except Exception:  # noqa: BLE001 - битый legacy: второй id не создаём
+                conflict = True
+            else:
+                if canons is None or any(canon != snapshot_canon for canon in canons):
+                    conflict = True
+                else:
+                    duplicates += len(group)
+        elif canons is None or len(set(canons)) != 1:
+            # id нет в снапшоте: одинаковые draft → один add, разные → все конфликт.
+            conflict = True
+        else:
+            valid.append(group[0])
+            duplicates += len(group) - 1
+        if conflict:
+            conflicts.append(lid)
+            conflict_kinds[lid] = "snapshot" if records else "draft"
+    return valid, duplicates, conflicts, conflict_kinds, bad
+
+
+def publish(
+    *,
+    draft_path: Path,
+    snapshot_path: Path,
+    quarantine_dir: Path,
+    work_scripts: Path,
+    report_path: Path | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Валидация → карантин → дедуп/конфликты → GC → versioned snapshot.
+
+    Порядок конвейера (§5.6): load snapshot → F5-классификация draft по
+    исходному снапшоту → GC исходного снапшота → add валидных неконфликтных
+    draft → cap → write snapshot → version → EXPERIENCE. `now` инжектируется
+    тестами: retention GC и версия снапшота считаются от одного момента.
+    """
+    memory = load_validator(work_scripts)
+    now = now or datetime.now(timezone.utc)
+    draft = load_draft(draft_path)
+    snapshot = load_snapshot(snapshot_path)
+
+    # F5 сравнивает с ИСХОДНЫМ снапшотом: draft с id, который GC удалит в этом
+    # же прогоне, не воскрешает его (duplicate или conflict, но не add).
+    valid, duplicate, conflicts, conflict_kinds, bad = classify_draft(
+        draft, snapshot["lessons"], memory
+    )
     quarantined = quarantine(bad, quarantine_dir)
 
-    added: list[dict[str, Any]] = []
-    if valid:
-        lessons = list(snapshot["lessons"]) + valid
-        if len(lessons) > MAX_LESSONS:
-            raise HarnessError(
-                f"snapshot would exceed {MAX_LESSONS} lessons ({len(lessons)})"
-            )
-        added = valid
-        payload = {"version": snapshot_version(lessons), "lessons": lessons}
+    # F6: GC только исходного снапшота; draft-уроки в нём не участвуют.
+    remaining, gc_report = collect_garbage(
+        snapshot["lessons"], memory=memory, now=now
+    )
+    lessons = list(remaining) + valid
+    if len(lessons) > MAX_LESSONS:  # cap после GC: GC может освободить место
+        raise HarnessError(
+            f"snapshot would exceed {MAX_LESSONS} lessons ({len(lessons)})"
+        )
+
+    added = valid
+    if added or gc_report["removed"]:
+        payload = {"version": snapshot_version(lessons, now=now), "lessons": lessons}
         # Секреты и сырые логи не проходят validate_lesson (FORBIDDEN-паттерны),
         # здесь — страховка перед записью доверенного снапшота.
         blob = json.dumps(payload, ensure_ascii=False)
@@ -290,7 +646,7 @@ def publish(
             leaking = next(
                 (
                     item.get("id", "?")
-                    for item in valid
+                    for item in added
                     if contains_secret_value(json.dumps(item, ensure_ascii=False))
                 ),
                 None,
@@ -305,28 +661,39 @@ def publish(
             )
         write_atomic(snapshot_path, payload)
     else:
+        # Список не изменился: сохраняем прежнюю версию (без date-churn).
         payload = {"version": snapshot["version"], "lessons": snapshot["lessons"]}
 
     # P-H2.4: EXPERIENCE.md регенерируется рядом со снапшотом всегда (даже при
-    # 0 новых уроков). Пишем после записи снапшота: ошибка генерации индекса не
-    # откатывает уже записанный валидный snapshot.
+    # 0 новых уроков) из ФИНАЛЬНОГО списка после GC. Пишем после записи
+    # снапшота: ошибка генерации индекса не откатывает уже записанный snapshot.
     experience_path = snapshot_path.parent / "EXPERIENCE.md"
-    # Рендер уже прошёл validate_lesson; redact — вторая страховка перед публикацией.
+    # redact — вторая страховка перед публикацией (рендер defensive на запись).
     write_text_atomic(experience_path, redact_secret_values(render_experience(payload["lessons"])))
 
+    hints = [
+        {"id": lid, "hint": supersedes_hint(lid, conflict_kinds[lid])}
+        for lid in conflicts
+    ]
     report = {
         "mode": "publish",
         "draft_items": len(draft),
         "added": [item["id"] for item in added],
         "duplicates": duplicate,
+        "conflicts": conflicts,
+        "supersedes_hints": hints,
         "quarantined": quarantined,
         "version_before": snapshot["version"],
         "version_after": payload["version"],
         "experience_md": str(experience_path),
         "lessons_with_contrast": sum(
-            1 for item in payload["lessons"] if item.get("evidence_contrast")
+            1
+            for item in payload["lessons"]
+            if isinstance(item, dict) and item.get("evidence_contrast")
         ),
-        "noop": not added and not quarantined,
+        "gc": gc_report,
+        # Изменение поведения (§5.8): quarantine-only больше не сбрасывает noop.
+        "noop": not added and not gc_report["removed"],
     }
     if report_path is not None:
         write_atomic(report_path, report)

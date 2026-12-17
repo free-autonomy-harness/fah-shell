@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -13,8 +17,10 @@ if str(ROOT) not in sys.path:
 
 from scripts.shell_support import HarnessError  # noqa: E402
 from scripts.publish_lessons import (  # noqa: E402
+    collect_garbage,
     facts,
     load_validator,
+    outcome_blocked,
     publish,
     render_experience,
     snapshot_version,
@@ -22,6 +28,11 @@ from scripts.publish_lessons import (  # noqa: E402
 
 # Схема урока (structured_memory.py) живёт в этом же репозитории.
 WORK_SCRIPTS = ROOT / "scripts"
+MEMORY = load_validator(WORK_SCRIPTS)
+
+# Фиксированный момент для всех publish/GC-тестов: retention и версия
+# снапшота считаются от него, а не от реальных часов.
+NOW = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
 
 
 def valid_lesson(**updates) -> dict:
@@ -47,13 +58,17 @@ def valid_lesson(**updates) -> dict:
 
 class SnapshotVersionTest(unittest.TestCase):
     def test_version_is_date_plus_content_digest(self) -> None:
-        a = snapshot_version([valid_lesson()])
-        b = snapshot_version([valid_lesson(id="other")])
+        a = snapshot_version([valid_lesson()], now=NOW)
+        b = snapshot_version([valid_lesson(id="other")], now=NOW)
         self.assertEqual(len(a.split(".", 1)[1]), 8)
+        self.assertTrue(a.startswith("2026-12-17."))
         self.assertNotEqual(a, b)
 
     def test_version_stable_for_same_content(self) -> None:
-        self.assertEqual(snapshot_version([valid_lesson()]), snapshot_version([valid_lesson()]))
+        self.assertEqual(
+            snapshot_version([valid_lesson()], now=NOW),
+            snapshot_version([valid_lesson()], now=NOW),
+        )
 
 
 class PublishTest(unittest.TestCase):
@@ -74,6 +89,7 @@ class PublishTest(unittest.TestCase):
             quarantine_dir=self.quarantine,
             work_scripts=WORK_SCRIPTS,
             report_path=self.report,
+            now=NOW,
         )
 
     def test_first_publish_writes_versioned_snapshot(self) -> None:
@@ -82,7 +98,8 @@ class PublishTest(unittest.TestCase):
         self.assertFalse(report["noop"])
         data = json.loads(self.snapshot.read_text(encoding="utf-8"))
         self.assertEqual(data["version"], report["version_after"])
-        self.assertEqual(data["version"], snapshot_version(data["lessons"]))
+        self.assertEqual(data["version"], snapshot_version(data["lessons"], now=NOW))
+        self.assertTrue(data["version"].startswith("2026-12-17."))
         self.assertEqual([item["id"] for item in data["lessons"]], ["test-lesson"])
 
     def test_republish_is_dedup_and_version_unchanged(self) -> None:
@@ -314,6 +331,7 @@ class EvidenceContrastPublishTest(unittest.TestCase):
             quarantine_dir=self.quarantine,
             work_scripts=WORK_SCRIPTS,
             report_path=self.report,
+            now=NOW,
         )
 
     def old_lesson(self, **updates) -> dict:
@@ -413,8 +431,555 @@ class EvidenceContrastPublishTest(unittest.TestCase):
             task_type="frontend",
             language="typescript",
             exclude_issue=999,
+            now=NOW,
         )
         self.assertEqual([item["id"] for item in found], ["legacy-retr"])
+
+
+class MemoryHarness(unittest.TestCase):
+    """Общий tmp-стенд: snapshot/draft/quarantine/report и publish с NOW."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.snapshot = root / "memory" / "published.json"
+        self.experience = root / "memory" / "EXPERIENCE.md"
+        self.quarantine = root / "memory" / "quarantine"
+        self.draft = root / "draft.json"
+        self.report = root / "report.json"
+
+    def write_snapshot(self, lessons: list, version: str = "2026-12-01.deadbeef") -> None:
+        self.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot.write_text(
+            json.dumps({"version": version, "lessons": lessons}), encoding="utf-8"
+        )
+
+    def read_snapshot(self) -> dict:
+        return json.loads(self.snapshot.read_text(encoding="utf-8"))
+
+    def publish(self, lessons: list[dict], *, now: datetime = NOW) -> dict:
+        self.draft.write_text(json.dumps({"lessons": lessons}), encoding="utf-8")
+        return publish(
+            draft_path=self.draft,
+            snapshot_path=self.snapshot,
+            quarantine_dir=self.quarantine,
+            work_scripts=WORK_SCRIPTS,
+            report_path=self.report,
+            now=now,
+        )
+
+
+def days_ago(days: int, **updates) -> dict:
+    """Урок с created_at = NOW - days (даты считаются от фиксированного NOW)."""
+    return valid_lesson(created_at=(NOW - timedelta(days=days)).isoformat(), **updates)
+
+
+class PublishConflictTest(MemoryHarness):
+    """F5: канонический дедуп и конфликты id (§4)."""
+
+    def test_conflicting_snapshot_lesson_is_reported_not_silently_dropped(self) -> None:
+        self.write_snapshot([valid_lesson(id="dup-id", symptom="old symptom")])
+        report = self.publish([valid_lesson(id="dup-id", symptom="new symptom")])
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["duplicates"], 0)
+        self.assertEqual(report["conflicts"], ["dup-id"])
+        data = self.read_snapshot()
+        self.assertEqual([item["id"] for item in data["lessons"]], ["dup-id"])
+        self.assertEqual(data["lessons"][0]["symptom"], "old symptom")
+        self.assertEqual(data["version"], "2026-12-01.deadbeef")
+        self.assertTrue(report["noop"])
+
+    def test_canonical_equivalence_ignores_key_order_and_created_at_format(self) -> None:
+        self.write_snapshot([valid_lesson(id="same-id", created_at="2026-12-03T09:00:00Z")])
+        draft = valid_lesson(id="same-id", created_at="2026-12-03T10:00:00+01:00")
+        reordered = dict(reversed(list(draft.items())))
+        report = self.publish([reordered])
+        self.assertEqual(report["duplicates"], 1)
+        self.assertEqual(report["conflicts"], [])
+        self.assertEqual(report["added"], [])
+
+    def test_canonical_normalizes_whitespace_and_status(self) -> None:
+        old = valid_lesson(id="norm-id", symptom="  spaced  ", language=" typescript ")
+        old.pop("status", None)
+        self.write_snapshot([old])
+        report = self.publish(
+            [valid_lesson(id="norm-id", symptom="spaced", status="published")]
+        )
+        self.assertEqual(report["duplicates"], 1)
+        self.assertEqual(report["conflicts"], [])
+
+    def test_canonical_broken_created_at_falls_back_to_raw_string(self) -> None:
+        self.write_snapshot([valid_lesson(id="broken-date", created_at="garbage")])
+        report = self.publish([valid_lesson(id="broken-date", created_at="garbage")])
+        self.assertEqual(report["duplicates"], 1)
+        self.assertEqual(report["conflicts"], [])
+        report = self.publish(
+            [valid_lesson(id="broken-date", created_at="2026-12-03T09:00:00Z")]
+        )
+        self.assertEqual(report["conflicts"], ["broken-date"])
+        self.assertEqual(report["added"], [])
+
+    def test_draft_duplicates_same_content_one_add(self) -> None:
+        report = self.publish([valid_lesson(id="twin-id"), valid_lesson(id="twin-id")])
+        self.assertEqual(report["added"], ["twin-id"])
+        self.assertEqual(report["duplicates"], 1)
+        self.assertEqual(report["conflicts"], [])
+        self.assertEqual(len(self.read_snapshot()["lessons"]), 1)
+
+    def test_draft_duplicates_different_content_all_conflict(self) -> None:
+        report = self.publish(
+            [
+                valid_lesson(id="twin-id", symptom="one"),
+                valid_lesson(id="twin-id", symptom="two"),
+            ]
+        )
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["conflicts"], ["twin-id"])
+        self.assertFalse(self.snapshot.exists())
+        hint = report["supersedes_hints"][0]
+        self.assertEqual(hint["id"], "twin-id")
+        self.assertIn("различаются", hint["hint"])
+
+    def test_broken_legacy_lesson_same_id_conflicts_without_second_id(self) -> None:
+        broken = valid_lesson(id="legacy-broken")
+        broken["extra_field"] = "nope"
+        self.write_snapshot([broken])
+        report = self.publish([valid_lesson(id="legacy-broken")])
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["conflicts"], ["legacy-broken"])
+        data = self.read_snapshot()
+        self.assertEqual([item["id"] for item in data["lessons"]], ["legacy-broken"])
+
+    def test_snapshot_duplicate_id_conflicts(self) -> None:
+        self.write_snapshot([valid_lesson(id="dup-id"), valid_lesson(id="dup-id")])
+        report = self.publish([valid_lesson(id="dup-id")])
+        self.assertEqual(report["conflicts"], ["dup-id"])
+        self.assertEqual(report["added"], [])
+
+    def test_conflict_report_lists_ids_in_draft_order(self) -> None:
+        self.write_snapshot(
+            [
+                valid_lesson(id="snap-b", symptom="b"),
+                valid_lesson(id="snap-a", symptom="a"),
+            ]
+        )
+        report = self.publish(
+            [
+                valid_lesson(id="snap-a", symptom="new"),
+                valid_lesson(id="snap-b", symptom="new"),
+            ]
+        )
+        self.assertEqual(report["conflicts"], ["snap-a", "snap-b"])
+        self.assertEqual(
+            [hint["id"] for hint in report["supersedes_hints"]],
+            ["snap-a", "snap-b"],
+        )
+
+    def test_supersedes_hint_explains_replacement(self) -> None:
+        self.write_snapshot([valid_lesson(id="replace-me", symptom="old")])
+        report = self.publish([valid_lesson(id="replace-me", symptom="new")])
+        hint = report["supersedes_hints"][0]["hint"]
+        self.assertIn("supersedes: replace-me", hint)
+        self.assertIn("останется", hint)
+        self.assertIn("уйдёт из retrieval", hint)
+        self.assertIn(">180", hint)
+
+    def test_conflict_only_run_keeps_noop_true(self) -> None:
+        self.write_snapshot([valid_lesson(id="dup-id", symptom="old")])
+        report = self.publish([valid_lesson(id="dup-id", symptom="new")])
+        self.assertTrue(report["noop"])
+        self.assertEqual(self.read_snapshot()["version"], "2026-12-01.deadbeef")
+
+    def test_gc_removed_id_not_resurrected_by_equal_draft(self) -> None:
+        old = days_ago(400, id="gc-id")
+        self.write_snapshot([old])
+        report = self.publish([dict(old)])
+        self.assertEqual(report["gc"]["removed"], ["gc-id"])
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["duplicates"], 1)
+        self.assertEqual(self.read_snapshot()["lessons"], [])
+
+    def test_gc_removed_id_not_resurrected_by_different_draft(self) -> None:
+        self.write_snapshot([days_ago(400, id="gc-id")])
+        report = self.publish([valid_lesson(id="gc-id", symptom="different")])
+        self.assertEqual(report["gc"]["removed"], ["gc-id"])
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["conflicts"], ["gc-id"])
+        self.assertEqual(self.read_snapshot()["lessons"], [])
+
+
+class SnapshotGcTest(MemoryHarness):
+    """F6: GC снапшота с retention, keep-правилами и fixpoint (§5)."""
+
+    def kept(self, report: dict, reason: str) -> list:
+        return report["gc"]["kept_by_reason"][reason]
+
+    def test_retention_179_days_kept(self) -> None:
+        self.write_snapshot([days_ago(179, id="old-179")])
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "retention"), ["old-179"])
+        self.assertEqual(self.read_snapshot()["version"], "2026-12-01.deadbeef")
+
+    def test_retention_exactly_180_days_kept(self) -> None:
+        self.write_snapshot([days_ago(180, id="old-180")])
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "retention"), ["old-180"])
+
+    def test_retention_181_days_removed(self) -> None:
+        self.write_snapshot([days_ago(181, id="old-181")])
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], ["old-181"])
+        self.assertEqual(self.kept(report, "retention"), [])
+        data = self.read_snapshot()
+        self.assertEqual(data["lessons"], [])
+        self.assertNotEqual(data["version"], "2026-12-01.deadbeef")
+        self.assertFalse(report["noop"])
+
+    def test_superseded_180_days_kept_retention(self) -> None:
+        self.write_snapshot(
+            [
+                days_ago(180, id="target-id", ttl_days=1000),
+                days_ago(10, id="newer-id", supersedes="target-id"),
+            ]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "retention"), ["target-id"])
+
+    def test_expired_180_days_kept_retention(self) -> None:
+        self.write_snapshot([days_ago(180, id="expired-180", ttl_days=30)])
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "retention"), ["expired-180"])
+
+    def test_outcome_blocked_superseded_kept(self) -> None:
+        self.write_snapshot(
+            [
+                days_ago(
+                    400, id="blocked-id", ttl_days=1000, outcomes={"successes": 0}
+                ),
+                days_ago(10, id="newer-id", supersedes="blocked-id"),
+            ]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "outcome_blocked"), ["blocked-id"])
+
+    def test_outcome_blocked_expired_kept(self) -> None:
+        self.write_snapshot(
+            [days_ago(400, id="blocked-exp", outcomes={"successes": 0})]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "outcome_blocked"), ["blocked-exp"])
+
+    def test_outcome_blocked_helper_defensive(self) -> None:
+        self.assertTrue(outcome_blocked("garbage"))
+        self.assertTrue(outcome_blocked({"outcomes": ["list"]}))
+        self.assertTrue(outcome_blocked({"outcomes": "str"}))
+        self.assertTrue(outcome_blocked({"outcomes": {"successes": "many"}}))
+        self.assertTrue(
+            outcome_blocked({"outcomes": {"successes": 1, "reverted": True}})
+        )
+        self.assertTrue(
+            outcome_blocked({"outcomes": {"successes": 1, "negative": True}})
+        )
+        self.assertTrue(outcome_blocked({"outcomes": {"successes": 0}}))
+        self.assertTrue(outcome_blocked({"outcomes": {}}))
+        self.assertFalse(outcome_blocked({"outcomes": None}))
+        self.assertFalse(outcome_blocked({}))
+        self.assertFalse(outcome_blocked({"outcomes": {"successes": 2}}))
+
+    def test_gc_invalid_created_at_kept(self) -> None:
+        self.write_snapshot([valid_lesson(id="bad-date", created_at="garbage")])
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "invalid_created_at"), ["bad-date"])
+
+    def test_gc_naive_created_at_kept(self) -> None:
+        self.write_snapshot(
+            [valid_lesson(id="naive-date", created_at="2026-12-01T00:00:00")]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "invalid_created_at"), ["naive-date"])
+
+    def test_gc_future_created_at_kept(self) -> None:
+        self.write_snapshot(
+            [
+                valid_lesson(
+                    id="future-id", created_at=(NOW + timedelta(days=10)).isoformat()
+                ),
+                valid_lesson(
+                    id="newer-id",
+                    created_at=(NOW + timedelta(days=20)).isoformat(),
+                    supersedes="future-id",
+                ),
+            ]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "future_created_at"), ["future-id"])
+
+    def test_gc_fixpoint_protects_candidate_superseder(self) -> None:
+        # A замещён B; B просрочен и удаляется -> A снова eligible и остаётся.
+        self.write_snapshot(
+            [
+                days_ago(400, id="keep-a", ttl_days=1000),
+                days_ago(300, id="drop-b", supersedes="keep-a"),
+            ]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], ["drop-b"])
+        self.assertEqual(self.kept(report, "superseded_by_removed"), [])
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]], ["keep-a"]
+        )
+
+    def test_gc_fixpoint_chain_head_removed_middle_survives(self) -> None:
+        # A <- B <- C, все кандидаты: раунд 1 удаляет C и защищает A/B,
+        # раунд 2 удаляет A (B стал eligible) -> остаётся B.
+        self.write_snapshot(
+            [
+                days_ago(500, id="chain-a"),
+                days_ago(400, id="chain-b", ttl_days=1000, supersedes="chain-a"),
+                days_ago(300, id="chain-c", supersedes="chain-b"),
+            ]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], ["chain-c", "chain-a"])
+        self.assertEqual(self.kept(report, "superseded_by_removed"), [])
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]], ["chain-b"]
+        )
+
+    def test_gc_fixpoint_chain_tail_kept_keeps_target(self) -> None:
+        # Та же цепочка, но C не кандидат: раунд 1 удаляет B, раунд 2 A
+        # становится eligible -> остаются A и C.
+        self.write_snapshot(
+            [
+                days_ago(500, id="chain-a", ttl_days=1000),
+                days_ago(400, id="chain-b", supersedes="chain-a"),
+                days_ago(300, id="chain-c", ttl_days=1000, supersedes="chain-b"),
+            ]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], ["chain-b"])
+        self.assertEqual(self.kept(report, "superseded_by_removed"), [])
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]],
+            ["chain-a", "chain-c"],
+        )
+
+    def test_gc_mutual_supersedes_equal_dates_not_eternally_protected(self) -> None:
+        created = (NOW - timedelta(days=400)).isoformat()
+        self.write_snapshot(
+            [
+                valid_lesson(id="mutual-a", created_at=created, supersedes="mutual-b"),
+                valid_lesson(id="mutual-b", created_at=created, supersedes="mutual-a"),
+            ]
+        )
+        report = self.publish([])
+        self.assertEqual(sorted(report["gc"]["removed"]), ["mutual-a", "mutual-b"])
+
+    def test_gc_cap_after_gc_allows_add(self) -> None:
+        self.write_snapshot([days_ago(400, id=f"old-{i:04d}") for i in range(1000)])
+        report = self.publish([valid_lesson(id="fresh-id")])
+        self.assertEqual(report["added"], ["fresh-id"])
+        self.assertEqual(len(report["gc"]["removed"]), 1000)
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]], ["fresh-id"]
+        )
+
+    def test_gc_cap_without_gc_raises(self) -> None:
+        self.write_snapshot([days_ago(10, id=f"live-{i:04d}") for i in range(1000)])
+        with self.assertRaisesRegex(HarnessError, "exceed 1000"):
+            self.publish([valid_lesson(id="fresh-id")])
+
+    def test_gc_no_valid_lessons_skips_whole_gc(self) -> None:
+        self.write_snapshot([{"id": "broken-one", "x": 1}, {"id": "broken-two"}])
+        report = self.publish([valid_lesson(id="fresh-id")])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(
+            self.kept(report, "no_valid_lessons"), ["broken-one", "broken-two"]
+        )
+        self.assertEqual(report["added"], ["fresh-id"])
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]],
+            ["broken-one", "broken-two", "fresh-id"],
+        )
+
+    def test_gc_no_valid_lessons_lists_no_id(self) -> None:
+        kept, report = collect_garbage(["garbage", {"x": 1}], memory=MEMORY, now=NOW)
+        self.assertEqual(kept, ["garbage", {"x": 1}])
+        self.assertEqual(report["removed"], [])
+        self.assertEqual(
+            report["kept_by_reason"]["no_valid_lessons"], ["<no-id>", "<no-id>"]
+        )
+
+    def test_gc_duplicate_id_keeps_all_copies(self) -> None:
+        self.write_snapshot([days_ago(400, id="twin-id"), days_ago(400, id="twin-id")])
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(
+            self.kept(report, "duplicate_id"), ["twin-id", "twin-id"]
+        )
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]],
+            ["twin-id", "twin-id"],
+        )
+
+    def test_gc_only_touches_original_snapshot_ids(self) -> None:
+        # Draft-урок этого прогона в GC не участвует, даже если он давно просрочен.
+        report = self.publish([days_ago(400, id="draft-old")])
+        self.assertEqual(report["added"], ["draft-old"])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]], ["draft-old"]
+        )
+
+    def test_gc_only_run_writes_snapshot_version_and_experience(self) -> None:
+        self.write_snapshot([days_ago(400, id="gone-id")])
+        report = self.publish([])
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["gc"]["removed"], ["gone-id"])
+        self.assertFalse(report["noop"])
+        data = self.read_snapshot()
+        self.assertEqual(data["lessons"], [])
+        self.assertNotEqual(data["version"], "2026-12-01.deadbeef")
+        self.assertTrue(data["version"].startswith("2026-12-17."))
+        self.assertTrue(self.experience.exists())
+        self.assertNotIn("gone-id", self.experience.read_text(encoding="utf-8"))
+
+    def test_gc_noop_does_not_rewrite_snapshot(self) -> None:
+        self.write_snapshot([days_ago(10, id="live-id")], version="keep-me")
+        before = self.snapshot.read_text(encoding="utf-8")
+        report = self.publish([])
+        self.assertTrue(report["noop"])
+        self.assertEqual(report["version_after"], "keep-me")
+        self.assertEqual(self.snapshot.read_text(encoding="utf-8"), before)
+
+    def test_gc_error_keeps_lesson(self) -> None:
+        class ExplodingMemory:
+            """parse_created_at падает RuntimeError на конкретную запись."""
+
+            def __init__(self, base) -> None:
+                self.base = base
+
+            def validate_lesson(self, raw, strict=False):
+                return self.base.validate_lesson(raw, strict=strict)
+
+            def eligible_lessons(self, lessons, *, now=None, report=None):
+                return self.base.eligible_lessons(lessons, now=now, report=report)
+
+            def parse_created_at(self, value):
+                if value == "explode":
+                    raise RuntimeError("boom")
+                return self.base.parse_created_at(value)
+
+        self.write_snapshot(
+            [valid_lesson(id="boom-id", created_at="explode", ttl_days=30)]
+        )
+        stderr = io.StringIO()
+        with mock.patch(
+            "scripts.publish_lessons.load_validator",
+            return_value=ExplodingMemory(MEMORY),
+        ):
+            with contextlib.redirect_stderr(stderr):
+                report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "gc_error"), ["boom-id"])
+        self.assertIn("RuntimeError", stderr.getvalue())
+
+    def test_gc_report_shape_all_reasons(self) -> None:
+        self.write_snapshot([days_ago(10, id="live-id")])
+        report = self.publish([])
+        self.assertEqual(
+            set(report["gc"]["kept_by_reason"]),
+            {
+                "gc_error",
+                "no_valid_lessons",
+                "duplicate_id",
+                "outcome_blocked",
+                "invalid_created_at",
+                "future_created_at",
+                "retention",
+                "superseded_by_removed",
+            },
+        )
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(report["conflicts"], [])
+        self.assertEqual(report["supersedes_hints"], [])
+        for key in (
+            "mode",
+            "draft_items",
+            "added",
+            "duplicates",
+            "quarantined",
+            "version_before",
+            "version_after",
+            "experience_md",
+            "lessons_with_contrast",
+            "noop",
+            "gc",
+            "conflicts",
+            "supersedes_hints",
+        ):
+            self.assertIn(key, report)
+
+    def test_quarantine_only_noop_true(self) -> None:
+        bad = valid_lesson(id="no-contrast")
+        bad.pop("evidence_contrast")
+        report = self.publish([bad])
+        self.assertEqual(len(report["quarantined"]), 1)
+        self.assertTrue(report["noop"])
+
+    def test_experience_rendered_from_post_gc(self) -> None:
+        self.write_snapshot([days_ago(400, id="removed-id"), days_ago(10, id="live-id")])
+        self.publish([])
+        text = self.experience.read_text(encoding="utf-8")
+        self.assertNotIn("## removed-id", text)
+        self.assertIn("## live-id", text)
+
+    def test_render_experience_skips_broken_record(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            text = render_experience(["garbage", valid_lesson(id="ok-one")])
+        self.assertIn("## ok-one", text)
+        self.assertNotIn("garbage", text)
+        self.assertIn("warning", stderr.getvalue())
+
+    def test_version_uses_injected_now(self) -> None:
+        moment = datetime(2030, 1, 2, 3, 4, tzinfo=timezone.utc)
+        self.assertTrue(
+            snapshot_version([valid_lesson()], now=moment).startswith("2030-01-02.")
+        )
+        report = self.publish([valid_lesson(id="fresh-id")])
+        self.assertTrue(report["version_after"].startswith("2026-12-17."))
+
+    def test_version_unchanged_when_noop(self) -> None:
+        self.write_snapshot([days_ago(10, id="live-id")], version="2026-12-01.deadbeef")
+        report = self.publish([])
+        self.assertEqual(report["version_before"], "2026-12-01.deadbeef")
+        self.assertEqual(report["version_after"], "2026-12-01.deadbeef")
+
+    def test_gc_keeps_record_unchanged_bytewise(self) -> None:
+        legacy = valid_lesson(id="legacy-id")
+        legacy.pop("evidence_contrast")
+        self.write_snapshot([legacy])
+        before = self.snapshot.read_text(encoding="utf-8")
+        self.publish([])
+        self.assertEqual(self.snapshot.read_text(encoding="utf-8"), before)
+
+    def test_gc_empty_snapshot_no_no_valid_noise(self) -> None:
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        for ids in report["gc"]["kept_by_reason"].values():
+            self.assertEqual(ids, [])
+        self.assertFalse(self.snapshot.exists())
 
 
 class SchemaParityTest(unittest.TestCase):
