@@ -126,11 +126,18 @@ jobs:
           VERSION=$(python3 -c "import json;print(json.load(open('report.json'))['version_after'])")
           QUARANTINED=$(python3 -c "import json;print(len(json.load(open('report.json'))['quarantined']))")
           WITH_CONTRAST=$(python3 -c "import json;print(json.load(open('report.json'))['lessons_with_contrast'])")
+          # GC/conflicts из report.json (§5.9): поля могут отсутствовать в
+          # старом report — тогда явные нули/«нет данных», а не падение.
+          # Битый report.json по-прежнему валит шаг (set -e, без fallback).
+          GC_REMOVED=$(python3 -c "import json;r=json.load(open('report.json'));g=r.get('gc');ids=g.get('removed') if isinstance(g,dict) else None;ids=ids if isinstance(ids,list) else None;print('0 (ids: нет данных)' if ids is None else '%d (ids: %s)' % (len(ids), ', '.join(map(str, ids)) or 'нет'))")
+          CONFLICTS=$(python3 -c "import json;r=json.load(open('report.json'));ids=r.get('conflicts');ids=ids if isinstance(ids,list) else None;print('0 (ids: нет данных)' if ids is None else '%d (ids: %s)' % (len(ids), ', '.join(map(str, ids)) or 'нет'))")
           TOTAL=$(python3 -c "import json;d=json.load(open('work-checkout/memory/published.json'));print(len(d['lessons']))" 2>/dev/null || echo 0)
           {
             echo "Доверенная публикация structured memory (fah-shell / memory-publish)."
             echo ""
             echo "- Добавлено уроков: ${ADDED}; в карантине: ${QUARANTINED}."
+            echo "- GC удалено уроков: ${GC_REMOVED}"
+            echo "- Конфликты id: ${CONFLICTS}"
             echo "- Snapshot version: ${VERSION}; уроков с контрастом (evidence_contrast): ${WITH_CONTRAST} из ${TOTAL}."
             echo "- Валидация схемы: structured_memory.validate_lesson (URL/секреты/CoT — в карантин)."
             echo "- На publish-пути обязателен evidence_contrast (P-H2.4); черновик без него — в карантин."

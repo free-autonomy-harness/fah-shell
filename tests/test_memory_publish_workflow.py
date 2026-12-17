@@ -16,7 +16,9 @@
   publisher-флагов и без модели), PR создаётся, но не принимается;
 - upload содержит только report.json и quarantine/ на 30 дней;
 - F7: Open PR стартует с `set -euo pipefail`, счётчики из report.json
-  fail-closed (fallback только у TOTAL), `gh pr create` не подавляется.
+  fail-closed (fallback только у TOTAL), `gh pr create` не подавляется;
+- §5.9: body печатает `GC удалено уроков` (gc.removed) и `Конфликты id`
+  (conflicts); отсутствующие поля — явные нули/«нет данных», не падение.
 
 И динамически: shell-валидация inputs реально принимает/отвергает
 случаи (ловит битые regex), `bash -n` проходит по каждому run-блоку,
@@ -351,9 +353,18 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         ]
         self.assertEqual(len(total_lines), 1)
         self.assertIn("2>/dev/null || echo 0", total_lines[0])
-        # ADDED/VERSION/QUARANTINED/WITH_CONTRAST намеренно без fallback:
-        # битый report.json валит шаг, частичный PR не публикуется.
-        for var in ("ADDED", "VERSION", "QUARANTINED", "WITH_CONTRAST"):
+        # ADDED/VERSION/QUARANTINED/WITH_CONTRAST/GC_REMOVED/CONFLICTS
+        # намеренно без fallback: битый report.json валит шаг, частичный PR
+        # не публикуется. Отсутствие полей обрабатывается внутри python
+        # (явные нули/«нет данных»), а не shell-fallback'ом.
+        for var in (
+            "ADDED",
+            "VERSION",
+            "QUARANTINED",
+            "WITH_CONTRAST",
+            "GC_REMOVED",
+            "CONFLICTS",
+        ):
             lines = [
                 line
                 for line in run.splitlines()
@@ -378,7 +389,17 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
                     )
                     self.assertEqual(proc.returncode, 0, proc.stderr)
 
-    def _run_open_pr_step(self, gh_rc: int) -> subprocess.CompletedProcess:
+    def _run_open_pr_step(
+        self,
+        gh_rc: int,
+        report: dict | None = None,
+        report_text: str | None = None,
+        git_changed: bool = True,
+    ) -> tuple[subprocess.CompletedProcess, str]:
+        """Прогнать run-блок Open PR со стабами git/gh.
+
+        Возвращает (proc, pr-body.md): body пуст, если шаг упал до записи.
+        """
         run = self._step("Open PR with new snapshot")["run"]
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -388,20 +409,29 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         (root / "work-checkout" / "memory" / "published.json").write_text(
             json.dumps({"lessons": []})
         )
-        (root / "report.json").write_text(
-            json.dumps(
-                {
-                    "added": ["lesson-1"],
-                    "version_after": 2,
-                    "quarantined": [],
-                    "lessons_with_contrast": 1,
-                }
+        if report_text is not None:
+            (root / "report.json").write_text(report_text, encoding="utf-8")
+        else:
+            (root / "report.json").write_text(
+                json.dumps(
+                    report
+                    if report is not None
+                    else {
+                        "added": ["lesson-1"],
+                        "version_after": 2,
+                        "quarantined": [],
+                        "lessons_with_contrast": 1,
+                    }
+                )
             )
-        )
         bindir = root / "bin"
         bindir.mkdir()
+        git_stub = "#!/bin/sh\n"
+        if git_changed:
+            git_stub += 'if [ "$1" = "status" ]; then echo " M memory/published.json"; fi\n'
+        git_stub += "exit 0\n"
         stubs = {
-            "git": "#!/bin/sh\nexit 0\n",
+            "git": git_stub,
             "gh": f"#!/bin/sh\nexit {gh_rc}\n",
         }
         for name, body in stubs.items():
@@ -417,17 +447,96 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
             "GH_TOKEN": "test-token",
             "GITHUB_OUTPUT": str(root / "gh-output"),
         }
-        return subprocess.run(
+        proc = subprocess.run(
             ["bash", str(script)], cwd=root, capture_output=True, text=True, env=env
         )
+        body_file = root / "pr-body.md"
+        body = body_file.read_text(encoding="utf-8") if body_file.exists() else ""
+        return proc, body
 
     def test_pr_create_failure_fails_the_step(self) -> None:
         """gh pr create не подавляется: ненулевой rc валит шаг, а не «echo»."""
-        proc = self._run_open_pr_step(gh_rc=1)
+        proc, _ = self._run_open_pr_step(gh_rc=1)
         self.assertNotEqual(proc.returncode, 0, proc.stdout)
         # Успешный путь по-прежнему проходит.
-        proc_ok = self._run_open_pr_step(gh_rc=0)
+        proc_ok, _ = self._run_open_pr_step(gh_rc=0)
         self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+
+    def test_open_pr_body_reports_gc_and_conflicts_from_report(self) -> None:
+        """§5.9: body читает gc.removed и conflicts из report.json."""
+        run = self._step("Open PR with new snapshot")["run"]
+        self.assertIn("GC_REMOVED=", run)
+        self.assertIn("CONFLICTS=", run)
+        self.assertIn("r.get('gc')", run)
+        self.assertIn("g.get('removed')", run)
+        self.assertIn("r.get('conflicts')", run)
+        self.assertIn('- GC удалено уроков: ${GC_REMOVED}', run)
+        self.assertIn('- Конфликты id: ${CONFLICTS}', run)
+
+    def test_open_pr_body_prints_gc_and_conflict_ids(self) -> None:
+        report = {
+            "added": ["lesson-1"],
+            "version_after": 2,
+            "quarantined": [],
+            "lessons_with_contrast": 1,
+            "gc": {
+                "removed": ["old-1", "old-2"],
+                "kept_by_reason": {"retention": ["keep-1"]},
+            },
+            "conflicts": ["dup-1"],
+        }
+        proc, body = self._run_open_pr_step(gh_rc=0, report=report)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("- GC удалено уроков: 2 (ids: old-1, old-2)", body)
+        self.assertIn("- Конфликты id: 1 (ids: dup-1)", body)
+
+    def test_open_pr_body_gc_only_run_still_prints_gc_line(self) -> None:
+        """GC-only PR (0 добавлений, снапшот изменён) печатает GC-строку."""
+        report = {
+            "added": [],
+            "version_after": 1,
+            "quarantined": [],
+            "lessons_with_contrast": 0,
+            "gc": {"removed": ["old-1"], "kept_by_reason": {}},
+            "conflicts": [],
+        }
+        proc, body = self._run_open_pr_step(gh_rc=0, report=report)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("- GC удалено уроков: 1 (ids: old-1)", body)
+        self.assertIn("- Конфликты id: 0 (ids: нет)", body)
+
+    def test_open_pr_body_missing_fields_use_explicit_defaults(self) -> None:
+        """Старый report без gc/conflicts: нули и «нет данных», не падение."""
+        report = {
+            "added": ["lesson-1"],
+            "version_after": 2,
+            "quarantined": [],
+            "lessons_with_contrast": 1,
+        }
+        proc, body = self._run_open_pr_step(gh_rc=0, report=report)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("- GC удалено уроков: 0 (ids: нет данных)", body)
+        self.assertIn("- Конфликты id: 0 (ids: нет данных)", body)
+
+    def test_open_pr_body_empty_gc_and_conflicts_lists(self) -> None:
+        report = {
+            "added": ["lesson-1"],
+            "version_after": 2,
+            "quarantined": [],
+            "lessons_with_contrast": 1,
+            "gc": {"removed": [], "kept_by_reason": {}},
+            "conflicts": [],
+        }
+        proc, body = self._run_open_pr_step(gh_rc=0, report=report)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("- GC удалено уроков: 0 (ids: нет)", body)
+        self.assertIn("- Конфликты id: 0 (ids: нет)", body)
+
+    def test_open_pr_step_fails_on_broken_report(self) -> None:
+        """Битый report.json валит шаг: GC/conflicts без fallback (§6)."""
+        proc, body = self._run_open_pr_step(gh_rc=0, report_text="{not json")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(body, "")
 
     def test_upload_contains_only_report_and_quarantine_retention_30(self) -> None:
         upload = self._step("Upload publish report and quarantine artifacts")
