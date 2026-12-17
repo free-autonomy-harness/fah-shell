@@ -447,3 +447,16 @@ native CI и независимое `meta-review` на exact head SHA, зате�
 - в artifacts (`actions/upload-artifact`, 30 дней) попадают только
   `report.json` и `quarantine/` из runner'а — без draft и без сырого
   целевого checkout'а.
+
+Job `publish` запускается только с `refs/heads/main` (`if: github.ref ==
+'refs/heads/main'`, полный ref, не `ref_name`) и объявляет
+`environment: memory-publish`. Это defense-in-depth от случайного запуска,
+а не граница безопасности: `workflow_dispatch` исполняет workflow-файл
+выбранного ref, поэтому кто может пушить в ветку, может запустить оттуда
+изменённую копию без guard'а. Настоящая граница — настройки environment
+`memory-publish` (deployment branch policy только `main`, required
+reviewers, environment secrets `APP_ID`/`APP_PRIVATE_KEY`) и/или branch
+protection + `CODEOWNERS` на `.github/workflows/`. Их задаёт только
+владелец в GitHub UI/API; код лишь объявляет environment, и тест проверяет
+только декларацию. Пока настройки не сделаны, GitHub создаст environment
+при первом запуске без защиты, и guard остаётся speed bump'ом.
