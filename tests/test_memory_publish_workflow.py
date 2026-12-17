@@ -6,7 +6,8 @@
   environment memory-publish (настройки environment — owner-only,
   тест проверяет только декларацию в workflow);
 - concurrency fah-shell-memory-publish без отмены;
-- work_repo валидируется (owner/repo + владелец совпадает) до токенов;
+- work_repo валидируется (owner/repo + `..` + allowlist ровно
+  `<owner>/fah-work`, case-insensitive) до токенов;
 - GH-токен — App token существующего pattern, scoped ровно на целевой
   репозиторий и только contents:write + pull-requests:write;
 - checkout целевого репозитория — этим токеном в work-checkout без
@@ -159,23 +160,57 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
             },
         )
 
-    def test_resolve_work_repo_step_exposes_name_and_full_repo(self) -> None:
+    def test_resolve_work_repo_step_exposes_canonical_outputs(self) -> None:
         step = self._step("Resolve work repo name")
         self.assertEqual(step["id"], "work")
-        self.assertEqual(step["env"], {"WORK_REPO": "${{ inputs.work_repo }}"})
+        self.assertEqual(
+            step["env"],
+            {
+                "WORK_REPO": "${{ inputs.work_repo }}",
+                "REPO_OWNER": "${{ github.repository_owner }}",
+            },
+        )
         run = step["run"]
-        # Оба выхода считаются из env, а не из прямой интерполяции inputs.
-        self.assertIn('name=${WORK_REPO##*/}', run)
-        self.assertIn('repo=${WORK_REPO}', run)
+        # F3: оба выхода канонические и считаются из REPO_OWNER, а не из
+        # сырого input: repo=<owner-lower>/fah-work, name=fah-work.
+        self.assertIn('repo=${REPO_OWNER,,}/fah-work', run)
+        self.assertIn('name=fah-work', run)
         self.assertIn('>> "$GITHUB_OUTPUT"', run)
+        self.assertNotIn("WORK_REPO", run)
         self.assertNotIn("${{ inputs.", run)
 
+    def test_resolve_step_dynamic_outputs_are_canonical_lowercase(self) -> None:
+        """F3: реальный GITHUB_OUTPUT, case-variant входа → lower-case owner."""
+        run = self._step("Resolve work repo name")["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "resolve.sh"
+            script.write_text(run, encoding="utf-8")
+            github_output = root / "github-output"
+            github_output.touch()
+            env = {
+                **os.environ,
+                "REPO_OWNER": "Free-Autonomy-Harness",
+                "WORK_REPO": "FREE-AUTONOMY-HARNESS/FAH-WORK",
+                "GITHUB_OUTPUT": str(github_output),
+            }
+            proc = subprocess.run(
+                ["bash", str(script)], capture_output=True, text=True, env=env
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = [
+                line
+                for line in github_output.read_text(encoding="utf-8").splitlines()
+                if line
+            ]
+            self.assertEqual(
+                lines,
+                ["repo=free-autonomy-harness/fah-work", "name=fah-work"],
+            )
+
     def test_downstream_steps_use_resolved_outputs_not_raw_inputs(self) -> None:
-        # inputs.work_repo попадает в workflow только через env; шаги ниже
-        # используют выходы шага Resolve, а не прямую интерполяцию.
-        for step in self.steps:
-            with_ = step.get("with") or {}
-            self.assertNotIn("${{ inputs.work_repo }}", with_.get("repository", ""))
+        # inputs.work_repo попадает в workflow только через env шагов
+        # Validate/Resolve; все downstream-шаги используют outputs Resolve.
         token = self._step("Work write token")["with"]
         self.assertEqual(token["repositories"], "${{ steps.work.outputs.name }}")
         checkout = [
@@ -184,12 +219,21 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertEqual(
             checkout["with"]["repository"], "${{ steps.work.outputs.repo }}"
         )
+        pr = self._step("Open PR with new snapshot")
+        self.assertEqual(pr["env"]["WORK_REPO"], "${{ steps.work.outputs.repo }}")
+        # После шага Resolve сырой input больше нигде не используется.
+        resolve_at = self.steps.index(self._step("Resolve work repo name"))
+        for step in self.steps[resolve_at + 1 :]:
+            self.assertNotIn(
+                "${{ inputs.work_repo }}", json.dumps(step), step.get("name")
+            )
 
     def test_input_validation_is_fail_closed(self) -> None:
         run = self._step("Validate inputs")["run"]
         self.assertIn(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", run)
         self.assertIn('".."', run)
-        self.assertIn("$REPO_OWNER/", run)
+        # F3: allowlist ровно <owner>/fah-work, сравнение case-insensitive.
+        self.assertIn('"${WORK_REPO,,}" != "${REPO_OWNER,,}/fah-work"', run)
         # Валидация идёт до создания write-токена и checkout целевого репо.
         names = [step.get("name") for step in self.steps]
         self.assertLess(
@@ -197,21 +241,28 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         )
 
     def test_validate_step_shell_accepts_and_rejects(self) -> None:
-        """Динамическая проверка shell-валидации (ловит битые regex)."""
+        """Динамическая проверка shell-валидации (ловит битые regex/allowlist)."""
         script_text = self._step("Validate inputs")["run"]
         base = {
             "WORK_REPO": DEFAULT_WORK_REPO,
             "REPO_OWNER": "free-autonomy-harness",
         }
         cases = [
+            # accept: ровно <owner>/fah-work, case-insensitive.
             ({}, 0),
-            ({"WORK_REPO": "free-autonomy-harness/other-repo"}, 0),
+            ({"WORK_REPO": "FREE-AUTONOMY-HARNESS/FAH-WORK"}, 0),
+            ({"WORK_REPO": "Free-Autonomy-Harness/Fah-Work"}, 0),
+            # reject: другой репозиторий/владелец, лишние сегменты, обход.
+            ({"WORK_REPO": "free-autonomy-harness/other-repo"}, 1),
+            ({"WORK_REPO": "free-autonomy-harness/harness-work"}, 1),
             ({"WORK_REPO": "other/fah-work"}, 1),
             ({"WORK_REPO": "../evil"}, 1),
             ({"WORK_REPO": "free-autonomy-harness/../x"}, 1),
+            ({"WORK_REPO": "free-autonomy-harness/fah-work/extra"}, 1),
             ({"WORK_REPO": "free-autonomy-harness"}, 1),
             ({"WORK_REPO": ""}, 1),
             ({"WORK_REPO": "free-autonomy-harness/fah-work; echo x"}, 1),
+            ({"WORK_REPO": "free-autonomy-harness/fah work"}, 1),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "validate.sh"
