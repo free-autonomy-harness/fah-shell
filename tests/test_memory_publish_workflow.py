@@ -2,6 +2,9 @@
 
 Проверяется статически (yaml-структура workflow):
 - только workflow_dispatch, permissions только contents:read;
+- F2: job-level guard только на refs/heads/main и декларация
+  environment memory-publish (настройки environment — owner-only,
+  тест проверяет только декларацию в workflow);
 - concurrency fah-shell-memory-publish без отмены;
 - work_repo валидируется (owner/repo + владелец совпадает) до токенов;
 - GH-токен — App token существующего pattern, scoped ровно на целевой
@@ -54,6 +57,27 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertEqual(set(self.on), {"workflow_dispatch"})
         for trigger in ("schedule", "pull_request", "push", "repository_dispatch"):
             self.assertNotIn(trigger, self.on)
+
+    def test_f2_job_guard_is_main_ref_and_environment_declaration(self) -> None:
+        # F2 (§2.1/§2.3): точный job-level guard на полный ref main и
+        # декларация environment memory-publish.
+        self.assertEqual(self.job["if"], "github.ref == 'refs/heads/main'")
+        self.assertNotIn("ref_name", self.job["if"])
+        self.assertEqual(self.job["environment"], "memory-publish")
+        # Guard стоит на job, не на step: ни у одного шага нет if с
+        # ref-условием (шаг upload с always() сюда не относится).
+        for step in self.steps:
+            step_if = step.get("if") or ""
+            self.assertNotIn("github.ref", step_if, step.get("name"))
+            self.assertNotIn("refs/heads/main", step_if, step.get("name"))
+        # Честная граница (§2.2): настройки environment (deployment branch
+        # policy только main, required reviewers, environment secrets)
+        # задаёт только владелец в GitHub UI/API — код их не создаёт и не
+        # проверяет. Этот тест проверяет лишь декларацию в workflow; если
+        # environment ещё не создан/настроен, GitHub создаст его при первом
+        # запуске без защиты, и guard остаётся defense-in-depth от
+        # случайного запуска, а не границей безопасности (workflow_dispatch
+        # исполняет workflow-файл выбранного ref).
 
     def test_permissions_are_contents_read_only(self) -> None:
         self.assertEqual(self.doc["permissions"], {"contents": "read"})

@@ -24,6 +24,8 @@ concurrency:
 
 jobs:
   publish:
+    if: github.ref == 'refs/heads/main'
+    environment: memory-publish
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
