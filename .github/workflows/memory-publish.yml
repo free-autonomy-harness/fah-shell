@@ -24,6 +24,10 @@ concurrency:
 
 jobs:
   publish:
+    # Guard от случайного запуска (defense-in-depth), НЕ граница
+    # безопасности: workflow_dispatch запускает файл из выбранного ref.
+    # Граница — environment memory-publish (branch policy main, reviewers,
+    # secrets) и branch protection/CODEOWNERS; их настраивает владелец.
     if: github.ref == 'refs/heads/main'
     environment: memory-publish
     runs-on: ubuntu-latest
