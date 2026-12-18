@@ -86,6 +86,23 @@ class PatchStatsTest(unittest.TestCase):
             self.assertEqual(ab_quality.patch_stats_from_dir(run),
                              (3, ["src/a.py"]))
 
+    def test_patch_size_from_sources_diffstat_and_embedded_diff(self) -> None:
+        size = ab_quality.patch_size_from_sources
+        self.assertEqual(size([{"diffstat": {"additions": 10, "deletions": 2}}]), 12)
+        self.assertEqual(size([{"patch_size": {"insertions": 3, "deletions": 1}}]), 4)
+        self.assertEqual(size([{"patch_size": {"total_lines": 7}}]), 7)
+        self.assertEqual(size([{"patch_size": [3, {"additions": 1, "deletions": 1}]}]), 5)
+        self.assertEqual(size([{"patch_size": "17"}]), 17)
+        # Встроенный unified diff: считаются только строки +/-.
+        self.assertEqual(size([{"patch": PATCH_A}]), 3)
+        self.assertEqual(size([{"diff": PATCH_AB}]), 5)
+        self.assertEqual(size([{"patch": ""}]), 0)
+        # Не-diff текст и мусорные значения — unknown, а не ложный размер.
+        self.assertIsNone(size([{"patch": "plain text"}]))
+        self.assertIsNone(size([{"patch_size": True}]))
+        self.assertIsNone(size([{"patch_size": {"additions": 1}}]))
+        self.assertIsNone(size([{}]))
+
 
 class VerifyReviewHelpersTest(unittest.TestCase):
     def test_verify_last_attempt_wins_and_failures(self) -> None:
@@ -144,6 +161,20 @@ class ScalarHelpersTest(unittest.TestCase):
         self.assertIsNone(ab_quality.regression_from(["src/a.py"], None))
         self.assertIsNone(ab_quality.regression_from(None, ["src/a.py"]))
 
+    def test_regression_files_glob_scope(self) -> None:
+        files = ["src/a.py", "src/nested/b.py", "README.md", "tests/test_x.py"]
+        # Каталог с завершающим `/` — префикс, а не точное имя.
+        self.assertEqual(ab_quality.regression_from(files, ["src/"]),
+                         ["README.md", "tests/test_x.py"])
+        # fnmatch-glob (как в core#330): `*` в fnmatch пересекает `/`.
+        self.assertEqual(ab_quality.regression_from(files, ["src/**"]),
+                         ["README.md", "tests/test_x.py"])
+        self.assertEqual(ab_quality.regression_from(files, ["*.md"]),
+                         ["src/a.py", "src/nested/b.py", "tests/test_x.py"])
+        # Точное имя файла остаётся точным совпадением.
+        self.assertEqual(ab_quality.regression_from(files, ["src/a.py"]),
+                         ["README.md", "src/nested/b.py", "tests/test_x.py"])
+
     def test_seed_or_none_and_sources(self) -> None:
         self.assertEqual(ab_quality.seed_or_none(0), 0)  # 0 валиден
         self.assertEqual(ab_quality.seed_or_none("42"), 42)
@@ -157,6 +188,27 @@ class ScalarHelpersTest(unittest.TestCase):
         self.assertEqual(ab_quality.COST_UNKNOWN, "unknown")
 def by_run(report: dict) -> dict[str, dict]:
     return {row["run"]: row for row in report["rows"]}
+
+
+def split_md_row(line: str) -> list[str]:
+    """Ячейки markdown-строки: разделитель — только неэкранированный `|`."""
+    cells: list[str] = []
+    current: list[str] = []
+    i = 0
+    while i < len(line):
+        char = line[i]
+        if char == "\\" and i + 1 < len(line):
+            current.append(line[i:i + 2])  # пара `\x`: `|` внутри неё экранирован
+            i += 2
+            continue
+        if char == "|":
+            cells.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+        i += 1
+    cells.append("".join(current))
+    return cells
 
 
 class QualityFixture(unittest.TestCase):
@@ -335,6 +387,29 @@ class PatchRegressionRetriesTest(QualityFixture):
         self.assertIsNone(rows["run-noscope"]["regression_files"])
         self.assertEqual(rows["run-in"]["regression_files"], [])
 
+    def test_regression_files_glob_scope(self) -> None:
+        self.make_run("run-glob", patch=PATCH_AB)
+        self.make_run("run-dir", patch=PATCH_AB)
+        path = self.write_outcomes({
+            "run-glob": {"scope_files": ["src/a*"]},
+            "run-dir": {"scope_files": ["src/"]},
+        })
+        rows = by_run(build_report(self.dir, path))
+        self.assertEqual(rows["run-glob"]["regression_files"], ["src/b.py"])
+        self.assertEqual(rows["run-dir"]["regression_files"], [])
+
+    def test_patch_size_from_diffstat_and_embedded_diff(self) -> None:
+        self.make_run("run-diffstat", patch=None,
+                      meta={"diffstat": {"additions": 7, "deletions": 2}})
+        self.make_run("run-diff", patch=None, meta={"diff": PATCH_AB})
+        rows = by_run(build_report(self.dir, None))
+        self.assertEqual(rows["run-diffstat"]["patch_size"], 9)
+        self.assertEqual(rows["run-diff"]["patch_size"], 5)
+        # patch.diff прогона приоритетнее явного patch_size источников.
+        self.make_run("run-both", patch=PATCH_A, meta={"patch_size": 99})
+        rows = by_run(build_report(self.dir, None))
+        self.assertEqual(rows["run-both"]["patch_size"], 3)
+
     def test_retries_explicit_only_never_from_attempts(self) -> None:
         self.make_run("run-retried", meta={
             "retries": 2, "retry_reason": "verify failed",
@@ -383,7 +458,11 @@ class CostTest(QualityFixture):
         self.assertEqual(row["cost_usd"], "unknown")
         self.assertEqual(row["api_calls"], 0)
         agg = report["by_mode"]["retrieved"]
-        self.assertIsNone(agg["total_cost_usd"])
+        # Строгая сумма: ничего не известно — "unknown", не None и не 0.
+        self.assertEqual(agg["total_cost_usd"], "unknown")
+        self.assertEqual(agg["known_cost_usd_total"], 0.0)
+        self.assertEqual(agg["cost_usd_known"], 0)
+        self.assertEqual(agg["cost_usd_unknown"], 1)
         self.assertEqual(agg["cost_known_runs"], 0)
         markdown = render_markdown(report)
         self.assertIn("unknown", markdown)
@@ -396,13 +475,19 @@ class CostTest(QualityFixture):
         self.assertEqual(row["cost_usd"], 0.0)
         agg = report["by_mode"]["retrieved"]
         self.assertEqual(agg["total_cost_usd"], 0.0)
+        self.assertEqual(agg["known_cost_usd_total"], 0.0)
+        self.assertEqual(agg["cost_usd_unknown"], 0)
         self.assertEqual(agg["cost_known_runs"], 1)
 
     def test_total_cost_sums_only_known(self) -> None:
+        """Частично известная стоимость не выдаётся за полную сумму."""
         self.make_run("run-known", usage_cost=0.5)
         self.make_run("run-unknown", usage_cost=None)
         agg = build_report(self.dir, None)["by_mode"]["retrieved"]
-        self.assertEqual(agg["total_cost_usd"], 0.5)
+        self.assertEqual(agg["total_cost_usd"], "unknown")
+        self.assertEqual(agg["known_cost_usd_total"], 0.5)
+        self.assertEqual(agg["cost_usd_known"], 1)
+        self.assertEqual(agg["cost_usd_unknown"], 1)
         self.assertEqual(agg["cost_known_runs"], 1)
 
 
@@ -527,6 +612,74 @@ class AggregatesCompatTest(QualityFixture):
         self.assertIn("valid PR rate", markdown)
         self.assertIn("| body | valid_pr | verify_passed |", markdown)
         self.assertIn("unknown", markdown)
+
+    def test_quality_aggregates_unknown_counters(self) -> None:
+        self.make_run("run-a", patch=None, meta={
+            "retries": 2, "retry_reason": "verify failed", "patch_size": 4})
+        self.make_run("run-b", patch=None, meta={
+            "retries": 1, "retry_reason": "timeout", "patch_size": 6})
+        self.make_run("run-c", patch=None)
+        path = self.write_outcomes({
+            "run-a": {"pr": 1, "review": "PASS"},
+            "run-b": {"pr": 2, "review": "FAIL"},
+        })
+        agg = build_report(self.dir, path)["by_mode"]["retrieved"]
+        self.assertEqual(agg["retry_reasons"], ["timeout", "verify failed"])
+        self.assertEqual(agg["retries_known_runs"], 2)
+        self.assertEqual(agg["retries_unknown"], 1)
+        self.assertEqual(agg["avg_retries"], 1.5)
+        self.assertEqual(agg["retry_reason_unknown"], 1)  # run-c без retries/reason
+        self.assertEqual(agg["patch_size_known"], 2)
+        self.assertEqual(agg["patch_size_unknown"], 1)
+        self.assertEqual(agg["avg_patch_size"], 5.0)
+        self.assertEqual(agg["valid_pr_count"], 1)
+        self.assertEqual(agg["valid_pr_known"], 2)
+        self.assertEqual(agg["valid_pr_unknown"], 1)
+        self.assertEqual(agg["valid_pr_rate"], 0.5)
+        self.assertEqual(agg["verify_passed_known"], 3)
+        self.assertEqual(agg["verify_passed_unknown"], 0)
+        self.assertEqual(agg["verify_pass_rate"], 1.0)
+        self.assertEqual(agg["merge_known"], 0)
+        self.assertEqual(agg["merge_unknown"], 3)
+        self.assertIsNone(agg["merge_rate"])
+        self.assertEqual(agg["regression_files"], [])
+        self.assertEqual(agg["regression_files_known"], 0)
+        self.assertEqual(agg["regression_files_unknown"], 3)
+
+    def test_markdown_per_run_quality_table(self) -> None:
+        self.make_run("unpaired-run", meta={"retries": 2, "retry_reason": "a|b"})
+        text = render_markdown(build_report(self.dir, None))
+        self.assertIn("## Quality по прогонам", text)
+        self.assertIn(
+            "| run | mode | valid_pr | verify_passed | merge_sha | retries "
+            "| retry_reason | regression_files | patch_size | cost_usd |",
+            text,
+        )
+        self.assertIn(
+            "| unpaired-run | retrieved | unknown | да | unknown | 2 | a\\|b "
+            "| unknown | 3 | 0.5 |",
+            text,
+        )
+
+    def test_markdown_cell_escapes_backslashes_before_pipes(self) -> None:
+        # `a\|b` после наивного экранирования только `|` стало бы `a\\|b`:
+        # чётное число `\` перед `|` -> таблица разваливается на лишнюю
+        # колонку. Порядок обязателен: сначала `\` -> `\\`, потом `|` -> `\|`.
+        self.make_run("run-bs-pipe", meta={"retries": 1, "retry_reason": r"a\|b"})
+        self.make_run("run-bs", meta={"retries": 1, "retry_reason": r"a\b|c"})
+        lines = render_markdown(build_report(self.dir, None)).splitlines()
+        header = next(line for line in lines if line.startswith("| run | mode |"))
+        width = len(split_md_row(header))
+        cells_by_run = {
+            split_md_row(line)[1].strip(): split_md_row(line)
+            for line in lines
+            if line.startswith("| run-bs")
+        }
+        self.assertEqual(set(cells_by_run), {"run-bs-pipe", "run-bs"})
+        self.assertEqual(cells_by_run["run-bs-pipe"][7].strip(), r"a\\\|b")
+        self.assertEqual(cells_by_run["run-bs"][7].strip(), r"a\\b\|c")
+        for run, cells in cells_by_run.items():
+            self.assertEqual(len(cells), width, (run, cells))
 
     def test_deterministic_repeat_and_sorted_regression(self) -> None:
         patch = (
