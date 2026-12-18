@@ -675,7 +675,10 @@ def _md_cell(value: Any) -> str:
         text = ", ".join(str(item) for item in value) if value else "[]"
     else:
         text = "unknown" if value is None else str(value)
-    return text.replace("|", "\\|").replace("\n", " ")
+    # Порядок важен: сначала экранируем существующие `\`, иначе `a\|b`
+    # превратится в `a\\|b` (чётное число `\` перед `|`), и markdown-таблица
+    # развалится на лишнюю колонку.
+    return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
 
 
 def render_markdown(report: dict[str, Any]) -> str:

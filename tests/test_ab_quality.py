@@ -190,6 +190,27 @@ def by_run(report: dict) -> dict[str, dict]:
     return {row["run"]: row for row in report["rows"]}
 
 
+def split_md_row(line: str) -> list[str]:
+    """Ячейки markdown-строки: разделитель — только неэкранированный `|`."""
+    cells: list[str] = []
+    current: list[str] = []
+    i = 0
+    while i < len(line):
+        char = line[i]
+        if char == "\\" and i + 1 < len(line):
+            current.append(line[i:i + 2])  # пара `\x`: `|` внутри неё экранирован
+            i += 2
+            continue
+        if char == "|":
+            cells.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+        i += 1
+    cells.append("".join(current))
+    return cells
+
+
 class QualityFixture(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -639,6 +660,26 @@ class AggregatesCompatTest(QualityFixture):
             "| unknown | 3 | 0.5 |",
             text,
         )
+
+    def test_markdown_cell_escapes_backslashes_before_pipes(self) -> None:
+        # `a\|b` после наивного экранирования только `|` стало бы `a\\|b`:
+        # чётное число `\` перед `|` -> таблица разваливается на лишнюю
+        # колонку. Порядок обязателен: сначала `\` -> `\\`, потом `|` -> `\|`.
+        self.make_run("run-bs-pipe", meta={"retries": 1, "retry_reason": r"a\|b"})
+        self.make_run("run-bs", meta={"retries": 1, "retry_reason": r"a\b|c"})
+        lines = render_markdown(build_report(self.dir, None)).splitlines()
+        header = next(line for line in lines if line.startswith("| run | mode |"))
+        width = len(split_md_row(header))
+        cells_by_run = {
+            split_md_row(line)[1].strip(): split_md_row(line)
+            for line in lines
+            if line.startswith("| run-bs")
+        }
+        self.assertEqual(set(cells_by_run), {"run-bs-pipe", "run-bs"})
+        self.assertEqual(cells_by_run["run-bs-pipe"][7].strip(), r"a\\\|b")
+        self.assertEqual(cells_by_run["run-bs"][7].strip(), r"a\\b\|c")
+        for run, cells in cells_by_run.items():
+            self.assertEqual(len(cells), width, (run, cells))
 
     def test_deterministic_repeat_and_sorted_regression(self) -> None:
         patch = (
