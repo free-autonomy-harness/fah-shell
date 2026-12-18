@@ -107,6 +107,19 @@ class ProbeBudgetTest(unittest.TestCase):
         self.assertEqual(report["probe_count"], 2)
         self.assertEqual(report["stats"]["non_probe_runs"], 2)
 
+    def test_full_mode_counts_as_probe(self) -> None:
+        # full = обе memory-секции в prompt: экспериментальная часть пакета.
+        make_run(self.dir, "run-full",
+                 memory={"enabled": True, "playbook": True, "shadow": False})
+        make_run(self.dir, "run-full-shadow",
+                 memory={"enabled": True, "playbook": True, "shadow": True})
+        make_run(self.dir, "run-baseline", memory=None)
+        report = build_report(self.dir)
+        self.assertIn("full", probe_budget.EXPERIMENT_MODES)
+        self.assertEqual([p["run"] for p in report["probes"]],
+                         ["run-full", "run-full-shadow"])
+        self.assertEqual(report["probe_count"], 2)
+
     def test_report_and_cli_redact_secret_values(self) -> None:
         secret = "nvapi-" + "B" * 24
         make_run(self.dir, secret, memory={"enabled": True})
