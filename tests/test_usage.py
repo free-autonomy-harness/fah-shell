@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from typing import Any
+
+from scripts import usage
+
+
+def write_usage(directory: Path, name: str, payload: Any) -> Path:
+    path = directory / name
+    if isinstance(payload, str):
+        path.write_text(payload, encoding="utf-8")
+    else:
+        path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+class LoadUsageTests(unittest.TestCase):
+    def test_missing_file_returns_empty_dict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(usage.load_usage(Path(tmp) / "missing.json"), {})
+
+    def test_empty_file_returns_empty_dict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_usage(Path(tmp), "usage.json", "")
+            self.assertEqual(usage.load_usage(path), {})
+
+    def test_broken_json_returns_empty_dict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_usage(Path(tmp), "usage.json", "{broken")
+            self.assertEqual(usage.load_usage(path), {})
+
+    def test_non_dict_json_returns_empty_dict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_usage(Path(tmp), "usage.json", [1, 2, 3])
+            self.assertEqual(usage.load_usage(path), {})
+
+
+class SafeFloatAndNumberTests(unittest.TestCase):
+    def test_safe_float_variants(self) -> None:
+        self.assertEqual(usage._safe_float(0), 0.0)
+        self.assertEqual(usage._safe_float(0.0), 0.0)
+        self.assertEqual(usage._safe_float(" 1.25 "), 1.25)
+        self.assertEqual(usage._safe_float(-2.5), -2.5)
+        self.assertIsNone(usage._safe_float(None))
+        self.assertIsNone(usage._safe_float(True))
+        self.assertIsNone(usage._safe_float(False))
+        self.assertIsNone(usage._safe_float("garbage"))
+        self.assertIsNone(usage._safe_float(float("nan")))
+        self.assertIsNone(usage._safe_float(float("inf")))
+        self.assertIsNone(usage._safe_float(float("-inf")))
+        self.assertIsNone(usage._safe_float(["1"]))
+
+    def test_number_compatibility_for_consumers(self) -> None:
+        self.assertEqual(usage.number(None), 0.0)
+        self.assertEqual(usage.number("bad"), 0.0)
+        self.assertEqual(usage.number(0), 0.0)
+        self.assertEqual(usage.number("2.5"), 2.5)
+
+
+class AggregateTests(unittest.TestCase):
+    def aggregate(self, directory: str | Path) -> dict[str, Any]:
+        return usage.aggregate(Path(directory))
+
+    def test_empty_and_broken_files_are_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            write_usage(directory, "usage-empty.json", "")
+            write_usage(directory, "usage-broken.json", "{not-json")
+            write_usage(directory, "usage-list.json", ["x"])
+            report = self.aggregate(directory)
+        self.assertEqual(report["rows"], [])
+        self.assertEqual(report["totals"]["estimated_cost_usd"], 0.0)
+        self.assertEqual(report["totals"]["cost_unknown_count"], 0)
+
+    def test_missing_and_invalid_cost_are_none_not_zero(self) -> None:
+        cases = [
+            {"model": "m"},
+            {"estimated_cost": None},
+            {"estimated_cost_usd": "garbage"},
+            {"estimated_cost": True},
+            {"estimated_cost": []},
+            {"estimated_cost": "NaN"},
+            {"estimated_cost": "inf"},
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                with tempfile.TemporaryDirectory() as tmp:
+                    write_usage(Path(tmp), "usage.json", payload)
+                    report = self.aggregate(tmp)
+                row = report["rows"][0]
+                self.assertIsNone(row["estimated_cost_usd"])
+                self.assertTrue(row["cost_missing"])
+                self.assertEqual(report["totals"]["estimated_cost_usd"], 0.0)
+                self.assertEqual(report["totals"]["cost_unknown_count"], 1)
+
+    def test_negative_cost_is_unknown(self) -> None:
+        for bad in (-1, -0.01, "-0.5"):
+            with self.subTest(bad=bad):
+                with tempfile.TemporaryDirectory() as tmp:
+                    write_usage(Path(tmp), "usage.json", {"estimated_cost_usd": bad})
+                    report = self.aggregate(tmp)
+                row = report["rows"][0]
+                self.assertIsNone(row["estimated_cost_usd"])
+                self.assertTrue(row["cost_missing"])
+                self.assertEqual(report["totals"]["estimated_cost_usd"], 0.0)
+                self.assertEqual(report["totals"]["cost_unknown_count"], 1)
+
+    def test_explicit_zero_cost_is_known_zero(self) -> None:
+        for zero in (0, 0.0, "0"):
+            with self.subTest(zero=zero):
+                with tempfile.TemporaryDirectory() as tmp:
+                    write_usage(Path(tmp), "usage.json", {"estimated_cost_usd": zero})
+                    report = self.aggregate(tmp)
+                row = report["rows"][0]
+                self.assertEqual(row["estimated_cost_usd"], 0.0)
+                self.assertFalse(row["cost_missing"])
+                self.assertEqual(report["totals"]["estimated_cost_usd"], 0.0)
+                self.assertEqual(report["totals"]["cost_unknown_count"], 0)
+
+    def test_string_numeric_cost_is_parsed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_usage(Path(tmp), "usage.json", {"estimated_cost": " 1.25 "})
+            report = self.aggregate(tmp)
+        row = report["rows"][0]
+        self.assertEqual(row["estimated_cost_usd"], 1.25)
+        self.assertFalse(row["cost_missing"])
+        self.assertEqual(report["totals"]["estimated_cost_usd"], 1.25)
+        self.assertEqual(report["totals"]["cost_unknown_count"], 0)
+
+    def test_explicit_zero_estimated_cost_not_overridden_by_usd_field(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_usage(
+                Path(tmp),
+                "usage.json",
+                {"estimated_cost": 0, "estimated_cost_usd": 5.0},
+            )
+            report = self.aggregate(tmp)
+        self.assertEqual(report["rows"][0]["estimated_cost_usd"], 0.0)
+        self.assertEqual(report["totals"]["estimated_cost_usd"], 0.0)
+
+    def test_invalid_first_field_falls_back_to_second(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_usage(
+                Path(tmp),
+                "usage.json",
+                {"estimated_cost": "bad", "estimated_cost_usd": 3.0},
+            )
+            report = self.aggregate(tmp)
+        self.assertEqual(report["rows"][0]["estimated_cost_usd"], 3.0)
+
+    def test_mixed_known_and_unknown_totals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            write_usage(
+                directory,
+                "usage-a.json",
+                {"api_calls": 2, "input_tokens": 100, "output_tokens": 50, "estimated_cost": 0.5},
+            )
+            write_usage(
+                directory,
+                "usage-b.json",
+                {"api_calls": 1, "input_tokens": 20, "output_tokens": 10, "estimated_cost": None},
+            )
+            write_usage(
+                directory,
+                "usage-c.json",
+                {"api_calls": 1, "prompt_tokens": 30, "completion_tokens": 5, "estimated_cost_usd": "0.25"},
+            )
+            report = self.aggregate(directory)
+        totals = report["totals"]
+        self.assertIsInstance(totals["estimated_cost_usd"], float)
+        self.assertAlmostEqual(totals["estimated_cost_usd"], 0.75)
+        self.assertEqual(totals["cost_unknown_count"], 1)
+        self.assertEqual(totals["api_calls"], 4)
+        self.assertEqual(totals["input_tokens"], 150)
+        self.assertEqual(totals["output_tokens"], 65)
+
+
+class RenderTests(unittest.TestCase):
+    def render(self, directory: Path, *args: str) -> str:
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            rc = usage.main(["--dir", str(directory), *args])
+        self.assertEqual(rc, 0)
+        return buffer.getvalue()
+
+    def test_format_cost(self) -> None:
+        self.assertEqual(len(usage.format_cost(None)), 10)
+        self.assertEqual(len(usage.format_cost(0.0)), 10)
+        self.assertIn("unknown", usage.format_cost(None))
+        self.assertIn("0.0000", usage.format_cost(0.0))
+
+    def test_all_unknown_prints_unknown_not_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_usage(Path(tmp), "usage.json", {"estimated_cost_usd": "garbage"})
+            output = self.render(Path(tmp))
+        self.assertIn("unknown", output)
+        self.assertNotIn("0.0000", output)
+        self.assertIn("1 artifact(s) with unknown cost", output)
+
+    def test_explicit_zero_prints_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_usage(Path(tmp), "usage.json", {"estimated_cost_usd": 0})
+            output = self.render(Path(tmp))
+        self.assertIn("0.0000", output)
+        self.assertNotIn("unknown", output)
+
+    def test_mixed_prints_known_total_and_note(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_usage(Path(tmp), "usage-a.json", {"estimated_cost_usd": 0.5})
+            write_usage(Path(tmp), "usage-b.json", {"estimated_cost_usd": "garbage"})
+            output = self.render(Path(tmp))
+        self.assertIn("0.5000", output)
+        self.assertIn("unknown", output)
+        self.assertIn("1 artifact(s) with unknown cost", output)
+
+    def test_empty_directory_renders_zero_total(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = self.render(Path(tmp))
+        self.assertIn("TOTAL", output)
+        self.assertIn("0.0000", output)
+
+    def test_json_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_usage(Path(tmp), "usage-a.json", {"estimated_cost_usd": 0.5})
+            write_usage(Path(tmp), "usage-b.json", {"estimated_cost_usd": "garbage"})
+            output = self.render(Path(tmp), "--json")
+        report = json.loads(output)
+        self.assertEqual(report["totals"]["estimated_cost_usd"], 0.5)
+        self.assertEqual(report["totals"]["cost_unknown_count"], 1)
+        costs = {Path(row["file"]).name: row["estimated_cost_usd"] for row in report["rows"]}
+        self.assertEqual(costs["usage-a.json"], 0.5)
+        self.assertIsNone(costs["usage-b.json"])
+
+
+if __name__ == "__main__":
+    unittest.main()
