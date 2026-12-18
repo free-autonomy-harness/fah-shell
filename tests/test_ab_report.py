@@ -717,6 +717,14 @@ class AbFeaturesReportTest(unittest.TestCase):
             features_of(memory, {}, {"features": ["memory_full", "en_prompt"]}),
             (["memory_full", "en_prompt"], "batch-report"),
         )
+        # Старый батч-отчёт без features: неизвестно → fallback на memory.json.
+        self.assertEqual(
+            features_of(memory, {}, {"features": None}),
+            (["memory_lessons"], "memory"),
+        )
+        self.assertEqual(features_of(memory, {}, {}), (["memory_lessons"], "memory"))
+        # Явный пустой набор остаётся ответом батч-отчёта.
+        self.assertEqual(features_of(memory, {}, {"features": []}), ([], "batch-report"))
         self.assertEqual(features_of(memory), (["memory_lessons"], "memory"))
         self.assertEqual(features_of({}), ([], "memory"))
 
@@ -794,6 +802,20 @@ class AbFeaturesReportTest(unittest.TestCase):
         self.assertIs(b["valid_pr"], False)
         self.assertIn("batch-report", a["quality_source"])
 
+    def test_batch_report_without_features_falls_back_to_memory(self) -> None:
+        batch = Path(self.dir.parent) / "ab_batch_report.json"
+        batch.write_text(json.dumps({"pairs": [
+            {"pair": "p1", "retrieved": {"issue": 8, "run_id": 22}},
+        ]}), encoding="utf-8")
+        make_run(self.dir, "run-b", status="success", memory={"enabled": True},
+                 extra_meta={"run_id": 22})
+        report = build_report(self.dir, None, batch_report_path=batch)
+        row = self.row(report, "run-b")
+        self.assertEqual((row["features"], row["features_source"]),
+                         (["memory_lessons"], "memory"))
+        # Quality из батч-отчёта при этом не теряется.
+        self.assertIn("batch-report", row["quality_source"])
+
     def test_arms_override_batch_report(self) -> None:
         batch = Path(self.dir.parent) / "ab_batch_report.json"
         batch.write_text(json.dumps({"pairs": [
@@ -850,6 +872,59 @@ class AbFeaturesReportTest(unittest.TestCase):
         self.assertIn("| memory_lessons", text)
         self.assertIn("## Диагностика", text)
         self.assertIn("vs full", text)
+
+    @staticmethod
+    def _cells(line: str) -> list[str]:
+        return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+    def test_markdown_tables_have_matching_column_counts(self) -> None:
+        """Каждая таблица: header = separator = строки данных по числу колонок."""
+        make_run(self.dir, "pair1-baseline", status="success", memory={},
+                 issue_body="same body")
+        make_run(self.dir, "pair1-retrieved", status="success",
+                 memory={"enabled": True}, issue_body="same body")
+        lines = render_markdown(build_report(self.dir, None)).splitlines()
+        checked = 0
+        for index in range(1, len(lines)):
+            cells = self._cells(lines[index])
+            if not cells or not all(
+                set(cell) <= {"-", ":"} and "-" in cell for cell in cells
+            ):
+                continue  # не разделитель таблицы
+            header = self._cells(lines[index - 1])
+            self.assertEqual(
+                len(cells), len(header),
+                f"separator/header mismatch:\n{lines[index - 1]}\n{lines[index]}",
+            )
+            checked += 1
+            for row in lines[index + 1:]:
+                if not row.startswith("|"):
+                    break
+                self.assertEqual(
+                    len(self._cells(row)), len(header),
+                    f"row/header mismatch:\n{lines[index - 1]}\n{row}",
+                )
+        # features, by_mode, пары, диагностика
+        self.assertGreaterEqual(checked, 4)
+
+    def test_by_features_merge_rate_counts_merge_sha(self) -> None:
+        make_run(self.dir, "run-a", status="success", memory={"enabled": True})
+        make_run(self.dir, "run-b", status="success", memory={"enabled": True})
+        outcomes = Path(self.dir.parent) / "outcomes.json"
+        outcomes.write_text(json.dumps({
+            "run-a": {"merged": False},
+            "run-b": {"merge_sha": "abc123"},
+        }), encoding="utf-8")
+        report = build_report(self.dir, outcomes)
+        agg = report["by_features"]["memory_lessons"]
+        # merged_rate сохраняет прежний смысл: только явный outcomes.merged.
+        self.assertEqual(agg["merged_rate"], 0.0)
+        # merge_rate учитывает merge_sha как факт merge (как в by_mode).
+        self.assertEqual(agg["merge_rate"], 0.5)
+        text = render_markdown(report)
+        row = next(line for line in text.splitlines()
+                   if line.startswith("| memory_lessons"))
+        self.assertIn("| 50%/— |", row)
 
 
 class AbSidecarQualityTest(unittest.TestCase):
@@ -954,6 +1029,19 @@ class AbSidecarQualityTest(unittest.TestCase):
         row = self.row()
         self.assertEqual(row["pr_state"], "merged")
         self.assertIn("pull-request.json", row["quality_source"])
+
+    def test_sidecar_invalid_first_name_tries_alternative(self) -> None:
+        make_run(
+            self.dir, "run-a", status="success", memory={},
+            files={
+                "publish-report.json": "{not valid json",
+                "publish_report.json": json.dumps({"conclusion": "success"}),
+            },
+        )
+        row = self.row()
+        self.assertIs(row["verify_passed"], True)
+        self.assertIn("publish_report.json", row["quality_source"])
+        self.assertNotIn("publish-report.json", row["quality_source"])
 
 
 class AttemptVerdictTest(unittest.TestCase):

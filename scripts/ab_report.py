@@ -214,13 +214,15 @@ def features_of(
 
     Последняя ступень выводит memory-режим из memory.json (derive_mode):
     без features.json и батч-отчёта старые прогоны группируются как раньше,
-    поэтому by_mode не меняется.
+    поэтому by_mode не меняется. Запись батч-отчёта без секции features
+    (``features is None``) считается неизвестной и тоже уходит в memory;
+    явный пустой список остаётся ответом батч-отчёта.
     """
     if arms_features is not None:
         return list(arms_features), "arms"
     if features_data:
         return features_from_flags(features_data), "features.json"
-    if batch_info is not None:
+    if batch_info is not None and batch_info.get("features") is not None:
         return list(batch_info.get("features") or []), "batch-report"
     return features_from_memory(memory), "memory"
 
@@ -367,10 +369,20 @@ def load_batch_index(path: Path | None, strict: bool = False) -> dict[str, Any]:
             record = entry.get(mode)
             if not isinstance(record, dict):
                 continue
+            # features=None — старый батч-отчёт без секции features: это
+            # «неизвестно», а не явный пустой набор, иначе теряется fallback
+            # на memory.json в features_of. Явный [] остаётся известным.
+            raw_mode_features = (
+                features.get(mode) if mode in features else record.get("features")
+            )
             info = {
                 "pair": pair_name,
                 "mode": mode,
-                "features": list(features.get(mode) or record.get("features") or []),
+                "features": (
+                    list(raw_mode_features or [])
+                    if raw_mode_features is not None
+                    else None
+                ),
                 "quality": {field: record.get(field) for field in BATCH_QUALITY_FIELDS},
                 "arm_inputs": record.get("arm_inputs"),
                 "wall_s": record.get("wall_s"),
@@ -720,9 +732,12 @@ def sidecar_quality(run_dir: Path) -> dict[str, Any]:
             if not path.is_file():
                 continue
             data = load_json(path)
-            if data:
-                files[role] = data
-                sources.append(path.name)
+            if not data:
+                # Невалидный/пустой JSON первого имени не должен прятать
+                # альтернативное имя роли (publish_report.json, pull-request.json…).
+                continue
+            files[role] = data
+            sources.append(path.name)
             break
     if not files:
         return {}
@@ -1188,6 +1203,7 @@ def build_report(
             "valid_pr": rate_summary(items, "valid_pr"),
             "verify_passed": rate_summary(items, "verify_passed"),
             "merged_rate": merged_rate(items),
+            "merge_rate": merge_rate(items),
             "revert_rate": revert_rate(items),
             "avg_patch_size": avg(items, "patch_size"),
             "avg_patch_files": avg_patch_files(items),
@@ -1261,7 +1277,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         for key, agg in features_agg.items():
             marker = " ⚠ мало данных" if agg.get("little_data") else ""
             review = agg.get("review") or {}
-            merged, reverted = agg.get("merged_rate"), agg.get("revert_rate")
+            merged, reverted = agg.get("merge_rate"), agg.get("revert_rate")
             lines.append(
                 f"| {key}{marker} | {agg['runs']} "
                 f"| {_fmt_tri_rate(agg.get('valid_pr'))} "
@@ -1311,7 +1327,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             "PR iter | retry_reason | patch_size | merge_sha | body | valid_pr | verify_passed |"
         )
         lines.append(
-            "|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
         )
         for pair_id in sorted(by_pair):
             entry = by_pair[pair_id]
