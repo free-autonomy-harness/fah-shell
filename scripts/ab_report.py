@@ -30,11 +30,20 @@ run -> запись, список записей с полем `run` или од
   не выводятся (attempts — попытки маршрутов, не повторы задачи);
 - `patch_size` — insertions+deletions из `patch.diff`/`patch` прогона (строки
   +/- без заголовков +++/---); `patch_files` — файлы из diff-заголовков. Без
-  файла патча — явный `patch_size`/`patch_files`/`files` источников, иначе None;
+  файла патча — явный `patch_size`/`diffstat` ({additions, deletions}),
+  встроенный diff-текст `patch`/`diff` или `patch_files`/`files` источников,
+  иначе None;
 - `regression_files` — `patch_files` вне `scope_files`/`allowed_files`
-  источников; без scope или без списка файлов — None (unknown), не [];
+  источников; scope понимает каталог `dir/` и fnmatch-glob; без scope или без
+  списка файлов — None (unknown), не [];
 - `cost_usd` — "unknown", если нет ни одного usable `usage*.json`; 0.0 при
   наличии usage-записи — известное значение (бесплатный маршрут).
+
+Агрегаты `by_mode` не выдают частичное за целое: `total_cost_usd` —
+"unknown", если стоимость известна не у всех прогонов режима
+(`known_cost_usd_total` — сумма известных), а счётчики `*_unknown`
+показывают, сколько прогонов исключено из каждой метрики. `retry_reasons` —
+отсортированный список причин повторов.
 
 Старые поля (wall_time_s, attempts, merged/reverted, merged_rate/revert_rate)
 сохраняют прежний смысл; quality-поля и агрегаты — только добавление.
@@ -91,6 +100,7 @@ from scripts.ab_quality import (  # noqa: E402
     list_from_sources,
     load_dry_run_entries,
     load_json_any,
+    patch_size_from_sources,
     patch_stats_from_dir,
     pr_from_sources,
     regression_from,
@@ -386,7 +396,7 @@ def summarize_run(
     patch_size = (
         computed_patch_size
         if computed_patch_size is not None
-        else int_from_sources(sources, "patch_size")
+        else patch_size_from_sources(sources)
     )
     patch_files = (
         computed_patch_files
@@ -512,26 +522,26 @@ def build_report(
             return None
         return sum(1 for value in known if value) / len(known)
 
-    def rate_of_known(items: list[dict[str, Any]], field: str) -> float | None:
-        # Как merged/revert rates: знаменатель — только известные исходы.
-        known = [i[field] for i in items if isinstance(i.get(field), bool)]
-        if not known:
-            return None
-        return sum(1 for value in known if value) / len(known)
-
-    def merge_rate(items: list[dict[str, Any]]) -> float | None:
-        # merge_sha — факт merge из артефакта: засчитывается, даже если
-        # outcomes.merged неизвестен. Явный merged важнее merge_sha.
-        known: list[bool] = []
+    def numeric_values(items: list[dict[str, Any]], field: str) -> list[int | float]:
+        values: list[int | float] = []
         for item in items:
-            merged = _bool_unknown(item.get("merged"))
-            if merged is not None:
-                known.append(merged)
-            elif str_or_none(item.get("merge_sha")):
-                known.append(True)
-        if not known:
-            return None
-        return sum(1 for value in known if value) / len(known)
+            value = item.get(field)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                values.append(value)
+        return values
+
+    def quality_avg(items: list[dict[str, Any]], field: str) -> float | None:
+        values = numeric_values(items, field)
+        return round(sum(values) / len(values), 2) if values else None
+
+    def bool_stats(items: list[dict[str, Any]], field: str) -> dict[str, Any]:
+        known = [item[field] for item in items if isinstance(item.get(field), bool)]
+        return {
+            f"{field}_count": sum(value is True for value in known),
+            f"{field}_rate": round(sum(known) / len(known), 4) if known else None,
+            f"{field}_known": len(known),
+            f"{field}_unknown": len(items) - len(known),
+        }
 
     def revert_rate(items: list[dict[str, Any]]) -> float | None:
         # Знаменатель — только прогоны с известным исходом: иначе неполный
@@ -549,35 +559,76 @@ def build_report(
     summary: dict[str, Any] = {}
     for mode in MODES:
         items = by_mode.get(mode) or []
-        known_costs = [
-            float(i["cost_usd"]) for i in items
-            if isinstance(i.get("cost_usd"), (int, float))
-            and not isinstance(i.get("cost_usd"), bool)
-        ]
-        known_retries = [
-            int(i["retries"]) for i in items
-            if isinstance(i.get("retries"), int)
-            and not isinstance(i.get("retries"), bool)
-        ]
+        known_costs = numeric_values(items, "cost_usd")
+        known_retries = numeric_values(items, "retries")
+        known_patch_sizes = numeric_values(items, "patch_size")
+        cost_unknown = len(items) - len(known_costs)
+        known_cost_total = round(sum(known_costs), 4)
+        merge_values: list[bool] = []
+        for item in items:
+            merged = _bool_unknown(item.get("merged"))
+            if merged is not None:
+                merge_values.append(merged)
+            elif str_or_none(item.get("merge_sha")):
+                merge_values.append(True)
+        regressions = [item.get("regression_files") for item in items]
+        known_regressions = [value for value in regressions if isinstance(value, list)]
+        retry_reasons = sorted({
+            reason for item in items
+            if isinstance((reason := item.get("retry_reason")), str) and reason
+        })
+        valid_stats = bool_stats(items, "valid_pr")
+        verify_stats = bool_stats(items, "verify_passed")
         summary[mode] = {
             "runs": len(items),
             "merged_rate": merged_rate(items),
+            # merge_rate дополнительно принимает merge_sha как факт merge;
+            # merge_known/unknown показывают знаменатель.
+            "merge_rate": (
+                round(sum(merge_values) / len(merge_values), 4)
+                if merge_values else None
+            ),
+            "merge_known": len(merge_values),
+            "merge_unknown": len(items) - len(merge_values),
             "revert_rate": revert_rate(items),
             "avg_attempts": avg(items, "attempts"),
             "avg_wall_time_s": avg(items, "wall_time_s"),
-            # Сумма только по известным стоимостям; ни одной — None (unknown),
-            # а не ложный 0. Полнота суммы видна по cost_known_runs.
+            # Строгая сумма: частично известная стоимость не выдаётся за
+            # полную. known_cost_usd_total показывает фактически известное.
             "total_cost_usd": (
-                round(sum(known_costs), 4) if known_costs else None
+                known_cost_total if known_costs and not cost_unknown else COST_UNKNOWN
             ),
+            "known_cost_usd_total": known_cost_total,
+            "cost_usd_known": len(known_costs),
+            "cost_usd_unknown": cost_unknown,
+            "cost_known_runs": len(known_costs),  # прежнее имя, совместимость
             "avg_lessons_selected": avg(items, "lessons_selected"),
-            "valid_pr_rate": rate_of_known(items, "valid_pr"),
-            "verify_pass_rate": rate_of_known(items, "verify_passed"),
-            "merge_rate": merge_rate(items),
-            "avg_patch_size": avg(items, "patch_size"),
+            "valid_pr_rate": valid_stats["valid_pr_rate"],
+            "valid_pr_count": valid_stats["valid_pr_count"],
+            "valid_pr_known": valid_stats["valid_pr_known"],
+            "valid_pr_unknown": valid_stats["valid_pr_unknown"],
+            "verify_pass_rate": verify_stats["verify_passed_rate"],
+            "verify_passed_count": verify_stats["verify_passed_count"],
+            "verify_passed_known": verify_stats["verify_passed_known"],
+            "verify_passed_unknown": verify_stats["verify_passed_unknown"],
+            "avg_patch_size": quality_avg(items, "patch_size"),
+            "patch_size_known": len(known_patch_sizes),
+            "patch_size_unknown": len(items) - len(known_patch_sizes),
             "retries_total": sum(known_retries) if known_retries else None,
             "retries_known_runs": len(known_retries),
-            "cost_known_runs": len(known_costs),
+            "avg_retries": quality_avg(items, "retries"),
+            "retries_unknown": len(items) - len(known_retries),
+            "retry_reasons": retry_reasons,
+            # Прогон с retries=0 причину не имеет по определению — не unknown.
+            "retry_reason_unknown": sum(
+                1 for item in items
+                if item.get("retry_reason") is None and item.get("retries") != 0
+            ),
+            "regression_files": sorted({
+                path for value in known_regressions for path in value
+            }),
+            "regression_files_known": len(known_regressions),
+            "regression_files_unknown": len(regressions) - len(known_regressions),
         }
     by_pair = group_pairs(rows, pairs)
     report = {
@@ -609,18 +660,41 @@ def _fmt_quality(value: Any) -> str:
     return "unknown"
 
 
+def _fmt_quality_number(value: Any) -> str:
+    if isinstance(value, bool):
+        return "да" if value else "нет"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return "unknown"
+
+
+def _md_cell(value: Any) -> str:
+    if isinstance(value, bool):
+        text = "true" if value else "false"
+    elif isinstance(value, list):
+        text = ", ".join(str(item) for item in value) if value else "[]"
+    else:
+        text = "unknown" if value is None else str(value)
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     # Библиотечный вызов может получить неотредактированную структуру, поэтому
     # редактирование выполняется и на границе Markdown, а не только в CLI.
     report = redact_obj(report)
     lines = ["# A/B: память агента (baseline vs shadow vs playbook vs retrieved)", ""]
-    lines.append("| режим | прогонов | merged rate | revert rate | avg attempts | avg wall, с | cost, $ | уроков в промпте | valid PR rate | verify rate | merge rate |")
-    lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
+    lines.append("| режим | прогонов | merged rate | revert rate | avg attempts | avg wall, с | cost, $ | уроков в промпте | valid PR rate | verify rate | merge rate | retries avg | patch size avg | regression files |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for mode, agg in report["by_mode"].items():
         merged = agg["merged_rate"]
         reverted = agg["revert_rate"]
         lessons = agg["avg_lessons_selected"]
         total_cost = agg.get("total_cost_usd")
+        regressions = agg.get("regression_files") or []
+        regression_text = ", ".join(regressions) if regressions else "[]"
+        regression_unknown = agg.get("regression_files_unknown", 0)
+        if regression_unknown:
+            regression_text += f" ({regression_unknown} runs unknown)"
         lines.append(
             f"| {mode} | {agg['runs']} "
             f"| {'—' if merged is None else f'{merged:.0%}'} "
@@ -631,13 +705,39 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {'—' if lessons is None else lessons} "
             f"| {_fmt_rate(agg.get('valid_pr_rate'))} "
             f"| {_fmt_rate(agg.get('verify_pass_rate'))} "
-            f"| {_fmt_rate(agg.get('merge_rate'))} |"
+            f"| {_fmt_rate(agg.get('merge_rate'))} "
+            f"| {_fmt_quality_number(agg.get('avg_retries'))} "
+            f"| {_fmt_quality_number(agg.get('avg_patch_size'))} "
+            f"| {_md_cell(regression_text)} |"
         )
     lines += [
         "",
         "Вердикт по совокупности метрик принимает оператор (не по одному прогону)",
         "и фиксирует его в HARNESS_RECOVERY_AND_MEMORY_PLAN.md (раздел P1.3).",
+        "",
+        "Quality rates используют только известные результаты; unknown не считается "
+        "ни успехом, ни ошибкой.",
+        "",
+        # Per-run quality: прогон без пары тоже виден (раньше quality-колонки
+        # были только в таблице пар).
+        "## Quality по прогонам",
+        "",
+        "| run | mode | valid_pr | verify_passed | merge_sha | retries "
+        "| retry_reason | regression_files | patch_size | cost_usd |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
+    for row in report.get("rows") or []:
+        lines.append(
+            f"| {_md_cell(row.get('run'))} | {_md_cell(row.get('mode'))} "
+            f"| {_fmt_quality(row.get('valid_pr'))} "
+            f"| {_fmt_quality(row.get('verify_passed'))} "
+            f"| {_md_cell(row.get('merge_sha'))} "
+            f"| {_md_cell(row.get('retries'))} "
+            f"| {_md_cell(row.get('retry_reason'))} "
+            f"| {_md_cell(row.get('regression_files'))} "
+            f"| {_md_cell(row.get('patch_size'))} "
+            f"| {_md_cell(row.get('cost_usd'))} |"
+        )
 
     by_pair = report.get("by_pair") or {}
     if by_pair:

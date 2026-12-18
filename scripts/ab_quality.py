@@ -11,6 +11,7 @@ leaf-живёт в fah-shell): чистые stdlib-хелперы без сет�
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 from pathlib import Path
@@ -227,6 +228,90 @@ def patch_stats_from_dir(run_dir: Path) -> tuple[int | None, list[str] | None]:
     return None, None
 
 
+def _diff_text_size(text: str) -> int | None:
+    """Размер unified diff (строки +/-); None, если текст не похож на diff.
+
+    Пустая строка — известное 0. Заголовки `+++`/`---` не считаются, как и
+    в parse_patch_text; наличие diff-маркеров обязательно, чтобы обычный
+    текст не был принят за патч размера N.
+    """
+    if not text:
+        return 0
+    lines = text.splitlines()
+    if not any(
+        line.startswith(("diff --git ", "@@", "--- ", "+++ ")) for line in lines
+    ):
+        return None
+    additions = sum(
+        1 for line in lines if line.startswith("+") and not line.startswith("+++")
+    )
+    deletions = sum(
+        1 for line in lines if line.startswith("-") and not line.startswith("---")
+    )
+    return additions + deletions
+
+
+def _patch_size_value(value: Any) -> int | None:
+    """patch_size из числа, diff-текста, списка или diffstat-словаря.
+
+    Словарь понимает `{additions, deletions}` (insertions — alias) и
+    вложенные `total_lines`/`total`/`lines`/`patch_size`.
+    """
+    numeric = int_or_none(value)
+    if numeric is not None:
+        return numeric
+    if isinstance(value, str):
+        return _diff_text_size(value)
+    if isinstance(value, list):
+        total = 0
+        for item in value:
+            size = _patch_size_value(item)
+            if size is None:
+                return None
+            total += size
+        return total
+    if not isinstance(value, dict):
+        return None
+    for key in ("total_lines", "total", "lines", "patch_size"):
+        if key in value:
+            return _patch_size_value(value[key])
+    additions = first_present([value], "additions", "insertions")
+    deletions = first_present([value], "deletions")
+    if additions is not None and deletions is not None:
+        add_count = int_or_none(additions)
+        del_count = int_or_none(deletions)
+        if add_count is not None and del_count is not None:
+            return add_count + del_count
+    return None
+
+
+def patch_size_from_sources(sources: list[dict[str, Any]]) -> int | None:
+    """patch_size из источников: число, diffstat-dict, список или diff-текст.
+
+    Приоритет: явный `patch_size`/`diffstat`, затем встроенный текст
+    `patch`/`diff`. `patch.diff` прогона парсится раньше и приоритетнее
+    (patch_stats_from_dir): здесь только fallback по записанным источникам.
+    """
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in ("patch_size", "diffstat"):
+            if key in source:
+                size = _patch_size_value(source[key])
+                if size is not None:
+                    return size
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in ("patch", "diff"):
+            value = source.get(key)
+            if isinstance(value, str):
+                size = _diff_text_size(value)
+                if size is not None:
+                    return size
+    return None
+
+
 def _check_ok(check: Any) -> bool:
     """Producer-конвенция verify_pr: ok только явный True (passed — alias)."""
     if not isinstance(check, dict):
@@ -376,11 +461,23 @@ def compute_valid_pr(
 
 def regression_from(patch_files: list[str] | None,
                     scope_files: list[str] | None) -> list[str] | None:
-    """Файлы патча вне scope; нужен и scope, и список файлов, иначе None."""
+    """Файлы патча вне scope; нужен и scope, и список файлов, иначе None.
+
+    Scope-паттерны понимают каталог с завершающим `/` (префикс) и fnmatch-glob
+    (`src/**`, `*.md`); точное имя файла остаётся точным совпадением.
+    """
     if patch_files is None or scope_files is None:
         return None
-    scope = set(scope_files)
-    return sorted({path for path in patch_files if path not in scope})
+
+    def allowed(path: str) -> bool:
+        for pattern in scope_files:
+            if pattern.endswith("/") and path.startswith(pattern):
+                return True
+            if fnmatch.fnmatchcase(path, pattern):
+                return True
+        return False
+
+    return sorted({path for path in patch_files if not allowed(path)})
 
 
 _ENTRY_KEYS = (
