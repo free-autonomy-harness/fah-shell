@@ -50,6 +50,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -210,7 +211,7 @@ def read_assembler(run_dir: Path) -> dict | None:
     decision = next(iter(tokens)) if len(tokens) == 1 else None
     if len(tokens) > 1:
         notes.append("conflicting DECISION lines")
-    elif not matches:
+    elif not matches and decision_exists and text:
         notes.append(f"no DECISION line in {ASSEMBLER_DIR}/{DECISION_FILE}")
     if decision is not None and decision not in DECISIONS:
         notes.append(f"unsupported DECISION value: {decision}")
@@ -401,20 +402,37 @@ def render_markdown(report: dict) -> str:
 
 
 def write_outputs(report: dict, out_dir: Path) -> tuple[Path, Path]:
-    """Write both artifacts; a failure never leaves a partial pair behind."""
+    """Write both artifacts as a pair; a failure never leaves a partial pair.
+
+    Both files are first written to temporary siblings and then moved into
+    place, so a failing write can neither leave half a JSON document nor a
+    lone JSON without its markdown counterpart.
+    """
     json_path = out_dir / JSON_NAME
     markdown_path = out_dir / MARKDOWN_NAME
+    json_tmp = out_dir / f".{JSON_NAME}.tmp"
+    markdown_tmp = out_dir / f".{MARKDOWN_NAME}.tmp"
     json_text = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
     markdown_text = render_markdown(report) + "\n"
+    json_replaced = False
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
-        json_path.write_text(json_text, encoding="utf-8")
-        try:
-            markdown_path.write_text(markdown_text, encoding="utf-8")
-        except OSError:
-            json_path.unlink(missing_ok=True)
-            raise
+        json_tmp.write_text(json_text, encoding="utf-8")
+        markdown_tmp.write_text(markdown_text, encoding="utf-8")
+        os.replace(json_tmp, json_path)
+        json_replaced = True
+        os.replace(markdown_tmp, markdown_path)
     except OSError as exc:
+        for path in (json_tmp, markdown_tmp):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if json_replaced:
+            try:
+                json_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise ReportError(f"cannot write output to {out_dir}: {exc}") from exc
     return json_path, markdown_path
 
