@@ -36,6 +36,9 @@ concurrency:
 
 jobs:
   facts:
+    # workflow_dispatch исполняет workflow-файл выбранного ref: App-токен
+    # (APP_ID/APP_PRIVATE_KEY) и NVIDIA_API_KEY доступны только с default branch.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
