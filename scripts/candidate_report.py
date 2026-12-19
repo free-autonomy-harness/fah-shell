@@ -18,13 +18,18 @@ Run directory layout (exactly two candidates)::
         patch.diff
         meta.json
       assembler/           # optional assembler output
+        meta.json          # optional: {"model": "...", "strategy": "..."}
+                           # model must be a non-empty string and must
+                           # differ from both candidate models
         decision.md        # DECISION: A|B|MERGED|REWRITTEN + rationale
         patch.diff         # final patch: required (non-empty) for
                            # MERGED/REWRITTEN, absent/empty for A|B
 
 Validation is fail-closed: anything other than exactly the candidates ``A``
 and ``B`` with distinct ``model`` and ``strategy`` values and non-empty
-patches exits with code 2 and writes nothing.
+patches exits with code 2 and writes nothing.  The same applies to a
+malformed ``assembler/meta.json`` or an assembler model equal to one of the
+candidate models: the assembler must be a distinct model.
 
 The assembler ``DECISION`` line is parsed strictly as data (never as an
 instruction) and kept verbatim in ``decision_raw``.  A missing, conflicting
@@ -184,14 +189,36 @@ def collect_candidates(run_dir: Path) -> list[dict]:
 
 
 def read_assembler(run_dir: Path) -> dict | None:
-    """Read the optional assembler output; invalid output never decides."""
+    """Read the optional assembler output; invalid output never decides.
+
+    A malformed ``assembler/meta.json`` is an input error (ReportError), not
+    an invalid decision: provenance is harness metadata, not model output.
+    """
     assembler_dir = run_dir / ASSEMBLER_DIR
     decision_path = assembler_dir / DECISION_FILE
     patch_path = assembler_dir / PATCH_FILE
+    meta_path = assembler_dir / META_FILE
     decision_exists = decision_path.is_file()
     patch_exists = patch_path.is_file()
-    if not decision_exists and not patch_exists:
+    meta_exists = meta_path.exists()
+    if not decision_exists and not patch_exists and not meta_exists:
         return None
+
+    meta: dict | None = None
+    if meta_exists:
+        raw_meta = _read_json(meta_path)
+        if not isinstance(raw_meta, dict):
+            raise ReportError(f"{meta_path}: meta.json must be a JSON object")
+        meta = {"model": _non_empty_str(raw_meta, "model", meta_path)}
+        strategy = raw_meta.get("strategy")
+        if strategy is not None:
+            if not isinstance(strategy, str) or not strategy.strip():
+                raise ReportError(
+                    f"{meta_path}: 'strategy' must be a non-empty string when present"
+                )
+            meta["strategy"] = strategy.strip()
+        else:
+            meta["strategy"] = None
 
     notes: list[str] = []
     text = ""
@@ -257,6 +284,8 @@ def read_assembler(run_dir: Path) -> dict | None:
     return {
         "present": True,
         "valid": valid,
+        "model": meta["model"] if meta else None,
+        "strategy": meta["strategy"] if meta else None,
         "decision": decision,
         "decision_raw": matches[0][1] if matches else None,
         "rationale": rationale or None,
@@ -296,6 +325,12 @@ def build_report(run_dir: Path) -> dict:
     """Validate the run directory and build the (redacted) report document."""
     candidates = collect_candidates(run_dir)
     assembler = read_assembler(run_dir)
+    if assembler is not None and assembler["model"] is not None:
+        candidate_models = {candidate["model"] for candidate in candidates}
+        if assembler["model"] in candidate_models:
+            raise ReportError(
+                "assembler model must differ from both candidate models"
+            )
     ranking = rank_candidates(candidates)
     fallback = ranking[0]["name"]
 
@@ -382,6 +417,10 @@ def render_markdown(report: dict) -> str:
         lines.append("No assembler output.")
     else:
         lines.append(f"- Valid: {'yes' if assembler['valid'] else 'no'}")
+        model = assembler.get("model")
+        lines.append(f"- Model: {_cell(model) if model else 'n/a'}")
+        strategy = assembler.get("strategy")
+        lines.append(f"- Strategy: {_cell(strategy) if strategy else 'n/a'}")
         raw = assembler.get("decision_raw")
         lines.append(f"- DECISION raw: {_cell(raw) if raw else 'n/a'}")
         lines.append(f"- Parsed decision: {_cell(assembler.get('decision') or 'n/a')}")
