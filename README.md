@@ -445,6 +445,15 @@ native CI и независимое `meta-review` на exact head SHA, зате�
   `repo=<owner-lower>/fah-work` и `name=fah-work`; `permissions:
   contents: read`, параллельные запуски не отменяются
   (`fah-shell-memory-publish`, `cancel-in-progress: false`);
+- job `publish` объявляет `environment: memory-publish` и выполняется только
+  на `main` (`if: github.ref == 'refs/heads/main'`). Это guard от
+  случайного запуска и defense-in-depth, **не граница безопасности**:
+  `workflow_dispatch` запускает workflow-файл из выбранного ref, поэтому
+  настоящая граница — настройки environment (deployment branch policy
+  только `main`, required reviewers, environment secrets
+  `APP_ID`/`APP_PRIVATE_KEY`) и branch protection/`CODEOWNERS` на
+  `.github/workflows/`. Их настраивает владелец в UI/API; пока environment
+  не настроен, GitHub создаст его при первом запуске без защиты;
 - запись — App token существующего pattern (`APP_ID`/`APP_PRIVATE_KEY`,
   `actions/create-github-app-token@v2`), scoped ровно на канонический
   `<owner>/fah-work` (output `name` шага Resolve) и ровно на

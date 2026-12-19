@@ -123,6 +123,21 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertEqual(self.job["runs-on"], "ubuntu-latest")
         self.assertEqual(self.job["timeout-minutes"], 15)
 
+    def test_publish_job_is_guarded_to_main_branch(self) -> None:
+        # Настройки environment (deployment branch policy, required
+        # reviewers, environment secrets) проверяет владелец в UI/API;
+        # тест проверяет только декларацию в workflow. Guard не является
+        # границей безопасности: workflow_dispatch запускает workflow-файл
+        # из выбранного ref.
+        self.assertEqual(self.job["if"], "github.ref == 'refs/heads/main'")
+        self.assertNotIn("ref_name", self.job["if"])
+        # Guard стоит на job, а не на step.
+        for step in self.steps:
+            self.assertNotIn("github.ref", step.get("if") or "", step.get("name"))
+
+    def test_publish_job_declares_memory_publish_environment(self) -> None:
+        self.assertEqual(self.job["environment"], "memory-publish")
+
     def test_checkouts_without_persisted_credentials(self) -> None:
         checkouts = [s for s in self.steps if s.get("uses") == "actions/checkout@v4"]
         self.assertEqual(len(checkouts), 2)
