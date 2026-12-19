@@ -281,7 +281,10 @@ class Harness2LabRedactionBoundaryTest(unittest.TestCase):
             if not line.strip().startswith("#")
         ]
         text = "\n".join(code)
-        unset = next(i for i, line in enumerate(code) if line.strip().startswith("unset NVIDIA_API_KEY"))
+        scrub = next(
+            i for i, line in enumerate(code)
+            if 'for _raw_key_name in "${!NVIDIA_API_KEY@}"' in line
+        )
         setup = next(i for i, line in enumerate(code) if line.strip() == "harness2-setup jb")
         check_branch = next(i for i, line in enumerate(code) if line.strip() == 'if [ "$MODE" = "check" ]; then')
         install_check = next(
@@ -295,22 +298,22 @@ class Harness2LabRedactionBoundaryTest(unittest.TestCase):
         judge_export = next(
             i
             for i, line in enumerate(code)
-            if line.strip() == 'export HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE"'
+            if line.strip() == 'export HARNESS2_JUDGE_API_KEY="$JUDGE_KEY_VALUE"'
         )
         check = next(i for i, line in enumerate(code) if "harness2-check --bench jb" in line)
-        export = next(i for i, line in enumerate(code) if line.strip() == 'export NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"')
+        export = next(i for i, line in enumerate(code) if line.strip() == 'export NVIDIA_API_KEY="$SOLVER_KEY_VALUE"')
         # setup/install-only check run credential-less; only mode=run, after
         # the non-Gemini judge gate, exports the judge key for the full
         # judge-aware upstream check. NVIDIA_API_KEY stays unexported until
         # after that check.
-        self.assertLess(unset, setup)
-        self.assertLess(unset, install_check)
+        self.assertLess(scrub, setup)
+        self.assertLess(scrub, install_check)
         self.assertLess(check_branch, install_check)
         self.assertLess(install_check, gate)
         self.assertLess(gate, judge_export)
         self.assertLess(judge_export, check)
         self.assertLess(check, export)
-        self.assertIn('export HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE"', text)
+        self.assertIn('export HARNESS2_JUDGE_API_KEY="$JUDGE_KEY_VALUE"', text)
 
     def test_credentials_are_scoped_per_upstream_command(self) -> None:
         """Solver получает solver-ключ, judge — judge-ключ, report — ни одного."""
@@ -324,11 +327,11 @@ class Harness2LabRedactionBoundaryTest(unittest.TestCase):
         judge = text.index("harness2-judge --bench jb")
         report = text.index("harness2-report --bench jb")
         export_solver = text.rindex(
-            'export NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"', 0, solver
+            'export NVIDIA_API_KEY="$SOLVER_KEY_VALUE"', 0, solver
         )
         unset_solver = text.index("unset NVIDIA_API_KEY", solver)
         export_judge = text.rindex(
-            'export HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE"', 0, judge
+            'export HARNESS2_JUDGE_API_KEY="$JUDGE_KEY_VALUE"', 0, judge
         )
         unset_judge = text.index("unset HARNESS2_JUDGE_API_KEY", judge)
         self.assertLess(export_solver, solver)
@@ -355,8 +358,8 @@ class Harness2LabRedactionBoundaryTest(unittest.TestCase):
         script = SCRIPT.read_text(encoding="utf-8")
         self.assertIn('env -i PATH="$PATH" HOME="${HOME:-/tmp}" LANG="${LANG:-C.UTF-8}"', script)
         # Санитайзер получает только значения, которые обязан вырезать.
-        self.assertIn('min_env NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"', script)
-        self.assertIn('HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE" -- \\', script)
+        self.assertIn('min_env NVIDIA_API_KEY="$SOLVER_KEY_VALUE"', script)
+        self.assertIn('HARNESS2_JUDGE_API_KEY="$JUDGE_KEY_VALUE" -- \\', script)
 
     def test_solver_and_judge_stdout_are_redirected_not_teed(self) -> None:
         script = SCRIPT.read_text(encoding="utf-8")
@@ -462,9 +465,10 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
         self._write_exec(
             self.stubs / "harness2-setup",
             "#!/usr/bin/env bash\n"
-            'if [ -n "${NVIDIA_API_KEY:-}" ] || [ -n "${HARNESS2_JUDGE_API_KEY:-}" ]; then\n'
-            '  printf "leaked\\n" >> "$FAKE_MARKER_FILE"\n'
-            "fi\n"
+            # Ни один сырой ключ (NVIDIA/SubQ/judge) не должен дойти до setup.
+            'for _name in "${!NVIDIA_API_KEY@}" "${!SUBQ_API_KEY@}" HARNESS2_JUDGE_API_KEY; do\n'
+            '  if [ -n "${!_name:-}" ]; then printf "leaked %s\\n" "$_name" >> "$FAKE_MARKER_FILE"; fi\n'
+            "done\n"
             "exit 0\n",
         )
         # mode=run's judge-aware harness2-check intentionally receives the
@@ -528,6 +532,9 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
         self._write_exec(
             self.stubs / "harness2",
             "#!/usr/bin/env bash\n"
+            'if [ -n "${FAKE_SOLVER_KEY_FILE:-}" ]; then\n'
+            '  printf "%s" "${NVIDIA_API_KEY:-}" > "$FAKE_SOLVER_KEY_FILE"\n'
+            "fi\n"
             f"printf '%s\\n' {shlex.quote(FAKE_SECRET)}\n"
             'mkdir -p "$HARNESS2_RUNS_DIR/jb/adapt/current"\n'
             f"printf '%s\\n' {shlex.quote(judged)} > \"$HARNESS2_RUNS_DIR/jb/adapt/current/judged.json\"\n"
@@ -678,6 +685,94 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
             path = sanitized / name
             self.assertTrue(path.is_file(), path)
             self.assertNotIn(FAKE_SECRET, path.read_text(encoding="utf-8"))
+
+    # --- multi-key (MULTI_KEY_SUPPORT.md): выбор по имени, значения не логируются
+    def test_numbered_q2_key_is_used_when_base_absent(self):
+        solver_key = self.root / "solver-key"
+        proc = self._run(
+            "numbered",
+            drop=("NVIDIA_API_KEY",),
+            extra_env={
+                "NVIDIA_API_KEY_2": FAKE_SECRET,
+                "FAKE_SOLVER_KEY_FILE": str(solver_key),
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(solver_key.read_text(encoding="utf-8"), FAKE_SECRET)
+        self.assertNotIn(FAKE_SECRET, proc.stdout)
+        self.assertNotIn(FAKE_SECRET, proc.stderr)
+        self.assertFalse(self.marker.exists())
+
+    def test_alias_q2_key_wins_over_dynamic_rotation(self):
+        solver_key = self.root / "solver-key"
+        reserve = "nvapi-reserve-9876543210"
+        proc = self._run(
+            "alias",
+            drop=("NVIDIA_API_KEY",),
+            extra_env={
+                "NVIDIA_API_KEY_2": FAKE_SECRET,
+                "NVIDIA_API_KEY_4": reserve,
+                # discriminator=1 выбрал бы _4 динамически; alias из
+                # fah.config.yml (NVIDIA_API_KEY_2) приоритетнее.
+                "FAH_KEY_DISCRIMINATOR": "1",
+                "FAKE_SOLVER_KEY_FILE": str(solver_key),
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(solver_key.read_text(encoding="utf-8"), FAKE_SECRET)
+        self.assertNotIn(reserve, proc.stdout + proc.stderr)
+
+    def test_dead_alias_falls_back_to_live_q2_key(self):
+        solver_key = self.root / "solver-key"
+        reserve = "nvapi-reserve-9876543210"
+        proc = self._run(
+            "deadalias",
+            drop=("NVIDIA_API_KEY",),
+            extra_env={
+                "NVIDIA_API_KEY_4": reserve,
+                "FAKE_SOLVER_KEY_FILE": str(solver_key),
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(solver_key.read_text(encoding="utf-8"), reserve)
+
+    def test_garbage_key_names_are_ignored_fail_closed(self):
+        proc = self._run(
+            "garbage",
+            drop=("NVIDIA_API_KEY",),
+            extra_env={
+                "NVIDIA_API_KEY_2X": FAKE_SECRET,
+                "NVIDIA_API_KEY_02": FAKE_SECRET,
+                "NVIDIA_API_KEY_": FAKE_SECRET,
+                # judge-ключ задан явно: проверяется именно solver-гейт Q2.
+                "HARNESS2_JUDGE_API_KEY": "judge-key",
+            },
+        )
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertIn("NVIDIA_API_KEY is required for run", proc.stderr)
+        # Причина деградации видна (без 2>/dev/null у key_select).
+        self.assertIn("key-select: no live key", proc.stderr)
+        self.assertNotIn(FAKE_SECRET, proc.stdout + proc.stderr)
+        self.assertFalse(self.marker.exists())
+
+    def test_odd_key_is_not_substituted_into_q2(self):
+        proc = self._run(
+            "oddonly",
+            drop=("NVIDIA_API_KEY",),
+            extra_env={
+                "NVIDIA_API_KEY_1": FAKE_SECRET,
+                "HARNESS2_JUDGE_API_KEY": "judge-key",
+            },
+        )
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertIn("NVIDIA_API_KEY is required for run", proc.stderr)
+        self.assertNotIn(FAKE_SECRET, proc.stdout + proc.stderr)
+
+    def test_subq_key_does_not_leak_to_children(self):
+        proc = self._run("subq", extra_env={"SUBQ_API_KEY": FAKE_SECRET})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(self.marker.exists())
+        self.assertNotIn(FAKE_SECRET, proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

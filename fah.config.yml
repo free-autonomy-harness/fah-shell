@@ -1,0 +1,21 @@
+# Декларативный конфиг fah-shell: только ИМЕНА секретов, очереди и лимиты.
+# Значений секретов здесь нет и не будет.
+#
+# providers.<name>.secret — имя секрета-алиаса (приоритетно, если живой),
+# providers.<name>.queue  — очередь:
+#   nvidia: issue = Q1 (base + нечётные), service = Q2 (чётные);
+#           lessons/assembler/bench этого репо работают в Q2/service;
+#   subq:   subq = пул Q4/Q5/… (ключ 1 = SUBQ_API_KEY = Q4,
+#           ключ 2 = SUBQ_API_KEY_2 = Q5, …).
+# providers.<name>.limit — сколько задач одновременно выдерживает ОДИН живой
+# ключ (источник истины; env-override HARNESS_KEY_LIMIT_<PROVIDER> для
+# workflow без файла). Слоты = сумма лимитов живых ключей.
+providers:
+  nvidia:
+    secret: NVIDIA_API_KEY_2
+    queue: service
+    limit: 1
+  subq:
+    secret: SUBQ_API_KEY
+    queue: subq
+    limit: 5
