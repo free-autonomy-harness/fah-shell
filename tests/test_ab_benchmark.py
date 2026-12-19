@@ -171,6 +171,8 @@ def write_stub_lab(path: Path) -> Path:
         errors = ["solver exploded"] if scenario == "lab_fail" else []
         if scenario == "wrong_model":
             solver, seed = "other/model", 7
+        k_text = os.environ.get("AB_STUB_K", "1")
+        k = None if k_text == "null" else int(k_text)
         report = {
             "schema": "harness2-lab-report/v2",
             "status": status,
@@ -181,7 +183,7 @@ def write_stub_lab(path: Path) -> Path:
             "task": ",".join(task_ids),
             "solver_model": solver,
             "judge_model": "z-ai/glm-5.3-flash",
-            "k": 1,
+            "k": k,
             "rows": len(task_ids),
             "graded": graded * len(task_ids),
             "lab": {
@@ -693,7 +695,12 @@ class JobBenchLabRunnerTest(unittest.TestCase):
         self.capture = self.dir / "capture.log"
         self.lab_dir = self.dir / "lab"
 
-    def _runner(self, scenario: str = "success", **kwargs) -> JobBenchLabRunner:
+    def _runner(
+        self,
+        scenario: str = "success",
+        env_overrides: dict[str, str] | None = None,
+        **kwargs,
+    ) -> JobBenchLabRunner:
         kwargs.setdefault("lab_dir", self.lab_dir)
         env = {
             "PATH": os.environ.get("PATH", ""),
@@ -701,6 +708,7 @@ class JobBenchLabRunnerTest(unittest.TestCase):
             "AB_STUB_TASKS_FILE": str(self.tasks_file),
             "AB_STUB_SCENARIO": scenario,
         }
+        env.update(env_overrides or {})
         return JobBenchLabRunner(self.stub, env=env, **kwargs)
 
     def _captures(self) -> list[dict[str, str]]:
@@ -764,6 +772,38 @@ class JobBenchLabRunnerTest(unittest.TestCase):
         raw = self._runner().run_task(self.subset.tasks[0], "baseline", self.subset)
         self.assertEqual(raw["lessons_selected"], 0)  # baseline = без памяти
         self.assertEqual(self._captures()[0]["memory_mode"], "baseline")
+
+    def test_attempts_come_from_lab_report_k(self) -> None:
+        """k lab-отчёта переносится в attempts/retry_count, а не берётся 1.
+
+        Lab гоняет solver/judge/report с одним k; если k станет 2, строка не
+        должна молча врать про одну попытку.
+        """
+        raw = self._runner(env_overrides={"AB_STUB_K": "2"}).run_task(
+            self.subset.tasks[0], "baseline", self.subset
+        )
+        self.assertEqual(raw["lab_k"], 2)
+        self.assertEqual(raw["attempts"], 2)
+        self.assertEqual(raw["retry_count"], 1)
+        row = normalize_task_result(raw, self.subset, self.subset.tasks[0], "baseline")
+        self.assertEqual(row["attempts"], 2)
+        self.assertEqual(row["retry_count"], 1)
+
+    def test_missing_lab_k_stays_unknown(self) -> None:
+        """Нет k в lab-отчёте → attempts/retry_count unknown (None), не 1/0."""
+        raw = self._runner(env_overrides={"AB_STUB_K": "null"}).run_task(
+            self.subset.tasks[0], "baseline", self.subset
+        )
+        self.assertIsNone(raw["lab_k"])
+        self.assertIsNone(raw["attempts"])
+        self.assertIsNone(raw["retry_count"])
+
+    def test_invalid_lab_k_is_fail_closed(self) -> None:
+        """k < 1 в отчёте — ошибка, а не тихая подмена единицей."""
+        with self.assertRaises(BenchmarkError):
+            self._runner(env_overrides={"AB_STUB_K": "0"}).run_task(
+                self.subset.tasks[0], "baseline", self.subset
+            )
 
     def test_all_provider_key_aliases_reach_lab_unchanged(self) -> None:
         """Multi-key: каждый живой алиас ключа доходит до lab как есть.

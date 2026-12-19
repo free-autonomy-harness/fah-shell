@@ -789,7 +789,8 @@ class JobBenchLabRunner:
     Маппинг lab -> per-task (подробно в README): passed = rc==0 и
     status==success и graded>=1 и score==1.0; verify_passed — то же
     условие (в lab-отчёте нет отдельного verify-suite, есть только
-    judge-оценки); attempts=1 (k=1); patch/merge/pr_iterations остаются
+    judge-оценки); attempts=k из lab-отчёта (у smoke-run k=1), retry_count=k-1;
+    нет k в отчёте → attempts/retry_count unknown (None); patch/merge/pr_iterations остаются
     unknown (`None`) — их в lab-отчёте нет; wall_time_s проставляется
     только для однозадачного чанка (иначе это время всего чанка, а не
     задачи); log_ref — путь к sanitized `harness2-report.json`.
@@ -1064,6 +1065,10 @@ class JobBenchLabRunner:
         if lab_model == "unknown":
             lab_model = None
         lab_seed = _field_int(lab_section.get("seed"), f"{where}.seed", minimum=-2**63)
+        # k lab-отчёта (upstream scale, не число ключей): solver/judge/report
+        # исполняются с одним k, поэтому attempts берём из факта отчёта, а не
+        # из константы 1. Нет k (или он разный у строк) → unknown (None).
+        lab_k = _field_int(report.get("k"), f"{where}.k", minimum=1)
 
         errors: list[Any] = []
         if isinstance(row.get("errors"), list):
@@ -1092,9 +1097,9 @@ class JobBenchLabRunner:
             "passed": passed,
             "status": "passed" if passed else "failed",
             "verify_passed": passed,
-            "attempts": 1,
+            "attempts": lab_k,
             "pr_iterations": None,
-            "retry_count": 0 if passed else None,
+            "retry_count": max(0, lab_k - 1) if lab_k is not None else None,
             "retry_reason": retry_reason,
             "patch_ref": None,
             "patch_size": None,
@@ -1109,6 +1114,7 @@ class JobBenchLabRunner:
             "lab_status": lab_status,
             "lab_score": score,
             "lab_graded": graded,
+            "lab_k": lab_k,
             "lab_run_id": executed["run_id"],
             "lab_rc": rc,
             "memory_mode": mode,

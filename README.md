@@ -288,7 +288,9 @@ subset — не первые задачи домена в lab-порядке) �
 Маппинг lab-отчёта в per-task схему среза 1: `passed` — только при
 rc=0, `status=success`, `graded>=1` и `score==1.0`; `verify_passed` —
 то же условие (отдельного verify-suite в lab-отчёте нет, есть только
-judge-оценки); `attempts=1` (k=1); `patch_*`/`merged`/`pr_iterations` —
+judge-оценки); `attempts=k` из lab-отчёта (у smoke-run `k=1`),
+`retry_count=k-1`; нет `k` в отчёте → оба `None` (unknown, не 1 и не 0);
+`patch_*`/`merged`/`pr_iterations` —
 `None` (lab-отчёт их не содержит); `wall_time_s` проставляется только
 для однозадачного чанка (иначе это время чанка, не задачи);
 `log_ref` — путь к sanitized `harness2-report.json` (или `lab-run:<id>`,
