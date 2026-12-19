@@ -173,12 +173,16 @@ python3 scripts/ab_report.py \
 `--pairs` — JSON-объект `run -> pair_id`. Если файл не передан, пары
 определяются fallback-конвенцией `pair<N>-...`. `outcomes.json` — JSON-объект
 `run -> {merged, reverted, iterations}`; неизвестные исходы не считаются
-ложными.
+ложными. `--batch-report` принимает `ab_batch_report.json` из core
+(features/quality по issue и `run_id`), `--arms` — JSON `run -> [features]`
+(приоритетнее батч-отчёта). Без них фичи arm'а выводятся из `memory.json`;
+агрегат `by_features` группирует прогоны по набору фич.
 
-JSON-отчёт сохраняет верхнеуровневый контракт `rows`, `by_mode`, `by_pair`,
-`baseline_check`; Markdown содержит сводную таблицу, таблицу пар и результат
-baseline-проверки. Перед записью и печатью строки проходят redaction типовых
-токенов, query-параметров и значений secret/token/key-переменных окружения.
+JSON-отчёт сохраняет верхнеуровневый контракт `rows`, `by_mode`,
+`by_features`, `by_pair`, `baseline_check`; Markdown содержит сводную таблицу,
+таблицу по фичам arm'а, таблицу пар и результат baseline-проверки. Перед
+записью и печатью строки проходят redaction типовых токенов, query-параметров
+и значений secret/token/key-переменных окружения.
 
 ### Сравнение retrieved vs baseline (ab_compare)
 
@@ -326,10 +330,10 @@ python3 scripts/probe_budget.py \
   --report /path/to/probe-budget.json
 ```
 
-Пробами считаются только режимы `playbook` и `retrieved`; `baseline` и `shadow`
-в бюджет не входят. Если `--budget` не задан, инструмент читает
-`HARNESS_PROBE_BUDGET` из variable выбранного GitHub-репозитория (`--repo`, по
-умолчанию `free-autonomy-harness/fah-core`). Для этого нужен read-токен в
+Пробами считаются только режимы `playbook`, `retrieved` и `full`;
+`baseline` и `shadow` в бюджет не входят. Если `--budget` не задан, инструмент
+читает `HARNESS_PROBE_BUDGET` из variable выбранного GitHub-репозитория (`--repo`,
+по умолчанию `free-autonomy-harness/fah-core`). Для этого нужен read-токен в
 `GH_TOKEN` или `GITHUB_TOKEN`.
 
 Коды возврата `probe_budget.py`:
