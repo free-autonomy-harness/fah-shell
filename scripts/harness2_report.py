@@ -58,9 +58,12 @@ Status semantics:
   error           the report itself could not be built (no artifacts / unreadable)
 
 Secrets: any env var whose name contains KEY/TOKEN/SECRET/PASSWORD/CREDENTIAL
-(plus HARNESS2_JUDGE_API_KEY / NVIDIA_API_KEY) is redacted *by value* from every
-string in the output, and `--redact-file` rewrites a file in place the same way
-(used by the lab wrapper on judge.log before it is uploaded as an artifact).
+is redacted *by value* from every string in the output. Multi-key is supported
+without a hardcoded count: every provider key alias (NVIDIA_API_KEY,
+NVIDIA_API_KEY_<N>, SUBQ_API_KEY, SUBQ_API_KEY_<N>) and HARNESS2_JUDGE_API_KEY
+is redacted even for short values, and `--redact-file` rewrites a file in place
+the same way (used by the lab wrapper on judge.log before it is uploaded as an
+artifact).
 
 Exit codes: 0 always, unless --strict and status != "success" (then 1); 2 on
 unexpected internal failure (with a redacted error document on stdout).
@@ -103,6 +106,13 @@ MAX_CRITERION_LEN = 240
 MAX_LOG_SCAN_BYTES = 4 * 1024 * 1024  # per log file
 
 _SECRET_NAME_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", re.IGNORECASE)
+# Multi-key: любой алиас провайдерского ключа (NVIDIA_API_KEY[_N],
+# SUBQ_API_KEY[_N]) и judge-ключ считаются секретом даже при коротком
+# значении; число ключей не хардкодится.
+_PROVIDER_KEY_NAME_RE = re.compile(r"^(?:NVIDIA|SUBQ)_API_KEY(?:_[0-9]+)?$")
+_EXPLICIT_SECRET_NAMES = frozenset({"HARNESS2_JUDGE_API_KEY"})
+_MIN_SECRET_LEN = 8
+_MIN_EXPLICIT_SECRET_LEN = 4
 _SHAPE_RES = [
     re.compile(r"nvapi-[A-Za-z0-9_\-]{8,}"),
     re.compile(r"sk-[A-Za-z0-9_\-]{8,}"),
@@ -122,15 +132,18 @@ _PROVIDER_REASONS = {"429", "quota", "auth", "timeout", "connection"}
 
 
 # --------------------------------------------------------------------------- secrets
+def _min_secret_len(name: str) -> int:
+    """Порог длины значения: алиасы ключей и judge-ключ скрываем и короткими."""
+    if name in _EXPLICIT_SECRET_NAMES or _PROVIDER_KEY_NAME_RE.match(name):
+        return _MIN_EXPLICIT_SECRET_LEN
+    return _MIN_SECRET_LEN
+
+
 def collect_secrets(env: dict[str, str] | None = None) -> list[str]:
     env = os.environ if env is None else env
     secrets: set[str] = set()
     for name, value in env.items():
-        if value and len(value) >= 8 and _SECRET_NAME_RE.search(name):
-            secrets.add(value)
-    for name in ("HARNESS2_JUDGE_API_KEY", "NVIDIA_API_KEY"):
-        value = env.get(name)
-        if value and len(value) >= 4:
+        if value and len(value) >= _min_secret_len(name) and _SECRET_NAME_RE.search(name):
             secrets.add(value)
     return sorted(secrets, key=len, reverse=True)
 

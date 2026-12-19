@@ -141,6 +141,7 @@ def write_stub_lab(path: Path) -> Path:
           printf 'seed=%s\\n' "${HARNESS2_SEED:-}"
           printf 'solver_model=%s\\n' "${HARNESS2_SOLVER_MODEL:-}"
           printf 'lab_dir=%s\\n' "${HARNESS2_LAB_DIR:-}"
+          printf 'key_names=%s\\n' "$(printf '%s\\n' "${!NVIDIA_API_KEY@}" "${!SUBQ_API_KEY@}" | sort | tr '\\n' ',')"
           printf -- '---\\n'
         } >> "$capture"
         if [ "${1:-}" != "run" ]; then echo "stub: expected run" >&2; exit 9; fi
@@ -650,6 +651,26 @@ class JobBenchPlanTest(unittest.TestCase):
             self.assertEqual(invocation["argv"], ["bash", "/tmp/stub-lab.sh", "run"])
             self.assertEqual(invocation["timeout_s"], 9)
 
+    def test_plan_embeds_no_key_value_or_single_key_requirement(self) -> None:
+        """Multi-key: план не содержит ключей и не требует один конкретный.
+
+        Выбор ключа делает lab (scripts/key_select.py) из живых алиасов;
+        count ключей нигде не захардкожен, значения в план не попадают.
+        """
+        subset = parse_subset(subset_data())
+        plan = build_jobbench_plan(subset)
+        notes = " ".join(plan["notes"])
+        self.assertNotIn("requires NVIDIA_API_KEY", notes)
+        self.assertIn("key_select", notes)
+        rendered = json.dumps(plan)
+        for name in (
+            "NVIDIA_API_KEY",
+            "NVIDIA_API_KEY_2",
+            "SUBQ_API_KEY",
+            "SUBQ_API_KEY_2",
+        ):
+            self.assertNotIn(name, rendered)
+
 
 class JobBenchLabRunnerTest(unittest.TestCase):
     """Slice 2: исполнение через stub harness2_lab.sh в tmp (без сети/модели)."""
@@ -743,6 +764,34 @@ class JobBenchLabRunnerTest(unittest.TestCase):
         raw = self._runner().run_task(self.subset.tasks[0], "baseline", self.subset)
         self.assertEqual(raw["lessons_selected"], 0)  # baseline = без памяти
         self.assertEqual(self._captures()[0]["memory_mode"], "baseline")
+
+    def test_all_provider_key_aliases_reach_lab_unchanged(self) -> None:
+        """Multi-key: каждый живой алиас ключа доходит до lab как есть.
+
+        Число ключей не хардкодится и ни один ключ не подменяется: runner
+        передаёт окружение целиком, а имена (не значения) видны в stub-lab.
+        """
+        key_values = {
+            "NVIDIA_API_KEY": "nvapi-fake-base-0001",
+            "NVIDIA_API_KEY_2": "nvapi-fake-second-0002",
+            "SUBQ_API_KEY": "subq-fake-first-0001",
+            "SUBQ_API_KEY_2": "subq-fake-second-0002",
+        }
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "AB_STUB_CAPTURE": str(self.capture),
+            "AB_STUB_TASKS_FILE": str(self.tasks_file),
+            "AB_STUB_SCENARIO": "success",
+            **key_values,
+        }
+        runner = JobBenchLabRunner(self.stub, env=env, lab_dir=self.lab_dir)
+        runner.run_task(self.subset.tasks[0], "baseline", self.subset)
+        block = self._captures()[-1]
+        names = {name for name in block["key_names"].split(",") if name}
+        self.assertEqual(names, set(key_values))
+        captured = str(block)
+        for value in key_values.values():
+            self.assertNotIn(value, captured)  # значения не логируются
 
     def test_run_task_stdout_only_report_fallback(self) -> None:
         raw = self._runner("stdout_only").run_task(
