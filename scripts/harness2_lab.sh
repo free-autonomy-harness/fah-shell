@@ -27,7 +27,8 @@
 #           (upstream harness2-check всегда judge=True, поэтому здесь тот же
 #           pinned preflight с judge=False; credentials не нужны)
 #   path  — показать разрешённые durable-пути (без сети, клонов и mkdir)
-#   run   — k=1, один домен, 1..3 задачи + judge + report (нужны NVIDIA_API_KEY
+#   run   — k=1 (единая константа K для solver/judge/report), один домен,
+#           1..3 задачи + judge + report (нужны NVIDIA_API_KEY
 #           и, для не-Gemini судьи, HARNESS2_JUDGE_BASE_URL + judge key);
 #           после прогона пишет runs/<run-id>/jb/sanitized/harness2-report.json
 #           (status/score/wall_s/...) и НЕ проходит молча: любой nonzero rc
@@ -68,6 +69,13 @@ set +x
 MODE="${1:-check}"
 DOMAIN="${HARNESS2_DOMAIN:-bookkeeping_accounting_and_auditing_clerks}"
 MAX_TASKS="${HARNESS2_MAX_TASKS-1}"
+# k (upstream scale, не число ключей и не параллелизм): R=4k task-executor
+# rollouts и P=3k improver sessions на задачу. k входит в namespace
+# summary/library upstream, поэтому solver, judge, report и манифест обязаны
+# видеть одно и то же значение. Константа 1: lab-run — ограниченный smoke-run
+# (1..3 задачи), а входного параметра k (env/workflow input) нет; --workers и
+# количество Q-ключей управляют другими осями и не могут задавать k.
+K=1
 LAB_DIR="${HARNESS2_LAB_DIR:-.harness-state/harness2-lab}"
 COMMIT="6868817518876de8fd170c6a8354daca273b6191"
 
@@ -321,6 +329,7 @@ write_manifest() {
   H2_RUN_ID="$RUN_ID" \
   H2_DOMAIN="$DOMAIN" \
   H2_MAX_TASKS="$MAX_TASKS" \
+  H2_K="$K" \
   H2_SEED="$SEED" \
   H2_OFFLINE="$OFFLINE" \
   H2_MEMORY_MODE="$MEMORY_MODE" \
@@ -344,7 +353,7 @@ manifest = {
     "domain": os.environ["H2_DOMAIN"],
     "max_tasks": int(os.environ["H2_MAX_TASKS"]),
     "seed": int(seed) if seed else None,
-    "k": 1,
+    "k": int(os.environ["H2_K"]),
     "mode": "run",
     "offline": os.environ["H2_OFFLINE"] == "1",
     "memory_mode": os.environ.get("H2_MEMORY_MODE") or None,
@@ -574,19 +583,19 @@ fi
 # judge — judge-ключ, upstream report не вызывает моделей.
 set +e
 export NVIDIA_API_KEY="$SOLVER_KEY_VALUE"
-harness2 --bench jb --k 1 --mode parallel \
+harness2 --bench jb --k "$K" --mode parallel \
   --only-domains "$DOMAIN" --max-tasks "$MAX_TASKS" \
   "${SEED_ARGS[@]}" \
   > "$RAW_DIR/solver.raw.log" 2>&1
 run_rc=$?
 unset NVIDIA_API_KEY
 export HARNESS2_JUDGE_API_KEY="$JUDGE_KEY_VALUE"
-harness2-judge --bench jb --k 1 --mode parallel \
+harness2-judge --bench jb --k "$K" --mode parallel \
   "${SEED_ARGS[@]}" \
   > "$RAW_DIR/judge.raw.log" 2>&1
 judge_rc=$?
 unset HARNESS2_JUDGE_API_KEY
-harness2-report --bench jb --k 1 --mode parallel \
+harness2-report --bench jb --k "$K" --mode parallel \
   "${SEED_ARGS[@]}" \
   > "$RAW_DIR/report.raw.txt" 2>&1
 report_rc=$?
