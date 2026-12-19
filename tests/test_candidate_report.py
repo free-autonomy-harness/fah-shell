@@ -1,4 +1,4 @@
-"""candidate_report: отчёт по двум кандидатам Harness² (slice 1)."""
+"""candidate_report: отчёт по двум кандидатам и assembler'у Harness²."""
 from __future__ import annotations
 
 import contextlib
@@ -59,6 +59,8 @@ def _assembler(
     decision: str | None = "A",
     rationale: str | None = "because reasons",
     patch: str | None = None,
+    model: str | None = None,
+    strategy: str | None = None,
 ) -> Path:
     text = ""
     if decision is not None:
@@ -68,6 +70,13 @@ def _assembler(
     _write(root / "assembler" / "decision.md", text)
     if patch is not None:
         _write(root / "assembler" / "patch.diff", patch)
+    if model is not None or strategy is not None:
+        meta = {}
+        if model is not None:
+            meta["model"] = model
+        if strategy is not None:
+            meta["strategy"] = strategy
+        _write(root / "assembler" / "meta.json", json.dumps(meta))
     return root / "assembler"
 
 
@@ -293,7 +302,7 @@ class CandidateReportTest(unittest.TestCase):
     def test_assembler_dir_is_not_a_candidate(self):
         _candidate(self.run_dir, "A")
         _candidate(self.run_dir, "B")
-        _assembler(self.run_dir, decision="B")
+        _assembler(self.run_dir, decision="B", model="asm-model")
         report = self.report()
         self.assertEqual([c["name"] for c in report["candidates"]], ["A", "B"])
 
@@ -368,6 +377,126 @@ class CandidateReportTest(unittest.TestCase):
         self.assertFalse(
             any("no DECISION line" in note for note in assembler["notes"])
         )
+
+    # --- assembler provenance (model/strategy) ----------------------------
+    def test_assembler_meta_is_reported(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(
+            self.run_dir,
+            decision="B",
+            model="assembler-model",
+            strategy="assemble",
+        )
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        report = self.load_json()
+        self.assertEqual(report["assembler"]["model"], "assembler-model")
+        self.assertEqual(report["assembler"]["strategy"], "assemble")
+        markdown = self.load_markdown()
+        self.assertIn("assembler-model", markdown)
+        self.assertIn("assemble", markdown)
+
+    def test_assembler_meta_without_decision_is_present_but_invalid(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(self.run_dir, decision=None, rationale=None, model="asm-model")
+        report = self.report()
+        self.assertTrue(report["assembler"]["present"])
+        self.assertFalse(report["assembler"]["valid"])
+        self.assertEqual(report["assembler"]["model"], "asm-model")
+        self.assertIsNone(report["assembler"]["strategy"])
+        self.assertEqual(report["decision_source"], "fallback")
+
+    def test_assembler_model_must_differ_from_candidates(self):
+        for other in ("A", "B"):
+            with self.subTest(candidate=other):
+                self.fresh_run_dir()
+                _candidate(self.run_dir, "A")
+                _candidate(self.run_dir, "B")
+                _assembler(self.run_dir, model=f"model-{other.lower()}")
+                self.assert_fails_closed()
+
+    def test_assembler_model_whitespace_collision_fails_closed(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(self.run_dir, model="  model-a \t")
+        self.assert_fails_closed()
+
+    def test_assembler_meta_invalid_json_fails_closed(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(self.run_dir)
+        _write(self.run_dir / "assembler" / "meta.json", "{not json")
+        self.assert_fails_closed()
+
+    def test_assembler_meta_not_object_fails_closed(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(self.run_dir)
+        _write(self.run_dir / "assembler" / "meta.json", json.dumps(["x"]))
+        self.assert_fails_closed()
+
+    def test_assembler_meta_bad_model_fails_closed(self):
+        for meta in ({}, {"model": ""}, {"model": "  "}, {"model": 5}, {"model": None}):
+            with self.subTest(meta=meta):
+                self.fresh_run_dir()
+                _candidate(self.run_dir, "A")
+                _candidate(self.run_dir, "B")
+                _assembler(self.run_dir)
+                _write(
+                    self.run_dir / "assembler" / "meta.json", json.dumps(meta)
+                )
+                self.assert_fails_closed()
+
+    def test_assembler_meta_bad_strategy_fails_closed(self):
+        for strategy in ("", "  ", 3, ["s"]):
+            with self.subTest(strategy=strategy):
+                self.fresh_run_dir()
+                _candidate(self.run_dir, "A")
+                _candidate(self.run_dir, "B")
+                _assembler(self.run_dir)
+                _write(
+                    self.run_dir / "assembler" / "meta.json",
+                    json.dumps({"model": "asm-model", "strategy": strategy}),
+                )
+                self.assert_fails_closed()
+
+    def test_assembler_meta_secrets_are_redacted(self):
+        with mock.patch.dict(os.environ, {"ASSEMBLER_TEST_TOKEN": SECRET}):
+            _candidate(self.run_dir, "A")
+            _candidate(self.run_dir, "B")
+            _assembler(
+                self.run_dir,
+                model=f"asm-{SECRET}",
+                strategy=f"strategy-{SECRET}",
+            )
+            rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        for name in ("candidate_report.json", "candidate_report.md"):
+            text = (self.out / name).read_text(encoding="utf-8")
+            with self.subTest(output=name):
+                self.assertNotIn(SECRET, text)
+                self.assertIn("***", text)
+
+    def test_report_is_independent_of_creation_order(self):
+        other = self.base / "run-reversed"
+        other.mkdir()
+        final_patch = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+merged\n"
+        _assembler(
+            other, decision="MERGED", patch=final_patch, model="asm-model"
+        )
+        _candidate(other, "B", verdict="fail", attempts=2)
+        _candidate(other, "A", verdict="pass", attempts=0)
+        _candidate(self.run_dir, "A", verdict="pass", attempts=0)
+        _candidate(self.run_dir, "B", verdict="fail", attempts=2)
+        _assembler(
+            self.run_dir, decision="MERGED", patch=final_patch, model="asm-model"
+        )
+        first, second = self.report(), cr.build_report(other)
+        first.pop("run_dir")
+        second.pop("run_dir")
+        self.assertEqual(first, second)
 
     # --- fail closed -------------------------------------------------------
     def test_zero_candidates(self):
@@ -618,6 +747,8 @@ class CandidateReportTest(unittest.TestCase):
             self.run_dir,
             decision="MERGED",
             patch="--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+merged\n",
+            model="asm-model",
+            strategy="assemble",
         )
         out1, out2 = self.base / "out1", self.base / "out2"
         with contextlib.redirect_stdout(io.StringIO()):
