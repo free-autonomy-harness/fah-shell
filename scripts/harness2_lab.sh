@@ -65,23 +65,50 @@
 set -euo pipefail
 set +x
 
-# Снимаем secret с окружения до первого внешнего subprocess и держим его
-# только в неэкспортированных shell-переменных. setup и install-only check
-# credentials не получают; в mode=run judge-ключ экспортируется только после
-# gate-проверки ниже и только для judge-aware `harness2-check`/модельных
-# команд, а NVIDIA_API_KEY — после check, для solver/judge/report.
-NVIDIA_API_KEY_VALUE="${NVIDIA_API_KEY:-}"
-JUDGE_API_KEY_VALUE="${HARNESS2_JUDGE_API_KEY:-$NVIDIA_API_KEY_VALUE}"
-export -n NVIDIA_API_KEY_VALUE JUDGE_API_KEY_VALUE
-unset NVIDIA_API_KEY HARNESS2_JUDGE_API_KEY
-
 MODE="${1:-check}"
 DOMAIN="${HARNESS2_DOMAIN:-bookkeeping_accounting_and_auditing_clerks}"
 MAX_TASKS="${HARNESS2_MAX_TASKS-1}"
 LAB_DIR="${HARNESS2_LAB_DIR:-.harness-state/harness2-lab}"
-RUN_ID="${HARNESS2_RUN_ID-local-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 COMMIT="6868817518876de8fd170c6a8354daca273b6191"
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# REPO_ROOT без внешних команд: ключи ещё в окружении, и до их снятия не
+# должно быть ни одного лишнего subprocess.
+_script_path="${BASH_SOURCE[0]}"
+_script_dir="${_script_path%/*}"
+if [ "$_script_dir" = "$_script_path" ]; then _script_dir="."; fi
+REPO_ROOT="$(cd "$_script_dir/.." && pwd)"
+unset _script_path _script_dir
+
+# Multi-key (MULTI_KEY_SUPPORT.md): solver-ключ выбирает единый helper
+# scripts/key_select.py по очереди Q2/service (lessons/assembler/bench).
+# Helper печатает только ИМЯ секрета; значение остаётся в неэкспортированной
+# переменной и никогда не логируется. Один legacy-ключ NVIDIA_API_KEY =
+# прежнее поведение.
+SOLVER_KEY_NAME=""
+if ! SOLVER_KEY_NAME="$(python3 "$REPO_ROOT/scripts/key_select.py" select \
+      --provider nvidia --queue service \
+      --discriminator "${FAH_KEY_DISCRIMINATOR:-0}" \
+      --config "$REPO_ROOT/fah.config.yml")"; then
+  SOLVER_KEY_NAME=""
+fi
+SOLVER_KEY_VALUE=""
+if [ -n "$SOLVER_KEY_NAME" ]; then
+  SOLVER_KEY_VALUE="${!SOLVER_KEY_NAME:-}"
+fi
+
+# Сразу после выбора снимаем все сырые ключи с окружения и держим значения
+# только в неэкспортированных shell-переменных. setup и install-only check
+# credentials не получают; в mode=run judge-ключ экспортируется только после
+# gate-проверки ниже и только для judge-aware `harness2-check`/модельных
+# команд, а ключ solver'а (NVIDIA_API_KEY) — после check, для solver/judge/report.
+JUDGE_KEY_VALUE="${HARNESS2_JUDGE_API_KEY:-$SOLVER_KEY_VALUE}"
+export -n SOLVER_KEY_VALUE JUDGE_KEY_VALUE
+for _raw_key_name in "${!NVIDIA_API_KEY@}" "${!SUBQ_API_KEY@}"; do
+  unset "$_raw_key_name"
+done
+unset _raw_key_name HARNESS2_JUDGE_API_KEY
+
+RUN_ID="${HARNESS2_RUN_ID-local-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 OFFLINE="${HARNESS2_OFFLINE:-0}"
 MEMORY_MODE="${HARNESS2_MEMORY_MODE:-}"
 SEED="${HARNESS2_SEED:-}"
@@ -216,8 +243,8 @@ sanitize_copy() {
     echo "harness2-lab: cannot stage sanitized artifact: $dst" >&2
     return 1
   fi
-  if ! min_env NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE" \
-       HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE" -- \
+  if ! min_env NVIDIA_API_KEY="$SOLVER_KEY_VALUE" \
+       HARNESS2_JUDGE_API_KEY="$JUDGE_KEY_VALUE" -- \
        python3 "$REPO_ROOT/scripts/harness2_report.py" --redact-file "$staged"; then
     rm -f -- "$staged"
     echo "harness2-lab: sanitization failed: $dst" >&2
@@ -499,13 +526,13 @@ fi
 case "$HARNESS2_JUDGE_MODEL" in
   gemini*) ;;
   *)
-    if [ -z "$HARNESS2_JUDGE_BASE_URL" ] || [ -z "$JUDGE_API_KEY_VALUE" ]; then
+    if [ -z "$HARNESS2_JUDGE_BASE_URL" ] || [ -z "$JUDGE_KEY_VALUE" ]; then
       echo "A non-Gemini JobBench judge requires HARNESS2_JUDGE_BASE_URL and HARNESS2_JUDGE_API_KEY (mode=run)" >&2
       exit 3
     fi
     ;;
 esac
-if [ -z "$NVIDIA_API_KEY_VALUE" ]; then
+if [ -z "$SOLVER_KEY_VALUE" ]; then
   echo "NVIDIA_API_KEY is required for run" >&2
   exit 3
 fi
@@ -529,7 +556,7 @@ trap 'exit 143' TERM
 # Полный judge-aware upstream check для run. Judge-ключ нужен ему для
 # presence-проверки не-Gemini судьи (`harness2-check` не вызывает модель);
 # solver-ключ под именем NVIDIA_API_KEY до конца check не экспортируется.
-export HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE"
+export HARNESS2_JUDGE_API_KEY="$JUDGE_KEY_VALUE"
 set +e
 harness2-check --bench jb > "$RAW_DIR/check.raw.log" 2>&1
 check_rc=$?
@@ -546,14 +573,14 @@ fi
 # Каждая команда получает только свои credentials: solver — solver-ключ,
 # judge — judge-ключ, upstream report не вызывает моделей.
 set +e
-export NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE"
+export NVIDIA_API_KEY="$SOLVER_KEY_VALUE"
 harness2 --bench jb --k 1 --mode parallel \
   --only-domains "$DOMAIN" --max-tasks "$MAX_TASKS" \
   "${SEED_ARGS[@]}" \
   > "$RAW_DIR/solver.raw.log" 2>&1
 run_rc=$?
 unset NVIDIA_API_KEY
-export HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE"
+export HARNESS2_JUDGE_API_KEY="$JUDGE_KEY_VALUE"
 harness2-judge --bench jb --k 1 --mode parallel \
   "${SEED_ARGS[@]}" \
   > "$RAW_DIR/judge.raw.log" 2>&1
@@ -573,8 +600,8 @@ sanitize_copy "$RAW_DIR/report.raw.txt" "$SANITIZED_DIR/report.txt"
 # upstream-команд. Nonzero rc принудительно меняет status на error даже при
 # наличии старого/кэшированного graded score.
 set +e
-min_env NVIDIA_API_KEY="$NVIDIA_API_KEY_VALUE" \
-  HARNESS2_JUDGE_API_KEY="$JUDGE_API_KEY_VALUE" -- \
+min_env NVIDIA_API_KEY="$SOLVER_KEY_VALUE" \
+  HARNESS2_JUDGE_API_KEY="$JUDGE_KEY_VALUE" -- \
   python3 "$REPO_ROOT/scripts/harness2_report.py" \
   --root "$RUNS_DIR" \
   --out "$RAW_DIR/harness2-report.json" \

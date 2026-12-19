@@ -103,6 +103,7 @@ class CandidateReportTest(unittest.TestCase):
         rc, _, stderr = self.run_cli()
         self.assertEqual(rc, 2)
         self.assertIn("candidate_report:", stderr)
+        self.assertNotIn("Traceback", stderr)
         self.assertFalse(self.out.exists(), "no output may be written on failure")
 
     def fresh_run_dir(self) -> Path:
@@ -162,6 +163,26 @@ class CandidateReportTest(unittest.TestCase):
         _candidate(self.run_dir, "B", verdict="pass", attempts=0, patch=same_patch)
         ranking = self.report()["ranking"]
         self.assertEqual([row["name"] for row in ranking], ["A", "B"])
+
+    def test_full_tie_ranking_is_deterministic(self):
+        # All four sort keys except the name are equal: the name decides and
+        # the input order must not matter.
+        candidates = [
+            {
+                "name": "B",
+                "verify": {"verdict": "pass", "attempts": 1},
+                "patch": {"bytes": 7},
+            },
+            {
+                "name": "A",
+                "verify": {"verdict": "pass", "attempts": 1},
+                "patch": {"bytes": 7},
+            },
+        ]
+        first = cr.rank_candidates(candidates)
+        second = cr.rank_candidates(list(reversed(candidates)))
+        self.assertEqual(first, second)
+        self.assertEqual([row["name"] for row in first], ["A", "B"])
 
     # --- assembler DECISION ----------------------------------------------
     def test_assembler_decision_is_kept_verbatim(self):
@@ -276,6 +297,78 @@ class CandidateReportTest(unittest.TestCase):
         report = self.report()
         self.assertEqual([c["name"] for c in report["candidates"]], ["A", "B"])
 
+    def test_decision_regex_is_line_anchored(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _write(
+            self.run_dir / "assembler" / "decision.md",
+            "The assembler would say DECISION: B but this is prose.\n",
+        )
+        report = self.report()
+        self.assertEqual(report["decision_source"], "fallback")
+        self.assertIsNone(report["assembler"]["decision_raw"])
+
+    def test_decision_with_trailing_punctuation_is_unsupported(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(self.run_dir, decision="A.")
+        report = self.report()
+        self.assertEqual(report["decision_source"], "fallback")
+        self.assertIsNone(report["assembler"]["decision"])
+        self.assertEqual(
+            report["fallback_decision"], report["ranking"][0]["name"]
+        )
+        self.assertTrue(
+            any(
+                "unsupported DECISION" in note
+                for note in report["assembler"]["notes"]
+            )
+        )
+
+    def test_decision_payload_is_not_executed(self):
+        marker = self.base / "pwned"
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        payload = f"__import__('pathlib').Path('{marker}').write_text('x')"
+        _assembler(self.run_dir, decision=payload)
+        report = self.report()
+        self.assertFalse(marker.exists())
+        self.assertEqual(report["decision_source"], "fallback")
+        self.assertIsNone(report["assembler"]["decision"])
+
+    def test_rationale_excludes_decision_lines(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _write(
+            self.run_dir / "assembler" / "decision.md",
+            "reason one\nDECISION: A\nreason two\n",
+        )
+        assembler = self.report()["assembler"]
+        self.assertEqual(assembler["rationale"], "reason one\nreason two")
+        self.assertEqual(assembler["decision_raw"], "DECISION: A")
+
+    def test_invalid_decision_reports_fallback_in_both_outputs(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(self.run_dir, decision="NOPE")
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        report = self.load_json()
+        self.assertEqual(
+            report["fallback_decision"], report["ranking"][0]["name"]
+        )
+        self.assertIn("Fallback decision:", self.load_markdown())
+
+    def test_patch_only_assembler_has_no_misleading_decision_note(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _write(self.run_dir / "assembler" / "patch.diff", "orphan patch\n")
+        assembler = self.report()["assembler"]
+        self.assertFalse(assembler["valid"])
+        self.assertFalse(
+            any("no DECISION line" in note for note in assembler["notes"])
+        )
+
     # --- fail closed -------------------------------------------------------
     def test_zero_candidates(self):
         self.assert_fails_closed()
@@ -288,6 +381,36 @@ class CandidateReportTest(unittest.TestCase):
         _candidate(self.run_dir, "A")
         _candidate(self.run_dir, "B")
         _candidate(self.run_dir, "C")
+        self.assert_fails_closed()
+
+    def test_third_dir_with_only_meta_is_a_candidate(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _write(
+            self.run_dir / "C" / "meta.json",
+            json.dumps(
+                {"model": "m-c", "strategy": "s-c",
+                 "verify": {"verdict": "pass", "attempts": 0}}
+            ),
+        )
+        self.assert_fails_closed()
+
+    def test_third_dir_with_only_patch_is_a_candidate(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _write(self.run_dir / "C" / "patch.diff", "+x\n")
+        self.assert_fails_closed()
+
+    def test_unrelated_directory_is_ignored(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _write(self.run_dir / "notes" / "readme.txt", "hi")
+        report = self.report()
+        self.assertEqual([c["name"] for c in report["candidates"]], ["A", "B"])
+
+    def test_same_model_after_whitespace_strip(self):
+        _candidate(self.run_dir, "A", model="same-model")
+        _candidate(self.run_dir, "B", model="  same-model \t")
         self.assert_fails_closed()
 
     def test_same_model(self):
@@ -335,6 +458,53 @@ class CandidateReportTest(unittest.TestCase):
         _write(self.run_dir / "A" / "patch.diff", "+x\n")
         self.assert_fails_closed()
 
+    def test_meta_wrong_types_fail_closed_with_message(self):
+        cases = [
+            ("model", {"model": 123}),
+            ("model", {"model": ""}),
+            ("strategy", {"strategy": None}),
+            ("strategy", {"strategy": ["s"]}),
+            ("verify", {"verify": "pass"}),
+            ("verify", {"verify": None}),
+            ("verdict", {"verify": {"verdict": 1, "attempts": 0}}),
+            ("attempts", {"verify": {"verdict": "pass", "attempts": 1.5}}),
+        ]
+        for field, override in cases:
+            with self.subTest(field=field, override=override):
+                self.fresh_run_dir()
+                meta = {
+                    "model": "m-a",
+                    "strategy": "s-a",
+                    "verify": {"verdict": "pass", "attempts": 0},
+                }
+                meta.update(override)
+                _candidate(self.run_dir, "A")
+                _write(self.run_dir / "A" / "meta.json", json.dumps(meta))
+                _candidate(self.run_dir, "B")
+                rc, _, stderr = self.run_cli()
+                self.assertEqual(rc, 2)
+                self.assertIn(field, stderr)
+                self.assertNotIn("Traceback", stderr)
+                self.assertFalse(self.out.exists())
+
+    def test_meta_json_directory_fails_closed(self):
+        _candidate(self.run_dir, "B")
+        (self.run_dir / "A" / "meta.json").mkdir(parents=True)
+        _write(self.run_dir / "A" / "patch.diff", "+x\n")
+        self.assert_fails_closed()
+
+    def test_patch_directory_fails_closed(self):
+        _candidate(self.run_dir, "B")
+        _write(
+            self.run_dir / "A" / "meta.json",
+            json.dumps(
+                {"model": "m-a", "strategy": "s-a",
+                 "verify": {"verdict": "pass", "attempts": 0}}
+            ),
+        )
+        (self.run_dir / "A" / "patch.diff").mkdir(parents=True)
+        self.assert_fails_closed()
+
     def test_invalid_verify_fields(self):
         for verdict, attempts in (("maybe", 0), ("pass", -1), ("pass", "2"), ("pass", True)):
             with self.subTest(verdict=verdict, attempts=attempts):
@@ -352,6 +522,11 @@ class CandidateReportTest(unittest.TestCase):
         self.run_dir = self.base / "does-not-exist"
         self.assert_fails_closed()
 
+    def test_run_dir_is_a_file(self):
+        self.run_dir = self.base / "not-a-dir"
+        self.run_dir.write_text("x", encoding="utf-8")
+        self.assert_fails_closed()
+
     # --- hygiene -----------------------------------------------------------
     def test_secrets_are_redacted(self):
         with mock.patch.dict(os.environ, {"CANDIDATE_TEST_TOKEN": SECRET}):
@@ -365,6 +540,30 @@ class CandidateReportTest(unittest.TestCase):
         for text in (payload, markdown):
             self.assertNotIn(SECRET, text)
             self.assertIn("***", text)
+
+    def test_credential_shaped_secrets_redacted_in_both_outputs(self):
+        github_token = "ghp_" + "a1" * 15
+        bearer_value = "abcdefghijklmnop12345"
+        query_value = "topsecretqueryvalue"
+        _candidate(self.run_dir, "A", model=f"model-{github_token}")
+        _candidate(self.run_dir, "B")
+        _assembler(
+            self.run_dir,
+            decision="A",
+            rationale=(
+                f"Bearer {bearer_value} and "
+                f"https://example.test/cb?token={query_value}"
+            ),
+        )
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        for name in ("candidate_report.json", "candidate_report.md"):
+            text = (self.out / name).read_text(encoding="utf-8")
+            with self.subTest(output=name):
+                self.assertNotIn(github_token, text)
+                self.assertNotIn(bearer_value, text)
+                self.assertNotIn(query_value, text)
+                self.assertIn("***", text)
 
     def test_patches_are_not_executed_or_embedded(self):
         marker = self.base / "pwned"
@@ -387,6 +586,48 @@ class CandidateReportTest(unittest.TestCase):
                 mock.patch("socket.create_connection", side_effect=AssertionError("network used")):
             report = self.report()
         self.assertEqual(report["decision"], "A")
+
+    def test_no_network_on_cli_path(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        with mock.patch("socket.socket", side_effect=AssertionError("network used")), \
+                mock.patch("socket.create_connection", side_effect=AssertionError("network used")), \
+                mock.patch("socket.getaddrinfo", side_effect=AssertionError("network used")):
+            rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        self.assertTrue((self.out / "candidate_report.json").is_file())
+
+    def test_module_source_has_no_eval_exec_or_network(self):
+        source = Path(cr.__file__).read_text(encoding="utf-8")
+        for pattern in (
+            "eval(",
+            "exec(",
+            "subprocess",
+            "os.system",
+            "import socket",
+            "urllib",
+            "requests",
+        ):
+            with self.subTest(pattern=pattern):
+                self.assertNotIn(pattern, source)
+
+    def test_output_is_byte_stable_across_runs(self):
+        _candidate(self.run_dir, "A", verdict="pass", attempts=1)
+        _candidate(self.run_dir, "B", verdict="fail", attempts=0)
+        _assembler(
+            self.run_dir,
+            decision="MERGED",
+            patch="--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+merged\n",
+        )
+        out1, out2 = self.base / "out1", self.base / "out2"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cr.main(["--run-dir", str(self.run_dir), "--out", str(out1)]), 0)
+            self.assertEqual(cr.main(["--run-dir", str(self.run_dir), "--out", str(out2)]), 0)
+        for name in ("candidate_report.json", "candidate_report.md"):
+            with self.subTest(output=name):
+                self.assertEqual(
+                    (out1 / name).read_bytes(), (out2 / name).read_bytes()
+                )
 
     def test_markdown_escapes_table_pipes(self):
         _candidate(self.run_dir, "A", model="model|with|pipes")
@@ -411,11 +652,32 @@ class CandidateReportTest(unittest.TestCase):
         _candidate(self.run_dir, "A")
         _candidate(self.run_dir, "B")
         self.out.mkdir()
-        (self.out / "candidate_report.md").mkdir()  # makes write_text fail
+        (self.out / "candidate_report.md").mkdir()  # makes the markdown move fail
         rc, _, stderr = self.run_cli()
         self.assertEqual(rc, 2)
         self.assertIn("cannot write output", stderr)
         self.assertFalse((self.out / "candidate_report.json").exists())
+
+    def test_failed_replace_leaves_no_partial_output(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        self.out.mkdir()
+        with mock.patch.object(cr.os, "replace", side_effect=OSError("boom")):
+            rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot write output", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual([path.name for path in self.out.iterdir()], [])
+
+    def test_out_path_is_a_file(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        self.out.parent.mkdir(parents=True, exist_ok=True)
+        self.out.write_text("not a directory", encoding="utf-8")
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot write output", stderr)
+        self.assertNotIn("Traceback", stderr)
 
 
 if __name__ == "__main__":

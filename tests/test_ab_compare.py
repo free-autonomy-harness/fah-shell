@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -115,6 +116,35 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(result["winner"], "tie")
         self.assertEqual(result["delta"]["success_pr"], 0)
         self.assertEqual(result["delta"]["wall_s_median"], 0)
+
+    def test_winner_tie_break_order_is_deterministic(self) -> None:
+        # success PR равны → меньше медиана wall_s; retrieved 92.5 < 100.
+        pairs = [
+            pair("p1", arm(pr=1, wall_s=100.0), arm(pr=1, wall_s=90.0)),
+            pair("p2", arm(pr=1, wall_s=100.0), arm(pr=1, wall_s=95.0)),
+        ]
+        result = self.compare_one(report(pairs), min_pairs=2)
+        self.assertEqual(result["winner"], "retrieved")
+        # wall_s равны → меньше cost_usd; иначе tie.
+        pairs = [pair("p1", arm(pr=1, wall_s=100.0, cost_usd=0.02),
+                      arm(pr=1, wall_s=100.0, cost_usd=0.01))]
+        self.assertEqual(
+            self.compare_one(report(pairs), min_pairs=1)["winner"], "retrieved")
+        pairs = [pair("p1", arm(pr=1, wall_s=100.0, cost_usd=0.01),
+                      arm(pr=1, wall_s=100.0, cost_usd=0.01))]
+        self.assertEqual(
+            self.compare_one(report(pairs), min_pairs=1)["winner"], "tie")
+
+    def test_broken_report_file_skipped_not_fatal(self) -> None:
+        write_report(self.root / "good" / "ab_batch_report.json", report(good_pairs(1)))
+        broken = self.root / "bad" / "ab_batch_report_broken.json"
+        broken.parent.mkdir(parents=True)
+        broken.write_text("{not json", encoding="utf-8")
+        result = ab_compare.compare([str(self.root)])
+        self.assertEqual(result["pairs_total"], 1)
+        self.assertEqual(len(result["skipped_files"]), 1)
+        self.assertEqual(result["skipped_files"][0]["reason"],
+                         "not_an_ab_batch_report")
 
     def test_insufficient_data(self) -> None:
         result = self.compare_one(report(good_pairs(49)))
@@ -328,6 +358,79 @@ class CompareTest(unittest.TestCase):
         with redirect_stdout(buf), redirect_stderr(io.StringIO()):
             code = ab_compare.main([str(self.root / "nope")])
         self.assertEqual(code, 2)
+
+    def test_out_write_error_returns_2_without_traceback(self) -> None:
+        path = write_report(self.root / "ab_batch_report.json", report(good_pairs(1)))
+        blocker = self.root / "blocker"
+        blocker.write_text("not a directory", encoding="utf-8")
+        stderr = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+            code = ab_compare.main([str(path), "--out", str(blocker / "out.json")])
+        self.assertEqual(code, 2)
+        self.assertIn("ошибка", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_int_flags_normalized_like_report_rows(self) -> None:
+        """int 1/0 у флагов ноги считается известным, как в строках ab_report."""
+        pairs = [
+            pair("p1",
+                 {**arm(), "valid_pr": 1, "verify_passed": 0, "merged": 1},
+                 {**arm(), "valid_pr": 0, "verify_passed": 1, "merged": 0}),
+        ]
+        result = self.compare_one(report(pairs), min_pairs=1)
+        baseline, retrieved = result["baseline"], result["retrieved"]
+        self.assertEqual(
+            (baseline["valid_pr_count"], baseline["valid_pr_known"]), (1, 1))
+        self.assertEqual(
+            (retrieved["valid_pr_count"], retrieved["valid_pr_known"]), (0, 1))
+        self.assertEqual(
+            (baseline["verify_passed_count"], baseline["verify_passed_known"]),
+            (0, 1))
+        self.assertEqual(
+            (retrieved["verify_passed_count"], retrieved["verify_passed_known"]),
+            (1, 1))
+        self.assertEqual(baseline["merge_rate"], 1.0)
+        self.assertEqual(retrieved["merge_rate"], 0.0)
+
+    def test_output_json_and_markdown_are_deterministic(self) -> None:
+        pairs = good_pairs(3)
+        pairs.append(pair("p_dup", arm(attempts=1), arm(attempts=2)))
+        data = report(pairs)
+        write_report(self.root / "a" / "ab_batch_report.json", data)
+        write_report(self.root / "b" / "ab_batch_report.json", data)
+        first = ab_compare.compare([str(self.root)])
+        second = ab_compare.compare([str(self.root)])
+        # Порядок ключей и списков стабилен без sort_keys.
+        self.assertEqual(json.dumps(first, ensure_ascii=False),
+                         json.dumps(second, ensure_ascii=False))
+        self.assertEqual(ab_compare.format_md(first), ab_compare.format_md(second))
+        # Ровный finished_at разрешается детерминированно (позже встреченный
+        # отчёт в отсортированном обходе), а не порядком файловой системы.
+        self.assertEqual(first["comparable_pairs"], 4)
+        self.assertIn("p_dup", {d["pair"] for d in first["duplicates"]})
+
+    def test_bearer_token_redacted(self) -> None:
+        token = "abcDEF123456789"
+        data = report(good_pairs(1), status="failed",
+                      error=f"auth failed: Bearer {token}")
+        path = write_report(self.root / "ab_batch_report.json", data)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ab_compare.main([str(path), "--format", "json"])
+        out = buf.getvalue()
+        self.assertNotIn(token, out)
+        self.assertIn("***", out)
+
+    def test_no_socket_calls(self) -> None:
+        path = write_report(self.root / "ab_batch_report.json", report(good_pairs(1)))
+        guard = AssertionError("network call from ab_compare")
+        with mock.patch("socket.socket", side_effect=guard), \
+                mock.patch("socket.create_connection", side_effect=guard):
+            result = ab_compare.compare([str(path)])
+            ab_compare.format_md(result)
+            with redirect_stdout(io.StringIO()):
+                code = ab_compare.main([str(path)])
+        self.assertEqual(code, 0)
 
 
 if __name__ == "__main__":

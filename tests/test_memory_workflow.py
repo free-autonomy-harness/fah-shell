@@ -87,7 +87,8 @@ def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {
         k: v
         for k, v in os.environ.items()
-        if k not in ("NVIDIA_API_KEY", "GH_TOKEN", "GITHUB_TOKEN")
+        if not k.startswith(("NVIDIA_API_KEY", "SUBQ_API_KEY"))
+        and k not in ("GH_TOKEN", "GITHUB_TOKEN")
     }
     env.update(extra or {})
     return env
@@ -395,7 +396,11 @@ class MemoryFactsCliTest(unittest.TestCase):
             root = Path(tmp)
             artifact = write_artifact(root)
             draft = root / "draft.json"
-            env = {k: v for k, v in os.environ.items() if k != "NVIDIA_API_KEY"}
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("NVIDIA_API_KEY", "SUBQ_API_KEY"))
+            }
             with mock.patch.object(
                 extractor,
                 "post_json",

@@ -14,8 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.ab_quality import bool_or_none  # noqa: E402
 from scripts.ab_report import (  # noqa: E402
-    _bool_unknown,
     baseline_prompt_check,
     build_report,
     derive_mode,
@@ -204,6 +204,13 @@ class AbReportTest(unittest.TestCase):
         markdown = render_markdown(report)
         self.assertIn("| playbook | 1 |", markdown)
 
+    def test_empty_artifacts_dir_no_crash(self) -> None:
+        report = build_report(self.dir, None)
+        self.assertEqual(report["rows"], [])
+        self.assertEqual(report["by_pair"], {})
+        self.assertEqual(report["by_mode"]["baseline"]["runs"], 0)
+        self.assertIn("| режим |", render_markdown(report))
+
     def test_empty_memory_json_is_baseline_and_missing_run_skipped(self) -> None:
         make_run(self.dir, "run-1", status="success", memory=None)
         (self.dir / "run-2").mkdir()  # без meta.json — пропускается
@@ -322,17 +329,17 @@ class AbReportTest(unittest.TestCase):
         self.assertNotIn("| pair1 | baseline | pair1-baseline | — | unknown |", text)
         self.assertNotIn("| pair1 | baseline | pair1-baseline | — | нет |", text)
 
-    def test_bool_unknown_accepts_int_one_zero(self) -> None:
+    def test_bool_or_none_accepts_int_one_zero(self) -> None:
         """int 1/0 — известные булевы значения, а не «unknown»."""
-        self.assertIs(_bool_unknown(1), True)
-        self.assertIs(_bool_unknown(0), False)
-        self.assertIs(_bool_unknown(True), True)
-        self.assertIs(_bool_unknown(False), False)
-        self.assertIsNone(_bool_unknown(None))
-        self.assertIsNone(_bool_unknown(2))
-        self.assertIsNone(_bool_unknown(-1))
-        self.assertIsNone(_bool_unknown("1"))
-        self.assertIsNone(_bool_unknown("true"))
+        self.assertIs(bool_or_none(1), True)
+        self.assertIs(bool_or_none(0), False)
+        self.assertIs(bool_or_none(True), True)
+        self.assertIs(bool_or_none(False), False)
+        self.assertIsNone(bool_or_none(None))
+        self.assertIsNone(bool_or_none(2))
+        self.assertIsNone(bool_or_none(-1))
+        self.assertIsNone(bool_or_none("1"))
+        self.assertIsNone(bool_or_none("true"))
 
     def test_merge_and_revert_rate_with_int_flags(self) -> None:
         """int 1/0 в outcomes — известный исход, не разбавляется «unknown»."""
@@ -583,6 +590,94 @@ class AbPairGroupingTest(unittest.TestCase):
         self.assertIsNone(report["rows"][0]["merged"])
         self.assertEqual(report["rows"][1]["attempts"], 0)
         self.assertEqual(report["rows"][1]["wall_time_s"], 0.0)
+
+    def test_malformed_memory_payload_no_crash(self) -> None:
+        """memory.json с валидным JSON, но чужими типами не роняет отчёт."""
+        run_a = make_run(self.dir, "run-a", status="success", memory={})
+        (run_a / "memory.json").write_text(
+            json.dumps({"filtered": [1, 2], "lesson_ids": "abc"}), encoding="utf-8")
+        run_b = make_run(self.dir, "run-b", status="success", memory={})
+        (run_b / "memory.json").write_text(
+            json.dumps({"filtered": {"skipped": [1, 2]}}), encoding="utf-8")
+        run_c = make_run(self.dir, "run-c", status="success", memory={})
+        (run_c / "memory.json").write_text(
+            json.dumps({"filtered": {"skipped": {"bad": "x", "ok": 2}}}),
+            encoding="utf-8")
+        rows = {r["run"]: r for r in build_report(self.dir, None)["rows"]}
+        # Неверные типы = отсутствие данных, а не выдуманные счётчики.
+        self.assertEqual(rows["run-a"]["lessons_selected"], 0)
+        self.assertEqual(rows["run-a"]["lessons_skipped"], 0)
+        self.assertEqual(rows["run-b"]["lessons_skipped"], 0)
+        self.assertEqual(rows["run-c"]["lessons_skipped"], 2)
+
+    def test_main_exit_2_on_input_and_write_errors(self) -> None:
+        """CLI-ошибки входа/записи: exit 2 и stderr без traceback."""
+        missing = self.dir.parent / "nope"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--artifacts", str(missing)]), 2)
+        self.assertIn("error:", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+        bad_pairs = self.dir.parent / "pairs.json"
+        bad_pairs.write_text("[]", encoding="utf-8")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                main(["--artifacts", str(self.dir), "--pairs", str(bad_pairs)]), 2)
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+        blocker = self.dir.parent / "blocker"
+        blocker.write_text("not a directory", encoding="utf-8")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                main(["--artifacts", str(self.dir),
+                      "--report", str(blocker / "report.json")]), 2)
+        self.assertIn("error:", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_report_and_markdown_are_byte_stable(self) -> None:
+        """Повторный build даёт тот же порядок ключей JSON и тот же markdown."""
+        make_run(self.dir, "pair1-baseline", status="success", memory={},
+                 issue_body="body", seed=1)
+        make_run(self.dir, "pair1-retrieved", status="success",
+                 memory={"enabled": True}, issue_body="body", seed=1)
+        make_run(self.dir, "pair1-retrieved-retry", status="success",
+                 memory={"enabled": True}, issue_body="other", seed=2)
+        first = build_report(self.dir, None)
+        second = build_report(self.dir, None)
+        self.assertEqual(json.dumps(first, ensure_ascii=False),
+                         json.dumps(second, ensure_ascii=False))
+        self.assertEqual(render_markdown(first), render_markdown(second))
+
+    def test_prompt_text_not_in_report_only_hash(self) -> None:
+        """prompt.txt не попадает в отчёт: только sha256 для baseline-сверки."""
+        sentinel = "PROMPT-SENTINEL-must-not-leak-1234567890"
+        make_run(self.dir, "pair1-baseline", status="success", memory={},
+                 prompt=sentinel)
+        make_run(self.dir, "pair1-retrieved", status="success",
+                 memory={"enabled": True}, prompt=sentinel + " + memory")
+        report = build_report(self.dir, None)
+        blob = json.dumps(report, ensure_ascii=False) + render_markdown(report)
+        self.assertNotIn(sentinel, blob)
+
+    def test_no_socket_calls(self) -> None:
+        """build/render/CLI не открывают сетевых соединений."""
+        make_run(self.dir, "pair1-baseline", status="success", memory={},
+                 issue_body="body", prompt="P")
+        make_run(self.dir, "pair1-retrieved", status="success",
+                 memory={"enabled": True}, issue_body="body", prompt="P+m")
+        guard = AssertionError("network call from ab_report")
+        with mock.patch("socket.socket", side_effect=guard), \
+                mock.patch("socket.create_connection", side_effect=guard):
+            report = build_report(self.dir, None)
+            markdown = render_markdown(report)
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = main(["--artifacts", str(self.dir),
+                             "--markdown", str(self.dir.parent / "out.md")])
+        self.assertEqual(code, 0)
+        self.assertIn("Baseline-проверка", markdown)
 
     def test_strict_rejects_bad_pairs_and_outcomes(self) -> None:
         make_run(self.dir, "pair1-baseline", status="success", memory={})
