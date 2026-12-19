@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -130,9 +132,11 @@ class NIMStub:
     def __init__(self, content: str) -> None:
         self.content = content
         self.payloads: list[dict] = []
+        self.headers: list[dict] = []
 
     def __call__(self, url, payload, headers, timeout):
         self.payloads.append(payload)
+        self.headers.append(dict(headers))
         return {"choices": [{"message": {"content": self.content}}]}
 
 
@@ -727,6 +731,73 @@ class ExtractionFlowTest(unittest.TestCase):
                     quarantine_dir=root / "quarantine",
                     api_key="test-key",
                 )
+
+
+class MultiKeySelectionTest(unittest.TestCase):
+    """Q2/service выбор ключа: имена наружу, значения — никогда."""
+
+    def _run_main(self, env: dict[str, str]):
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp))
+            stub = NIMStub(json.dumps({"lessons": [valid_lesson()]}))
+            original = extractor.post_json
+            extractor.post_json = stub
+            stdout, stderr = io.StringIO(), io.StringIO()
+            try:
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        contextlib.redirect_stdout(stdout), \
+                        contextlib.redirect_stderr(stderr):
+                    code = extractor.main([
+                        "--artifact-dir", str(artifact),
+                        "--out", str(Path(tmp) / "draft.json"),
+                        "--model",
+                    ])
+            finally:
+                extractor.post_json = original
+        return code, stub, stdout.getvalue(), stderr.getvalue()
+
+    def test_single_legacy_key_keeps_previous_behavior(self) -> None:
+        code, stub, _, _ = self._run_main({"NVIDIA_API_KEY": "legacy-value"})
+        self.assertEqual(code, 0)
+        self.assertEqual(stub.headers[0]["Authorization"], "Bearer legacy-value")
+
+    def test_two_keys_prefer_q2_service_key(self) -> None:
+        code, stub, _, _ = self._run_main(
+            {"NVIDIA_API_KEY": "q1-value", "NVIDIA_API_KEY_2": "q2-value"}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(stub.headers[0]["Authorization"], "Bearer q2-value")
+
+    def test_selection_is_stable_for_same_run(self) -> None:
+        env = {"NVIDIA_API_KEY_2": "key-two", "NVIDIA_API_KEY_4": "key-four"}
+        first = self._run_main(env)[1].headers[0]["Authorization"]
+        second = self._run_main(env)[1].headers[0]["Authorization"]
+        self.assertEqual(first, second)
+        self.assertIn(first, {"Bearer key-two", "Bearer key-four"})
+
+    def test_garbage_key_names_are_ignored_fail_closed(self) -> None:
+        code, stub, _, stderr = self._run_main(
+            {
+                "NVIDIA_API_KEY_2X": "bad",
+                "NVIDIA_API_KEY_02": "bad",
+                "NVIDIA_API_KEY_": "bad",
+            }
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(stub.payloads, [])  # модель не вызывалась
+        self.assertIn("NVIDIA_API_KEY", stderr)
+        for value in ("bad",):
+            self.assertNotIn(value, stderr)
+
+    def test_key_values_never_leak_to_output(self) -> None:
+        values = {"q1": "secret-q1-value-xyz", "q2": "secret-q2-value-abc"}
+        code, _, stdout, stderr = self._run_main(
+            {"NVIDIA_API_KEY": values["q1"], "NVIDIA_API_KEY_2": values["q2"]}
+        )
+        self.assertEqual(code, 0)
+        for value in values.values():
+            self.assertNotIn(value, stdout)
+            self.assertNotIn(value, stderr)
 
 
 class NvidiaPayloadTest(unittest.TestCase):

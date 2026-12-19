@@ -16,8 +16,10 @@
 - каждый урок проверяется structured_memory.validate_lesson (strict=True);
   невалидный урок уходит в карантин и НЕ попадает в draft;
 - секреты и URL в тексте урока запрещены схемой (FORBIDDEN/STRICT_FORBIDDEN);
-- NVIDIA_API_KEY читается только в ветке `--model`; GH_TOKEN — только для
-  --run-id (скачивание артефакта) и только при необходимости.
+- ключ модели читается только в ветке `--model`: единый multi-key выбор
+  (Q2/service, scripts/key_select.py) отдаёт только ИМЯ секрета, значение
+  никогда не логируется; GH_TOKEN — только для --run-id (скачивание
+  артефакта) и только при необходимости.
 """
 from __future__ import annotations
 
@@ -38,6 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts import key_select  # noqa: E402  # единый multi-key выбор ключа
 from scripts import structured_memory  # noqa: E402  # единственный источник схемы урока
 from scripts.shell_support import (  # noqa: E402
     GitHub,
@@ -699,8 +702,22 @@ def extract_lesson(
     )
     try:
         prompt = build_prompt(facts)
+        effective_key = api_key
+        if not effective_key:
+            # Multi-key: очередь Q2/service; helper отдаёт только ИМЯ секрета,
+            # значение остаётся в окружении и никогда не логируется.
+            issue = facts.get("issue") if isinstance(facts.get("issue"), int) else 0
+            try:
+                key_name = key_select.select_key_name(
+                    "nvidia", key_select.QUEUE_SERVICE, discriminator=issue
+                )
+            except key_select.KeySelectionError as exc:
+                raise ExtractError(str(exc)) from exc
+            effective_key = os.environ.get(key_name, "")
+            if not effective_key:
+                raise ExtractError(f"selected key {key_name} is empty in the environment")
         answer = call_nvidia(
-            prompt, model=model, api_key=api_key, timeout=timeout
+            prompt, model=model, api_key=effective_key, timeout=timeout
         )
         raw_lessons = parse_lessons(answer)
         if len(raw_lessons) > MAX_LESSONS:
@@ -810,7 +827,8 @@ def main(argv: list[str] | None = None) -> int:
                 facts_out=args.facts_out,
             )
         else:
-            # opt-in: единственное место, где читается NVIDIA_API_KEY.
+            # opt-in: ключ модели выбирается внутри extract_lesson (multi-key,
+            # Q2/service) по ИМЕНИ секрета; значения не читаются здесь.
             report = extract_lesson(
                 run_id=run_id,
                 artifact_dir=args.artifact_dir,
@@ -819,7 +837,6 @@ def main(argv: list[str] | None = None) -> int:
                 quarantine_dir=args.quarantine,
                 facts_out=args.facts_out,
                 model=model,
-                api_key=os.environ.get("NVIDIA_API_KEY", ""),
                 timeout=args.timeout,
                 force=args.force,
             )
