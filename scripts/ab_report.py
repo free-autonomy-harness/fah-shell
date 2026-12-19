@@ -75,6 +75,9 @@ P-H2.1 (парная группировка): опциональный `--pairs 
 - `shadow`    — shadow=true, enabled=false (отчёт пишется, prompt не менялся;
   это также playbook+shadow, где правила намеренно не попали в prompt);
 - `baseline`  — все режимы выключены или memory.json отсутствует.
+
+CLI: exit 0 при успехе; exit 2 при ошибке входа или записи (сообщение в
+stderr, без traceback) — как у остальных CLI fah-shell.
 """
 from __future__ import annotations
 
@@ -94,9 +97,11 @@ from scripts.ab_quality import (  # noqa: E402
     COST_UNKNOWN,
     _entry_from_loaded,
     bool_from_sources,
+    bool_or_none,
     compute_valid_pr,
     first_present,
     int_from_sources,
+    int_or_none,
     list_from_sources,
     load_dry_run_entries,
     load_json_any,
@@ -146,20 +151,6 @@ def load_json(path: Path) -> dict[str, Any]:
     except (OSError, json.JSONDecodeError):
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def _bool_unknown(value: Any) -> bool | None:
-    """Явный bool или int 1/0, иначе None (отсутствие данных ≠ ложно).
-
-    outcomes/meta иногда хранят флаги как 1/0 (не JSON-bool) — такое не
-    должно считаться «unknown». Любое другое значение (строка "1", 2, …)
-    остаётся неизвестным, никогда не подменяется ложным True/False.
-    """
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int) and value in (0, 1):
-        return bool(value)
-    return None
 
 
 def strip_run_summary(body: str) -> str:
@@ -269,8 +260,10 @@ def group_pairs(
         else:
             entry[mode] = row
     for entry in by_pair.values():
+        # Только строки прогонов: служебные ключи записи пары (duplicates,
+        # body_mismatch, seed, ...) не должны попадать в сверку тел и seed.
         all_rows = [
-            r for r in entry.values() if isinstance(r, dict)
+            r for r in entry.values() if isinstance(r, dict) and "run" in r
         ] + [
             d
             for dups in (entry.get("duplicates") or {}).values()
@@ -364,8 +357,18 @@ def summarize_run(
         return None
     memory = load_json(run_dir / "memory.json")
     usage = aggregate(run_dir)
-    filtered = memory.get("filtered") or {}
-    skipped = filtered.get("skipped") or {}
+    # memory.json пишет fetch_issue, но битый/чужой файл не должен ронять
+    # отчёт: неверные типы считаются отсутствием данных (unknown), не 0-выводом.
+    filtered = memory.get("filtered")
+    skipped = filtered.get("skipped") if isinstance(filtered, dict) else None
+    lessons_skipped = 0
+    if isinstance(skipped, dict):
+        for value in skipped.values():
+            parsed = int_or_none(value)
+            if parsed is not None:
+                lessons_skipped += parsed
+    lesson_ids = memory.get("lesson_ids")
+    lessons_selected = len(lesson_ids) if isinstance(lesson_ids, list) else 0
     attempts = meta.get("attempts")
     if not isinstance(attempts, list):
         attempts = []
@@ -442,13 +445,13 @@ def summarize_run(
         "cost_usd": (
             usage["totals"]["estimated_cost_usd"] if usage["rows"] else COST_UNKNOWN
         ),
-        "lessons_selected": len(memory.get("lesson_ids") or []),
-        "lessons_skipped": sum(int(v) for v in skipped.values()),
+        "lessons_selected": lessons_selected,
+        "lessons_skipped": lessons_skipped,
         "playbook": bool(memory.get("playbook")),
         "playbook_sha256": str(memory.get("playbook_sha256") or ""),
         "issue_sha256": issue_body_sha256(meta),
-        "merged": _bool_unknown(oc.get("merged")),
-        "reverted": _bool_unknown(oc.get("reverted")),
+        "merged": bool_or_none(oc.get("merged")),
+        "reverted": bool_or_none(oc.get("reverted")),
         "pr_iterations": oc.get("iterations"),
         "memory_error": memory.get("error"),
         # Seed-пин прогона (аддитивно): первый валидный из источников/meta;
@@ -516,7 +519,7 @@ def build_report(
     def merged_rate(items: list[dict[str, Any]]) -> float | None:
         # Прежняя семантика: только явный outcomes.merged (int 1/0 — тоже
         # известный исход, как в строке отчёта).
-        known = [_bool_unknown(i.get("merged")) for i in items]
+        known = [bool_or_none(i.get("merged")) for i in items]
         known = [value for value in known if value is not None]
         if not known:
             return None
@@ -546,7 +549,7 @@ def build_report(
     def revert_rate(items: list[dict[str, Any]]) -> float | None:
         # Знаменатель — только прогоны с известным исходом: иначе неполный
         # outcomes.json занижает долю откатов (2 unknown + 1 revert = 33%).
-        known = [_bool_unknown(i.get("reverted")) for i in items]
+        known = [bool_or_none(i.get("reverted")) for i in items]
         known = [value for value in known if value is not None]
         if not known:
             return None
@@ -566,7 +569,7 @@ def build_report(
         known_cost_total = round(sum(known_costs), 4)
         merge_values: list[bool] = []
         for item in items:
-            merged = _bool_unknown(item.get("merged"))
+            merged = bool_or_none(item.get("merged"))
             if merged is not None:
                 merge_values.append(merged)
             elif str_or_none(item.get("merge_sha")):
@@ -837,12 +840,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.artifacts.is_dir():
         print(f"error: {redact_text(args.artifacts)} is not a directory",
               file=sys.stderr)
-        return 1
+        return 2
     try:
         report = build_report(args.artifacts, args.outcomes, args.pairs, strict=True)
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"error: {redact_text(exc)}", file=sys.stderr)
-        return 1
+        return 2
     try:
         if args.report:
             args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -855,7 +858,7 @@ def main(argv: list[str] | None = None) -> int:
             args.markdown.write_text(markdown, encoding="utf-8")
     except OSError as exc:
         print(f"error: cannot write report: {redact_text(exc)}", file=sys.stderr)
-        return 1
+        return 2
     print(markdown, end="")
     return 0
 
