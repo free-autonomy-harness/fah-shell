@@ -278,6 +278,9 @@ SYSTEM_PROMPT = """\
   "unknown";
 - target — ровно значение target из FACTS;
 - source_run — ровно "run-<id>" из FACTS; source_issue — номер issue из FACTS;
+- provenance — объект {"run": "run-<id>", "issue": <номер>} строго из FACTS:
+  run совпадает с source_run, issue — с source_issue (если issue в FACTS есть);
+  pr добавляй только если номер PR реально есть в FACTS;
 - created_at — ISO-8601 с таймзоной (например 2026-12-08T12:00:00+00:00);
 - ttl_days — целое > 0 (обычно 180);
 - outcomes — {"successes": 1, "failures": 0};
@@ -290,6 +293,7 @@ SYSTEM_PROMPT = """\
 {"id": "...", "target": "...", "task_type": "...", "language": "...",
  "symptom": "...", "cause": "...", "action": "...", "verify_evidence": "...",
  "evidence_contrast": "...", "source_run": "run-...", "source_issue": 0,
+ "provenance": {"run": "run-...", "issue": 0},
  "created_at": "...", "ttl_days": 180, "outcomes": {"successes": 1, "failures": 0}}
 """
 
@@ -305,6 +309,7 @@ LESSON_FIELDS = (
     "evidence_contrast",
     "source_run",
     "source_issue",
+    "provenance",
     "created_at",
     "ttl_days",
     "outcomes",
@@ -445,6 +450,14 @@ def _coerce_ints(raw: dict[str, Any]) -> dict[str, Any]:
             if isinstance(value, str) and value.strip().isdigit():
                 fixed[field] = int(value.strip())
         lesson["outcomes"] = fixed
+    provenance = lesson.get("provenance")
+    if isinstance(provenance, dict):
+        fixed_prov = dict(provenance)
+        for field in ("issue", "pr"):
+            value = fixed_prov.get(field)
+            if isinstance(value, str) and value.strip().isdigit():
+                fixed_prov[field] = int(value.strip())
+        lesson["provenance"] = fixed_prov
     return lesson
 
 
@@ -459,6 +472,12 @@ def validate_lesson(
     candidate = _coerce_ints(raw) if isinstance(raw, dict) else raw
     try:
         lesson = structured_memory.validate_lesson(candidate, strict=True)
+    except ValueError as exc:
+        return None, str(exc)
+    try:
+        # T123: структурный провенанс обязателен на publish-пути; в схеме он
+        # опционален, чтобы retrieval живого снапшота не ломался.
+        structured_memory.require_provenance(lesson)
     except ValueError as exc:
         return None, str(exc)
     if not str(lesson.get("evidence_contrast") or "").strip():
@@ -479,6 +498,12 @@ def validate_lesson(
                 return None, f"source_issue must be {issue}"
         except (TypeError, ValueError):
             return None, "source_issue must be an int"
+    provenance = lesson.get("provenance") or {}
+    if issue is not None and provenance.get("issue") is not None:
+        # Схема сверяет provenance.issue с source_issue, но source_issue мог
+        # отсутствовать: провенанс всё равно обязан указывать на issue прогона.
+        if int(provenance["issue"]) != int(issue):
+            return None, f"provenance.issue must be {issue}"
     if target and str(lesson.get("target") or "") != str(target):
         # Урок обязан относиться к тому же target, что и прогон: иначе модель
         # придумала контекст, которого в артефакте нет.
@@ -652,6 +677,29 @@ def collect_facts(
             temp_dir.cleanup()
 
 
+def _require_confirmed_outcome(facts: dict[str, Any]) -> None:
+    """T123: уроки извлекаются только из подтверждённого исхода.
+
+    Прогон уже обязан быть success (run conclusion / meta.status в
+    `_load_facts`); здесь добавляется verify: хотя бы одна проверка и все ok.
+    Невалидированный прогон уроков не даёт (fail-closed).
+    """
+    rows = [row for row in (facts.get("verify_evidence") or []) if isinstance(row, dict)]
+    if not rows:
+        raise ExtractError(
+            "no verify evidence in artifact: уроки извлекаются только из "
+            "прогона с подтверждённым verify ok"
+        )
+    failed = [row for row in rows if row.get("ok") is not True]
+    if failed:
+        names = ", ".join(
+            sorted({str(row.get("name") or "?") for row in failed})
+        )
+        raise ExtractError(
+            f"verify not ok ({names}): уроки извлекаются только из зелёного verify"
+        )
+
+
 def _load_existing_draft(path: Path) -> list[dict[str, Any]]:
     """Существующий draft для merge по id; битый файл — fail-closed.
 
@@ -701,6 +749,7 @@ def extract_lesson(
         work_repo=work_repo, facts_out=facts_out, github=github,
     )
     try:
+        _require_confirmed_outcome(facts)
         prompt = build_prompt(facts)
         effective_key = api_key
         if not effective_key:
@@ -725,8 +774,18 @@ def extract_lesson(
 
         issue = facts.get("issue") if isinstance(facts.get("issue"), int) else None
         target = str(facts.get("target") or "") or None
+        existing = [] if force else _load_existing_draft(out_path)
+        # T123: content-key-дедуп в дополнение к id. Существующий draft с тем
+        # же id новее не блокирует (merge по id: новое значение побеждает),
+        # но тот же урок под ДРУГИМ id повторно не добавляется.
+        existing_content = {
+            structured_memory.content_key(item): str(item.get("id")) for item in existing
+        }
         valid: list[dict[str, Any]] = []
         quarantined: list[str] = []
+        batch_ids: set[str] = set()
+        batch_content: set[str] = set()
+        duplicates = 0
         for raw in raw_lessons:
             lesson, error = validate_lesson(
                 raw, run_id=run_id, issue=issue, target=target
@@ -736,18 +795,30 @@ def extract_lesson(
                     quarantine_lesson(raw, error or "invalid lesson", quarantine_dir)
                 )
                 continue
+            key = structured_memory.content_key(lesson)
+            owner = existing_content.get(key)
+            if (
+                lesson["id"] in batch_ids
+                or key in batch_content
+                or (owner is not None and owner != lesson["id"])
+            ):
+                duplicates += 1
+                continue
+            batch_ids.add(lesson["id"])
+            batch_content.add(key)
             valid.append(lesson)
 
         # raw_lessons пуст — модель по промпту вернула {"lessons": []}
         # («недостаточно фактов»): валидный пустой draft, не ошибка.
-        # Ошибка — только когда уроки были, но все ушли в карантин.
-        if not valid and raw_lessons:
+        # Ошибка — только когда КАЖДЫЙ урок ушёл в карантин; дубли (уже есть
+        # в draft) и пустой результат — валидный no-op.
+        if not valid and raw_lessons and len(quarantined) == len(raw_lessons):
             raise ExtractError(
                 "no valid lesson after validation "
-                f"(quarantined: {len(quarantined)}) — draft.json не создан"
+                f"(quarantined: {len(quarantined)}, duplicates: {duplicates}) "
+                "— draft.json не создан"
             )
 
-        existing = [] if force else _load_existing_draft(out_path)
         merged: dict[str, dict[str, Any]] = {
             str(item.get("id")): item for item in existing
         }
@@ -763,6 +834,7 @@ def extract_lesson(
             "target": facts.get("target"),
             "issue": facts.get("issue"),
             "lesson_count": len(valid),
+            "duplicates": duplicates,
             "draft_lesson_count": len(draft_lessons),
             "lessons": [item["id"] for item in valid],
             "quarantined": quarantined,

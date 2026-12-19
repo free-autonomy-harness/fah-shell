@@ -48,6 +48,7 @@ def valid_lesson(**updates) -> dict:
         # P-H2.4: на publish-пути обязателен; в фикстуре по умолчанию задан.
         "evidence_contrast": "Без правила verify красный на run-1, с правилом — зелёный на merge SHA",
         "source_run": "run-1",
+        "provenance": {"run": "run-1", "issue": 1},
         "created_at": "2026-12-03T09:00:00Z",
         "ttl_days": 30,
         "outcomes": {"successes": 1},
@@ -113,6 +114,72 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(second["duplicates"], 1)
         self.assertEqual(second["version_after"], first["version_after"])
         self.assertFalse(second["quarantined"])
+
+    def test_missing_provenance_is_quarantined(self) -> None:
+        item = valid_lesson(id="no-prov")
+        item.pop("provenance")
+        self.draft.write_text(json.dumps({"lessons": [item]}), encoding="utf-8")
+        report = self.publish()
+        self.assertEqual(report["added"], [])
+        self.assertEqual(len(report["quarantined"]), 1)
+        payload = json.loads(
+            Path(report["quarantined"][0]).read_text(encoding="utf-8")
+        )
+        self.assertIn("provenance", payload["error"])
+        self.assertFalse(self.snapshot.exists())
+
+    def test_provenance_without_issue_or_pr_is_quarantined(self) -> None:
+        item = valid_lesson(id="run-only", provenance={"run": "run-1"})
+        self.draft.write_text(json.dumps({"lessons": [item]}), encoding="utf-8")
+        report = self.publish()
+        self.assertEqual(report["added"], [])
+        self.assertEqual(len(report["quarantined"]), 1)
+        payload = json.loads(
+            Path(report["quarantined"][0]).read_text(encoding="utf-8")
+        )
+        self.assertIn("issue or a PR", payload["error"])
+
+    def test_content_key_dedup_within_draft(self) -> None:
+        self.draft.write_text(
+            json.dumps(
+                {"lessons": [valid_lesson(id="first-id"), valid_lesson(id="second-id")]}
+            ),
+            encoding="utf-8",
+        )
+        report = self.publish()
+        self.assertEqual(report["added"], ["first-id"])
+        self.assertEqual(report["duplicates"], 1)
+        self.assertEqual(report["duplicates_by_content_key"], 1)
+        data = json.loads(self.snapshot.read_text(encoding="utf-8"))
+        self.assertEqual([item["id"] for item in data["lessons"]], ["first-id"])
+
+    def test_content_key_dedup_against_snapshot(self) -> None:
+        self.publish()
+        self.draft.write_text(
+            json.dumps({"lessons": [valid_lesson(id="same-content-new-id")]}),
+            encoding="utf-8",
+        )
+        report = self.publish()
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["duplicates_by_content_key"], 1)
+        data = json.loads(self.snapshot.read_text(encoding="utf-8"))
+        self.assertEqual([item["id"] for item in data["lessons"]], ["test-lesson"])
+
+    def test_legacy_snapshot_without_provenance_still_publishes(self) -> None:
+        legacy = valid_lesson(id="legacy")
+        legacy.pop("provenance")
+        self.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot.write_text(
+            json.dumps({"version": "old", "lessons": [legacy]}), encoding="utf-8"
+        )
+        self.draft.write_text(
+            json.dumps(
+                {"lessons": [valid_lesson(id="new-one", symptom="новый симптом")]}
+            ),
+            encoding="utf-8",
+        )
+        report = self.publish()
+        self.assertEqual(report["added"], ["new-one"])
 
     def test_quarantine_redacts_secrets(self) -> None:
         secret = "hunter2-supersecret-value-12345"
@@ -278,7 +345,8 @@ class PublishTest(unittest.TestCase):
                 {
                     "version": "filled",
                     "lessons": [
-                        valid_lesson(id=f"filler-{i:04d}") for i in range(1000)
+                        valid_lesson(id=f"filler-{i:04d}", symptom=f"filler symptom {i}")
+                        for i in range(1000)
                     ],
                 }
             ),
@@ -787,7 +855,9 @@ class SnapshotGcTest(MemoryHarness):
 
     def test_gc_cap_after_gc_allows_add(self) -> None:
         self.write_snapshot([days_ago(400, id=f"old-{i:04d}") for i in range(1000)])
-        report = self.publish([valid_lesson(id="fresh-id")])
+        report = self.publish(
+            [valid_lesson(id="fresh-id", symptom="уникальный симптом fresh")]
+        )
         self.assertEqual(report["added"], ["fresh-id"])
         self.assertEqual(len(report["gc"]["removed"]), 1000)
         self.assertEqual(
@@ -797,7 +867,7 @@ class SnapshotGcTest(MemoryHarness):
     def test_gc_cap_without_gc_raises(self) -> None:
         self.write_snapshot([days_ago(10, id=f"live-{i:04d}") for i in range(1000)])
         with self.assertRaisesRegex(HarnessError, "exceed 1000"):
-            self.publish([valid_lesson(id="fresh-id")])
+            self.publish([valid_lesson(id="fresh-id", symptom="уникальный симптом fresh")])
 
     def test_gc_no_valid_lessons_skips_whole_gc(self) -> None:
         self.write_snapshot([{"id": "broken-one", "x": 1}, {"id": "broken-two"}])
@@ -879,6 +949,12 @@ class SnapshotGcTest(MemoryHarness):
                 if value == "explode":
                     raise RuntimeError("boom")
                 return self.base.parse_created_at(value)
+
+            def content_key(self, lesson):
+                return self.base.content_key(lesson)
+
+            def require_provenance(self, lesson):
+                return self.base.require_provenance(lesson)
 
         self.write_snapshot(
             [valid_lesson(id="boom-id", created_at="explode", ttl_days=30)]

@@ -22,7 +22,17 @@ REQUIRED = {
 ALLOWED = REQUIRED | {
     "source_issue", "status", "supersedes", "ttl_days", "outcomes",
     "evidence_contrast",  # P-H2.4: опционально, обязательно только на publish-пути
+    "provenance",  # T123: структурный провенанс; опционально для retrieval
 }
+# T123: структурный провенанс урока. В ALLOWED, но НЕ в REQUIRED: живой
+# снапшот старых уроков без поля обязан грузиться и retriev'иться как раньше.
+PROVENANCE_ALLOWED = {"run", "issue", "pr"}
+# Поля, по которым уроки считаются одинаковыми по содержимому (дедуп в
+# дополнение к id). Метаданные прогона/времени/id сюда не входят.
+CONTENT_FIELDS = (
+    "target", "task_type", "language", "symptom", "cause", "action",
+    "verify_evidence",
+)
 TEXT_FIELDS = ("symptom", "cause", "action", "verify_evidence")
 OUTCOME_COUNTS = ("successes", "failures")
 OUTCOME_FLAGS = ("reverted", "negative")
@@ -78,6 +88,72 @@ def _strings(obj: Any) -> list[str]:
     return [str(obj)] if obj is not None else []
 
 
+def run_ref(value: Any) -> str:
+    """Нормализованная ссылка на прогон: `run-123` и `123` равны."""
+    text = str(value or "").strip()
+    return text[4:] if text.startswith("run-") else text
+
+
+def _provenance(value: Any, source_run: str, source_issue: Any) -> dict[str, Any]:
+    """Структурный провенанс: {run, issue?, pr?} с проверкой ссылок.
+
+    Форма проверяется при присутствии поля; обязательность на publish-пути
+    решает require_provenance(), а не схема (retrieval живого снапшота не
+    ломается).
+    """
+    if not isinstance(value, dict):
+        raise ValueError("provenance must be an object")
+    if set(value) - PROVENANCE_ALLOWED:
+        raise ValueError("invalid provenance schema")
+    run = _text(value.get("run"), "provenance.run", 200)
+    if run_ref(run) != run_ref(source_run):
+        raise ValueError("provenance.run must match source_run")
+    out: dict[str, Any] = {"run": run}
+    for field in ("issue", "pr"):
+        if field not in value:
+            continue
+        ref = value[field]
+        if not _is_int(ref) or ref <= 0:
+            raise ValueError(f"provenance.{field} must be positive int")
+        out[field] = ref
+    if "issue" in out and _is_int(source_issue) and out["issue"] != source_issue:
+        raise ValueError("provenance.issue must match source_issue")
+    return out
+
+
+def require_provenance(lesson: dict[str, Any]) -> None:
+    """Publish-путь: провенанс обязателен и должен вести к issue или PR.
+
+    Не входит в REQUIRED, чтобы retrieval старых уроков без поля работал;
+    вызывается из publish()/extract-валидации, где урок попадает в снапшот.
+    """
+    provenance = lesson.get("provenance")
+    if not isinstance(provenance, dict) or not provenance.get("run"):
+        raise ValueError(
+            "provenance is required on the publish path (run ref)"
+        )
+    if not (provenance.get("issue") or provenance.get("pr")):
+        raise ValueError(
+            "provenance must reference an issue or a PR on the publish path"
+        )
+
+
+def content_key(lesson: dict[str, Any]) -> str:
+    """Канонический ключ содержимого для дедупа в дополнение к id.
+
+    Текст нормализуется (пробелы схлопываются, регистр не важен): один и тот
+    же урок, переписанный моделью с другим id или форматированием, не должен
+    попасть в снапшот дважды. Метаданные прогона и id в ключ не входят.
+    """
+    payload = {}
+    for field in CONTENT_FIELDS:
+        value = lesson.get(field)
+        payload[field] = " ".join(str(value or "").split()).casefold()
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
 def validate_lesson(raw: dict[str, Any], strict: bool = False) -> dict[str, Any]:
     if not isinstance(raw, dict) or not REQUIRED <= set(raw) or set(raw) - ALLOWED:
         raise ValueError("invalid lesson schema")
@@ -105,6 +181,12 @@ def validate_lesson(raw: dict[str, Any], strict: bool = False) -> dict[str, Any]
     lesson["status"] = "published"
     if "source_issue" in lesson and not _is_int(lesson["source_issue"]):
         raise ValueError("source_issue must be int")
+    if "provenance" in lesson:
+        # T123: поле опциональное в схеме (живой снапшот без него грузится),
+        # но форма и согласованность ссылок проверяются, если оно есть.
+        lesson["provenance"] = _provenance(
+            raw["provenance"], lesson["source_run"], lesson.get("source_issue")
+        )
     if "ttl_days" in lesson and (
         not _is_int(lesson["ttl_days"]) or lesson["ttl_days"] <= 0
     ):
