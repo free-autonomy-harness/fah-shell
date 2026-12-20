@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -1154,7 +1155,18 @@ class SchemaParityTest(unittest.TestCase):
     """Bundled `structured_memory` обязан совпадать по схеме с целевым
     work-checkout: публикатор валидирует своей копией, retrieval в work —
     своей; расхождение = уроки, принятые здесь и отвергнутые там (или наоборот).
-    Без HARNESS_WORK_CHECKOUT тест пропускается, а не падает."""
+    Без HARNESS_WORK_CHECKOUT тест пропускается, а не падает.
+
+    Пин на fah-work адресуется КОНТЕНТОМ (WORK_PARITY_SHA256), а не head SHA:
+    checkout-ref в workflow — только locator, его бамп не меняет контракт и не
+    требует встречной правки в fah-work."""
+
+    # sha256 fah-work scripts/structured_memory.py на закреплённом контенте
+    # (fah-work#67 reviewed retrieval subset). Меняется только вместе с
+    # реальным изменением work-копии, не при бампе ref в workflow.
+    WORK_PARITY_SHA256 = (
+        "edd8dcb45159359b4fd348ffe6c29579202b16b9cc6a038e04971ac91868c3de"
+    )
 
     def _validate_outcome(self, validator, lesson: dict, *, strict: bool):
         try:
@@ -1167,9 +1179,18 @@ class SchemaParityTest(unittest.TestCase):
         if not checkout:
             self.skipTest("HARNESS_WORK_CHECKOUT is not set")
         work_scripts = Path(checkout) / "scripts"
+        work_copy = work_scripts / "structured_memory.py"
         self.assertTrue(
-            (work_scripts / "structured_memory.py").exists(),
+            work_copy.exists(),
             f"structured_memory.py missing in work checkout: {work_scripts}",
+        )
+        digest = hashlib.sha256(work_copy.read_bytes()).hexdigest()
+        self.assertEqual(
+            digest,
+            self.WORK_PARITY_SHA256,
+            "fah-work checkout content != pinned parity content; bump "
+            "WORK_PARITY_SHA256 together with the ref in "
+            ".github/workflows/test.yml (ref alone is only a locator)",
         )
         bundled = load_validator(WORK_SCRIPTS)
         work = load_validator(work_scripts)
