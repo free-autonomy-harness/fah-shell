@@ -260,6 +260,16 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
             names.index("Validate inputs"), names.index("Work write token")
         )
 
+    def test_validate_step_env_is_pinned(self) -> None:
+        """T50-нит: env шага Validate запинен (сырой input только здесь)."""
+        self.assertEqual(
+            self._step("Validate inputs")["env"],
+            {
+                "WORK_REPO": "${{ inputs.work_repo }}",
+                "REPO_OWNER": "${{ github.repository_owner }}",
+            },
+        )
+
     def test_validate_step_shell_accepts_and_rejects(self) -> None:
         """Динамическая проверка shell-валидации (ловит битые regex/allowlist)."""
         script_text = self._step("Validate inputs")["run"]
@@ -284,6 +294,13 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
             ({"WORK_REPO": "free-autonomy-harness/fah-work; echo x"}, 1),
             ({"WORK_REPO": "free-autonomy-harness/fah work"}, 1),
         ]
+        # Реальные inputs GitHub Actions строковые: динамические кейсы
+        # передают только строки (boolean/number сюда не попадают).
+        self.assertIsInstance(base["WORK_REPO"], str)
+        self.assertIsInstance(base["REPO_OWNER"], str)
+        for overrides, _ in cases:
+            for value in overrides.values():
+                self.assertIsInstance(value, str)
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "validate.sh"
             script.write_text(script_text, encoding="utf-8")
@@ -533,6 +550,71 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertIn("- GC удалено уроков: 0 (ids: нет данных)", body)
         self.assertIn("- Конфликты id: 0 (ids: нет данных)", body)
 
+    def test_open_pr_body_wrong_type_fields_are_explicit_no_data(self) -> None:
+        """T68 §5.9: неверные типы gc/removed/conflicts → «нет данных».
+
+        Для каждой формы: шаг не падает, нет traceback, счётчик не выдуман
+        (неверный список не превращается в «N (ids: ...)» через str()).
+        """
+        base = {
+            "added": ["lesson-1"],
+            "version_after": 2,
+            "quarantined": [],
+            "lessons_with_contrast": 1,
+        }
+        no_data = "0 (ids: нет данных)"
+        cases = [
+            ("gc null", {"gc": None}, no_data, no_data),
+            ("gc string", {"gc": "garbage"}, no_data, no_data),
+            ("gc list", {"gc": ["old-1"]}, no_data, no_data),
+            ("removed string", {"gc": {"removed": "old-1"}}, no_data, no_data),
+            ("removed dict", {"gc": {"removed": {"old-1": True}}}, no_data, no_data),
+            ("removed number", {"gc": {"removed": 5}}, no_data, no_data),
+            (
+                "removed non-string element",
+                {"gc": {"removed": ["old-1", {"x": 1}]}},
+                no_data,
+                no_data,
+            ),
+            ("removed null element", {"gc": {"removed": [None]}}, no_data, no_data),
+            ("conflicts dict", {"conflicts": {"dup-1": True}}, no_data, no_data),
+            ("conflicts string", {"conflicts": "dup-1"}, no_data, no_data),
+            ("conflicts number", {"conflicts": 5}, no_data, no_data),
+            (
+                "conflicts non-string element",
+                {"conflicts": ["dup-1", 2]},
+                no_data,
+                no_data,
+            ),
+            (
+                "valid gc, wrong conflicts",
+                {"gc": {"removed": ["old-1"]}, "conflicts": {"x": 1}},
+                "1 (ids: old-1)",
+                no_data,
+            ),
+            (
+                "wrong gc, valid conflicts",
+                {"gc": {"removed": 5}, "conflicts": ["dup-1"]},
+                no_data,
+                "1 (ids: dup-1)",
+            ),
+        ]
+        for label, extra, want_gc, want_conflicts in cases:
+            with self.subTest(label=label):
+                proc, body = self._run_open_pr_step(gh_rc=0, report={**base, **extra})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+                gc_lines = [
+                    line
+                    for line in body.splitlines()
+                    if line.startswith("- GC удалено уроков:")
+                ]
+                conflict_lines = [
+                    line for line in body.splitlines() if line.startswith("- Конфликты id:")
+                ]
+                self.assertEqual(gc_lines, [f"- GC удалено уроков: {want_gc}"])
+                self.assertEqual(conflict_lines, [f"- Конфликты id: {want_conflicts}"])
+
     def test_open_pr_body_empty_gc_and_conflicts_lists(self) -> None:
         report = {
             "added": ["lesson-1"],
@@ -549,9 +631,11 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
 
     def test_open_pr_step_fails_on_broken_report(self) -> None:
         """Битый report.json валит шаг: GC/conflicts без fallback (§6)."""
-        proc, body = self._run_open_pr_step(gh_rc=0, report_text="{not json")
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertEqual(body, "")
+        for broken in ("{not json", '{"added": ["lesson-1"]'):
+            with self.subTest(report=broken):
+                proc, body = self._run_open_pr_step(gh_rc=0, report_text=broken)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(body, "")
 
     def test_upload_contains_only_report_and_quarantine_retention_30(self) -> None:
         upload = self._step("Upload publish report and quarantine artifacts")
