@@ -1173,22 +1173,15 @@ class SchemaParityTest(unittest.TestCase):
     )
 
     def test_workflow_pin_matches_parity_contract(self) -> None:
-        import yaml
-
-        doc = yaml.safe_load(
-            (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        # Без PyYAML: parity-джоба в CI не ставит requirements.txt.
+        text = (ROOT / ".github" / "workflows" / "test.yml").read_text(
+            encoding="utf-8"
         )
-        steps = doc["jobs"]["parity"]["steps"]
-        checkout = next(
-            step for step in steps if step.get("name") == "Checkout pinned fah-work"
-        )
-        self.assertEqual(
-            checkout["with"]["repository"], "free-autonomy-harness/fah-work"
-        )
-        self.assertEqual(checkout["with"]["ref"], self.WORK_PARITY_REF)
-        self.assertEqual(checkout["with"]["fetch-depth"], 0)
-        names = [step.get("name") for step in steps]
-        self.assertIn("Parity pin must be on fah-work main", names)
+        self.assertIn("repository: free-autonomy-harness/fah-work", text)
+        self.assertIn(f"ref: {self.WORK_PARITY_REF}", text)
+        self.assertIn("fetch-depth: 0", text)
+        self.assertIn("Parity pin must be on fah-work main", text)
+        self.assertIn("git merge-base --is-ancestor HEAD origin/main", text)
 
     def _validate_outcome(self, validator, lesson: dict, *, strict: bool):
         try:
