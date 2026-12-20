@@ -505,7 +505,9 @@ def normalize_task_result(
 
     pr_iterations = _field_int(raw.get("pr_iterations"), "pr_iterations")
     attempts_present = raw.get("attempts") is not None
-    attempts = _field_int(raw.get("attempts"), "attempts") or 0
+    # Unknown остаётся None и не превращается в ложный 0: агрегаты (avg_attempts)
+    # пропускают None, а 0 считали бы реальной попыткой.
+    attempts = _field_int(raw.get("attempts"), "attempts")
     retry_count = _field_int(raw.get("retry_count"), "retry_count")
     if retry_count is None and pr_iterations is not None:
         retry_count = max(0, pr_iterations - 1)
@@ -789,8 +791,10 @@ class JobBenchLabRunner:
     Маппинг lab -> per-task (подробно в README): passed = rc==0 и
     status==success и graded>=1 и score==1.0; verify_passed — то же
     условие (в lab-отчёте нет отдельного verify-suite, есть только
-    judge-оценки); attempts=k из lab-отчёта (у smoke-run k=1), retry_count=k-1;
-    нет k в отчёте → attempts/retry_count unknown (None); patch/merge/pr_iterations остаются
+    judge-оценки); attempts=k из lab-отчёта (у smoke-run k=1),
+    retry_count=k-1 (при k=1 — прежняя семантика main: 0 для passed,
+    unknown для failed); нет k в отчёте → attempts/retry_count unknown
+    (None); patch/merge/pr_iterations остаются
     unknown (`None`) — их в lab-отчёте нет; wall_time_s проставляется
     только для однозадачного чанка (иначе это время всего чанка, а не
     задачи); log_ref — путь к sanitized `harness2-report.json`.
@@ -1069,6 +1073,14 @@ class JobBenchLabRunner:
         # исполняются с одним k, поэтому attempts берём из факта отчёта, а не
         # из константы 1. Нет k (или он разный у строк) → unknown (None).
         lab_k = _field_int(report.get("k"), f"{where}.k", minimum=1)
+        if lab_k is None:
+            retry_count = None
+        elif lab_k == 1:
+            # k=1 не меняет прежнюю семантику main: 0 для passed, unknown
+            # (None) для failed. k>1 уже даёт точное число повторов.
+            retry_count = 0 if passed else None
+        else:
+            retry_count = lab_k - 1
 
         errors: list[Any] = []
         if isinstance(row.get("errors"), list):
@@ -1099,7 +1111,7 @@ class JobBenchLabRunner:
             "verify_passed": passed,
             "attempts": lab_k,
             "pr_iterations": None,
-            "retry_count": max(0, lab_k - 1) if lab_k is not None else None,
+            "retry_count": retry_count,
             "retry_reason": retry_reason,
             "patch_ref": None,
             "patch_size": None,
@@ -1222,7 +1234,9 @@ def _mode_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "runs": len(rows),
         "merged_rate": _rate(sum(1 for r in merged_known if r.get("merged")), len(merged_known)),
         "revert_rate": _rate(sum(1 for r in reverted_known if r.get("reverted")), len(reverted_known)),
-        "avg_attempts": _avg([float(r.get("attempts") or 0) for r in rows]) if rows else None,
+        "avg_attempts": _avg(
+            [float(r["attempts"]) for r in rows if r.get("attempts") is not None]
+        ),
         "avg_wall_time_s": _avg([float(r.get("wall_time_s") or 0.0) for r in rows]) if rows else None,
         "total_cost_usd": round(sum(float(r.get("cost_usd") or 0.0) for r in rows), 4),
         "avg_lessons_selected": _avg([float(v) for v in lessons_known]),

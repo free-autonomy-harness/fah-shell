@@ -511,6 +511,19 @@ class ReportTest(unittest.TestCase):
         self.assertIsNone(report["by_mode"]["baseline"]["avg_patch_size"])
         self.assertIsNone(report["by_pair"][T1]["regression"])
 
+    def test_unknown_attempts_not_counted_as_zero_in_avg(self) -> None:
+        """Unknown attempts не занижают avg_attempts: None пропускается, не 0."""
+        report = build_benchmark_report(
+            self.subset,
+            [
+                {"task_id": T1, "mode": "baseline", "attempts": 2},
+                {"task_id": T2, "mode": "baseline"},  # attempts unknown
+            ],
+            tasks=self.subset.tasks[:2],
+        )
+        self.assertIsNone(report["rows"][1]["attempts"])
+        self.assertEqual(report["by_mode"]["baseline"]["avg_attempts"], 2.0)
+
     def test_pinning_mismatch_and_missing_mode_flagged(self) -> None:
         results = raw_results()
         results[1] = {**results[1], "model": "other/model", "seed": 7}
@@ -797,6 +810,25 @@ class JobBenchLabRunnerTest(unittest.TestCase):
         self.assertIsNone(raw["lab_k"])
         self.assertIsNone(raw["attempts"])
         self.assertIsNone(raw["retry_count"])
+        row = normalize_task_result(raw, self.subset, self.subset.tasks[0], "baseline")
+        self.assertIsNone(row["attempts"])
+        self.assertIsNone(row["retry_count"])
+
+    def test_k1_keeps_previous_retry_semantics(self) -> None:
+        """k=1 не меняет main-семантику: passed → 0, failed → unknown."""
+        passed_raw = self._runner().run_task(self.subset.tasks[0], "baseline", self.subset)
+        self.assertEqual(passed_raw["lab_k"], 1)
+        self.assertEqual(passed_raw["retry_count"], 0)
+        failed_raw = self._runner(scenario="lab_fail").run_task(
+            self.subset.tasks[0], "baseline", self.subset
+        )
+        self.assertEqual(failed_raw["lab_k"], 1)
+        self.assertIsNone(failed_raw["retry_count"])
+        # Нормализатор по-прежнему выводит retry_count из attempts=1
+        # (поведение main), поэтому в строке среза будет 0/False.
+        row = normalize_task_result(failed_raw, self.subset, self.subset.tasks[0], "baseline")
+        self.assertEqual(row["retry_count"], 0)
+        self.assertIs(row["retried"], False)
 
     def test_invalid_lab_k_is_fail_closed(self) -> None:
         """k < 1 в отчёте — ошибка, а не тихая подмена единицей."""
