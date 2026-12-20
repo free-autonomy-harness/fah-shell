@@ -707,6 +707,67 @@ class PublishConflictTest(MemoryHarness):
         self.assertEqual(report["added"], ["fresh-new"])
         self.assertEqual(report["duplicates_by_content_key"], 0)
 
+    def test_eligible_selection_error_falls_back_to_whole_snapshot(self) -> None:
+        # N1 (T123 F1): сбой eligible_lessons(now) не ослабляет дедуп и не
+        # теряет свежий урок. Fallback = весь снапшот: дубли по content-key
+        # (включая неэлигибельный урок) не публикуются, новый урок
+        # добавляется, GC ничего не удаляет (gc_error keep-all).
+        self.write_snapshot(
+            [
+                days_ago(10, id="live-owner", symptom="живой симптом"),
+                days_ago(
+                    400,
+                    id="blocked-old",
+                    symptom="заблокированный симптом",
+                    ttl_days=1000,
+                    outcomes={"successes": 0},
+                ),
+            ]
+        )
+
+        class RaisingEligible:
+            """eligible_lessons падает: publish обязан уйти в fallback."""
+
+            def __init__(self, base) -> None:
+                self.base = base
+
+            def __getattr__(self, name):
+                return getattr(self.base, name)
+
+            def eligible_lessons(self, lessons, *, now=None, report=None):
+                raise RuntimeError("eligible boom")
+
+        stderr = io.StringIO()
+        with mock.patch(
+            "scripts.publish_lessons.load_validator",
+            return_value=RaisingEligible(MEMORY),
+        ):
+            with contextlib.redirect_stderr(stderr):
+                report = self.publish(
+                    [
+                        valid_lesson(id="dup-live", symptom="живой симптом"),
+                        valid_lesson(
+                            id="dup-blocked", symptom="заблокированный симптом"
+                        ),
+                        valid_lesson(id="fresh-new", symptom="совсем новый симптом"),
+                    ]
+                )
+        self.assertIn("RuntimeError", stderr.getvalue())
+        # Дедуп консервативен: оба дубля отсечены по content-key.
+        self.assertEqual(report["duplicates_by_content_key"], 2)
+        # Свежий урок с новым содержимым не потерян.
+        self.assertEqual(report["added"], ["fresh-new"])
+        # GC при сбое отбора ничего не удаляет.
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(
+            sorted(report["gc"]["kept_by_reason"]["gc_error"]),
+            ["blocked-old", "live-owner"],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]],
+            ["live-owner", "blocked-old", "fresh-new"],
+        )
+
 
 class SnapshotGcTest(MemoryHarness):
     """F6: GC снапшота с retention, keep-правилами и fixpoint (§5)."""
