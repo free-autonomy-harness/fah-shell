@@ -676,6 +676,37 @@ class PublishConflictTest(MemoryHarness):
         self.assertEqual(report["conflicts"], ["gc-id"])
         self.assertEqual(self.read_snapshot()["lessons"], [])
 
+    def test_stale_snapshot_content_does_not_block_fresh_lesson(self) -> None:
+        # F1 (T123): content_owner не строится по GC-обречённым урокам.
+        # Иначе свежий урок теряется как дубль, а старый удаляется GC.
+        self.write_snapshot([days_ago(400, id="stale-old")])
+        report = self.publish([valid_lesson(id="fresh-new")])
+        self.assertEqual(report["gc"]["removed"], ["stale-old"])
+        self.assertEqual(report["added"], ["fresh-new"])
+        self.assertEqual(report["duplicates_by_content_key"], 0)
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]],
+            ["fresh-new"],
+        )
+
+    def test_ineligible_snapshot_content_does_not_block_fresh_lesson(self) -> None:
+        # outcome-blocked урок остаётся в снапшоте (GC keep), но не eligible:
+        # он не должен съедать свежий урок с тем же содержимым.
+        self.write_snapshot(
+            [
+                days_ago(
+                    400,
+                    id="blocked-old",
+                    ttl_days=1000,
+                    outcomes={"successes": 0},
+                )
+            ]
+        )
+        report = self.publish([valid_lesson(id="fresh-new")])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(report["added"], ["fresh-new"])
+        self.assertEqual(report["duplicates_by_content_key"], 0)
+
 
 class SnapshotGcTest(MemoryHarness):
     """F6: GC снапшота с retention, keep-правилами и fixpoint (§5)."""

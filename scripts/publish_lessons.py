@@ -522,6 +522,8 @@ def classify_draft(
     draft: list[dict[str, Any]],
     snapshot_lessons: list[Any],
     memory: Any,
+    *,
+    content_owner_lessons: list[Any] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     int,
@@ -542,6 +544,10 @@ def classify_draft(
 
     Сравнение с снапшотом идёт по сырым id (`lesson_id`, включая битые
     записи): второй id не создаётся даже при невалидном legacy-уроке.
+    `content_owner_lessons` ограничивает пул владельцев content-key
+    (по умолчанию весь снапшот): publish передаёт сюда только уроки,
+    которые останутся доступными после GC, чтобы неэлигибельный урок
+    не съедал свежий дубль.
     """
     content_key = getattr(memory, "content_key", None)
     require_provenance = getattr(memory, "require_provenance", None)
@@ -571,9 +577,12 @@ def classify_draft(
         accepted.append(lesson)
 
     # T123: content-key уже занятых уроков (снапшот). Тот же урок под другим
-    # id не публикуется повторно; битые legacy-записи пропускаются.
+    # id не публикуется повторно; битые legacy-записи пропускаются. Пул
+    # владельцев ограничен content_owner_lessons (publish: живые после GC).
     content_owner: dict[str, str] = {}
-    for item in snapshot_lessons:
+    for item in (
+        snapshot_lessons if content_owner_lessons is None else content_owner_lessons
+    ):
         try:
             existing_lesson = memory.validate_lesson(item, strict=False)
         except ValueError:
@@ -653,8 +662,22 @@ def publish(
 
     # F5 сравнивает с ИСХОДНЫМ снапшотом: draft с id, который GC удалит в этом
     # же прогоне, не воскрешает его (duplicate или conflict, но не add).
+    # F1 (T123): content-key владелец — только урок, доступный после прогона.
+    # GC защищает все eligible-id (final_eligible), поэтому eligible-отбор =
+    # «переживёт GC»; expired/superseded/outcome-blocked урок не должен съедать
+    # свежий дубль. Сбой отбора не ослабляет дедуп: fallback — весь снапшот.
+    try:
+        content_owner_lessons = memory.eligible_lessons(
+            snapshot["lessons"], now=now
+        )
+    except Exception:  # noqa: BLE001 - дедуп остаётся консервативным
+        traceback.print_exc()
+        content_owner_lessons = snapshot["lessons"]
     valid, duplicate, conflicts, conflict_kinds, bad, content_duplicate = classify_draft(
-        draft, snapshot["lessons"], memory
+        draft,
+        snapshot["lessons"],
+        memory,
+        content_owner_lessons=content_owner_lessons,
     )
     quarantined = quarantine(bad, quarantine_dir)
 
