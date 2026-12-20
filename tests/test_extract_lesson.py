@@ -863,6 +863,34 @@ class MultiKeySelectionTest(unittest.TestCase):
 class ContentKeyDedupTest(unittest.TestCase):
     """T123: дедуп по каноническому content-key в дополнение к id."""
 
+    def _run_batch(
+        self,
+        root: Path,
+        lessons: list[dict],
+        existing: list[dict] | None = None,
+    ) -> tuple[dict, list[dict]]:
+        artifact = write_artifact(root)
+        draft = root / "draft.json"
+        if existing is not None:
+            draft.write_text(
+                json.dumps({"lessons": existing}), encoding="utf-8"
+            )
+        stub = NIMStub(json.dumps({"lessons": lessons}))
+        original = extractor.post_json
+        extractor.post_json = stub
+        try:
+            report = extractor.extract_lesson(
+                run_id=RUN_ID,
+                artifact_dir=artifact,
+                out_path=draft,
+                quarantine_dir=root / "quarantine",
+                api_key="test-key",
+            )
+        finally:
+            extractor.post_json = original
+        data = json.loads(draft.read_text(encoding="utf-8"))
+        return report, data["lessons"]
+
     def test_content_duplicate_lessons_collapse_to_one(self) -> None:
         first = valid_lesson(id="first-copy")
         second = valid_lesson(id="second-copy")  # то же содержимое, другой id
@@ -941,6 +969,83 @@ class ContentKeyDedupTest(unittest.TestCase):
             self.assertEqual(len(data["lessons"]), 1)
             self.assertEqual(data["lessons"][0]["action"], "новое действие")
             self.assertEqual(report["duplicates"], 0)
+
+    def test_same_id_update_frees_old_content_key_for_another_new_lesson(self) -> None:
+        # Обновление id меняет содержимое: старый content-key больше не занят,
+        # поэтому другой новый урок с этим содержимым не отбрасывается как дубль.
+        with tempfile.TemporaryDirectory() as tmp:
+            report, lessons = self._run_batch(
+                Path(tmp),
+                # Новый урок со СТАРЫМ содержимым идёт первым: пересчёт
+                # владельцев не зависит от порядка в пакете.
+                [
+                    valid_lesson(id="old-content", action="старое действие"),
+                    valid_lesson(id="pages-source-only-deploy", action="новое действие"),
+                ],
+                existing=[valid_lesson(action="старое действие")],
+            )
+            by_id = {item["id"]: item for item in lessons}
+            self.assertEqual(
+                set(by_id), {"pages-source-only-deploy", "old-content"}
+            )
+            self.assertEqual(by_id["pages-source-only-deploy"]["action"], "новое действие")
+            self.assertEqual(by_id["old-content"]["action"], "старое действие")
+            self.assertEqual(report["lesson_count"], 2)
+            self.assertEqual(report["duplicates"], 0)
+
+    def test_same_id_identical_content_in_batch_collapses_to_last(self) -> None:
+        # Один id с одинаковым содержимым: явная политика «последний вариант»,
+        # остальные считаются дублями (publish их тоже считает дублями).
+        with tempfile.TemporaryDirectory() as tmp:
+            report, lessons = self._run_batch(
+                Path(tmp),
+                [
+                    valid_lesson(
+                        id="twin-id", created_at="2026-12-08T10:00:00+00:00"
+                    ),
+                    valid_lesson(
+                        id="twin-id", created_at="2026-12-09T10:00:00+00:00"
+                    ),
+                ],
+            )
+            self.assertEqual(len(lessons), 1)
+            self.assertEqual(lessons[0]["created_at"], "2026-12-09T10:00:00+00:00")
+            self.assertEqual(report["lesson_count"], 1)
+            self.assertEqual(report["duplicates"], 1)
+            self.assertEqual(report["conflicts"], [])
+
+    def test_same_id_different_content_in_batch_is_conflict_not_first_wins(self) -> None:
+        # Один id с РАЗНЫМ содержимым: publish считает это конфликтом. Extract
+        # не выбирает молча первый/последний вариант: урок не обновляется,
+        # id попадает в report["conflicts"].
+        with tempfile.TemporaryDirectory() as tmp:
+            report, lessons = self._run_batch(
+                Path(tmp),
+                [
+                    valid_lesson(id="twin-id", action="первый вариант"),
+                    valid_lesson(id="twin-id", action="второй вариант"),
+                ],
+                existing=[valid_lesson(id="twin-id", action="старое действие")],
+            )
+            self.assertEqual(len(lessons), 1)
+            self.assertEqual(lessons[0]["action"], "старое действие")
+            self.assertEqual(report["lesson_count"], 0)
+            self.assertEqual(report["conflicts"], ["twin-id"])
+
+    def test_same_id_conflict_keeps_unrelated_existing_lesson(self) -> None:
+        # Конфликт одного id не должен затрагивать остальной draft.
+        with tempfile.TemporaryDirectory() as tmp:
+            report, lessons = self._run_batch(
+                Path(tmp),
+                [
+                    valid_lesson(id="twin-id", action="первый вариант"),
+                    valid_lesson(id="twin-id", action="второй вариант"),
+                ],
+                existing=[valid_lesson(id="fresh-id", action="свежий урок")],
+            )
+            self.assertEqual([item["id"] for item in lessons], ["fresh-id"])
+            self.assertEqual(report["conflicts"], ["twin-id"])
+            self.assertEqual(report["lesson_count"], 0)
 
 
 class OutcomeConfirmationTest(unittest.TestCase):

@@ -49,6 +49,7 @@ def valid_lesson(**updates) -> dict:
         # P-H2.4: на publish-пути обязателен; в фикстуре по умолчанию задан.
         "evidence_contrast": "Без правила verify красный на run-1, с правилом — зелёный на merge SHA",
         "source_run": "run-1",
+        "source_issue": 1,
         "provenance": {"run": "run-1", "issue": 1},
         "created_at": "2026-12-03T09:00:00Z",
         "ttl_days": 30,
@@ -1158,15 +1159,36 @@ class SchemaParityTest(unittest.TestCase):
     Без HARNESS_WORK_CHECKOUT тест пропускается, а не падает.
 
     Пин на fah-work адресуется КОНТЕНТОМ (WORK_PARITY_SHA256), а не head SHA:
-    checkout-ref в workflow — только locator, его бамп не меняет контракт и не
-    требует встречной правки в fah-work."""
+    ref в workflow — exact commit из fah-work main (замерженный канон), а не
+    head открытого PR; отдельный CI-шаг проверяет, что он предок origin/main."""
 
-    # sha256 fah-work scripts/structured_memory.py на закреплённом контенте
-    # (fah-work#67 reviewed retrieval subset). Меняется только вместе с
-    # реальным изменением work-копии, не при бампе ref в workflow.
+    # Текущий пин: fah-work main 4cc1a89. WORK_PARITY_REF должен совпадать с
+    # ref в .github/workflows/test.yml (это проверяет
+    # test_workflow_pin_matches_parity_contract).
+    WORK_PARITY_REF = "4cc1a89de8ffd9dc5d8daa7ac2e6240506a81261"
+    # sha256 fah-work scripts/structured_memory.py на этом коммите. Меняется
+    # только вместе с реальным изменением work-копии, не при бампе ref.
     WORK_PARITY_SHA256 = (
-        "edd8dcb45159359b4fd348ffe6c29579202b16b9cc6a038e04971ac91868c3de"
+        "4c5ce8b83a153924a554dca0741a64987c04164b194c931d0d4302e40976633a"
     )
+
+    def test_workflow_pin_matches_parity_contract(self) -> None:
+        import yaml
+
+        doc = yaml.safe_load(
+            (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        )
+        steps = doc["jobs"]["parity"]["steps"]
+        checkout = next(
+            step for step in steps if step.get("name") == "Checkout pinned fah-work"
+        )
+        self.assertEqual(
+            checkout["with"]["repository"], "free-autonomy-harness/fah-work"
+        )
+        self.assertEqual(checkout["with"]["ref"], self.WORK_PARITY_REF)
+        self.assertEqual(checkout["with"]["fetch-depth"], 0)
+        names = [step.get("name") for step in steps]
+        self.assertIn("Parity pin must be on fah-work main", names)
 
     def _validate_outcome(self, validator, lesson: dict, *, strict: bool):
         try:
