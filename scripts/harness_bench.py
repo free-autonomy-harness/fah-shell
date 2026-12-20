@@ -9,7 +9,9 @@
   последовательно через инжектируемый runner-callable `runner(task, leg)`;
   параллельных пар нет (обычный цикл, без потоков/процессов);
 - per-task строка отчёта собирает pass/fail, patch diff (текст + размер +
-  sha256), verify-исход, attempts, seed/base SHA/model;
+  sha256), verify-исход, attempts, seed/base SHA/model, а также retry-
+  (`pr_iterations`/`retry_count`/`retried`/`retry_reason`) и merge-поля
+  (`merged`/`merge_sha`/`valid_pr`/`reverted`) — неизвестное остаётся `None`;
 - агрегаты детерминированы: тот же манифест + те же ответы runner дают
   побайтно тот же `bench_report.json` (в отчёте нет времени и случайных id,
   строки идут в порядке манифеста, JSON пишется с sorted keys);
@@ -51,6 +53,7 @@ REPORT_MARKDOWN = "bench_report.md"
 
 _MANIFEST_KEYS = {"schema", "name", "tasks"}
 _TASK_KEYS = {"id", "issue_body", "base_sha", "model_pin", "seed"}
+_FIXTURES_KEYS = {"schema", "results"}
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _STATUS_PASS = {"passed", "pass", "success", "succeeded", "ok"}
 _STATUS_FAIL = {"failed", "fail", "failure"}
@@ -254,6 +257,8 @@ def load_manifest(path: str | Path) -> BenchManifest:
         raise BenchError(f"manifest: файл не найден: {path}") from exc
     except json.JSONDecodeError as exc:
         raise BenchError(f"manifest: не читается JSON ({path}): {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise BenchError(f"manifest: не читается UTF-8 текст ({path}): {exc}") from exc
     except OSError as exc:
         raise BenchError(f"manifest: не читается файл ({path}): {exc}") from exc
     return parse_manifest(raw)
@@ -274,6 +279,13 @@ class TaskResult:
     base_sha: str
     model: str
     patch: str | None
+    pr_iterations: int | None = None
+    retry_count: int | None = None
+    retry_reason: str | None = None
+    merged: bool | None = None
+    merge_sha: str | None = None
+    valid_pr: bool | None = None
+    reverted: bool | None = None
 
     @property
     def patch_size(self) -> int | None:
@@ -284,6 +296,10 @@ class TaskResult:
         if self.patch is None:
             return None
         return hashlib.sha256(self.patch.encode("utf-8")).hexdigest()
+
+    @property
+    def retried(self) -> bool | None:
+        return None if self.retry_count is None else self.retry_count > 0
 
     def pin_ok(self, task: BenchTask) -> bool:
         return (self.seed, self.base_sha, self.model) == (
@@ -306,6 +322,14 @@ class TaskResult:
             "patch": self.patch,
             "patch_size": self.patch_size,
             "patch_sha256": self.patch_sha256,
+            "pr_iterations": self.pr_iterations,
+            "retry_count": self.retry_count,
+            "retried": self.retried,
+            "retry_reason": self.retry_reason,
+            "merged": self.merged,
+            "merge_sha": self.merge_sha,
+            "valid_pr": self.valid_pr,
+            "reverted": self.reverted,
             "pin_ok": self.pin_ok(task),
         }
 
@@ -348,6 +372,16 @@ def normalize_result(raw: Mapping[str, Any], task: BenchTask, leg: str) -> TaskR
     base_sha = _canonical_sha(_field_str(raw.get("base_sha"), f"{where}.base_sha")) or task.base_sha
     model = _field_str(raw.get("model"), f"{where}.model") or task.model_pin
 
+    # retry: явный retry_count важнее производных; pr_iterations и attempts
+    # дают его только когда явного нет (та же семантика, что ab_benchmark).
+    pr_iterations = _field_int(raw.get("pr_iterations"), f"{where}.pr_iterations", minimum=0)
+    attempts = _field_int(raw.get("attempts"), f"{where}.attempts", minimum=0)
+    retry_count = _field_int(raw.get("retry_count"), f"{where}.retry_count", minimum=0)
+    if retry_count is None and pr_iterations is not None:
+        retry_count = max(0, pr_iterations - 1)
+    if retry_count is None and attempts is not None:
+        retry_count = max(0, attempts - 1)
+
     patch_raw = raw.get("patch")
     if patch_raw is None:
         patch = None
@@ -364,11 +398,18 @@ def normalize_result(raw: Mapping[str, Any], task: BenchTask, leg: str) -> TaskR
         passed=passed,
         status=status,
         verify_passed=_field_bool(raw.get("verify_passed"), f"{where}.verify_passed"),
-        attempts=_field_int(raw.get("attempts"), f"{where}.attempts", minimum=0),
+        attempts=attempts,
         seed=seed,
         base_sha=base_sha,
         model=model,
         patch=patch,
+        pr_iterations=pr_iterations,
+        retry_count=retry_count,
+        retry_reason=_field_str(raw.get("retry_reason"), f"{where}.retry_reason"),
+        merged=_field_bool(raw.get("merged"), f"{where}.merged"),
+        merge_sha=_field_str(raw.get("merge_sha"), f"{where}.merge_sha"),
+        valid_pr=_field_bool(raw.get("valid_pr"), f"{where}.valid_pr"),
+        reverted=_field_bool(raw.get("reverted"), f"{where}.reverted"),
     )
 
 
@@ -378,6 +419,9 @@ def _leg_metrics(rows: list[TaskResult]) -> dict[str, Any]:
     verify_known = [row for row in rows if row.verify_passed is not None]
     attempts = [row.attempts for row in rows if row.attempts is not None]
     patches = [row.patch_size for row in rows if row.patch_size is not None]
+    merged_known = [row for row in rows if row.merged is not None]
+    retry_known = [row for row in rows if row.retried is not None]
+    retry_counts = [row.retry_count for row in rows if row.retry_count is not None]
     return {
         "runs": len(rows),
         "passed_count": sum(1 for row in rows if row.passed is True),
@@ -392,6 +436,12 @@ def _leg_metrics(rows: list[TaskResult]) -> dict[str, Any]:
         "attempts_total": sum(attempts) if attempts else None,
         "attempts_avg": _avg([float(value) for value in attempts]),
         "patch_total_size": sum(patches) if patches else None,
+        "retry_rate": _rate(sum(1 for row in retry_known if row.retried), len(retry_known)),
+        "avg_retry_count": _avg([float(value) for value in retry_counts]),
+        "merged_count": sum(1 for row in merged_known if row.merged is True),
+        "merged_rate": _rate(
+            sum(1 for row in merged_known if row.merged is True), len(merged_known)
+        ),
     }
 
 
@@ -555,10 +605,14 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         f"- порядок задач: {', '.join(f'`{task}`' for task in manifest.get('task_ids') or [])}",
         "",
         "| нога | прогонов | pass | fail | unknown | pass rate | verify rate | "
-        "attempts avg | patch size |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "retry rate | merged rate | attempts avg | patch size |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for leg, agg in (report.get("by_leg") or {}).items():
+    by_leg = report.get("by_leg") or {}
+    for leg in LEGS:
+        agg = by_leg.get(leg)
+        if not agg:
+            continue
         lines.append(
             f"| {leg} | {agg.get('runs')} "
             f"| {agg.get('passed_count')} "
@@ -566,6 +620,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"| {agg.get('unknown_count')} "
             f"| {_fmt_rate(agg.get('pass_rate'))} "
             f"| {_fmt_rate(agg.get('verify_rate'))} "
+            f"| {_fmt_rate(agg.get('retry_rate'))} "
+            f"| {_fmt_rate(agg.get('merged_rate'))} "
             f"| {_fmt_num(agg.get('attempts_avg'))} "
             f"| {_fmt_num(agg.get('patch_total_size'))} |"
         )
@@ -586,8 +642,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         f"- pinning_ok: {_fmt_bool(comparison.get('pinning_ok'))}, "
         f"comparable: {_fmt_bool(comparison.get('comparable'))}",
         "",
-        "| задача | нога | passed | verify | attempts | seed | base SHA | patch |",
-        "|---|---|---|---|---|---|---|---|",
+        "| задача | нога | passed | verify | merged | retry | attempts | seed | base SHA | patch |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in report.get("rows") or []:
         patch_cell = (
@@ -599,6 +655,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"| {row.get('task_id')} | {row.get('leg')} "
             f"| {_fmt_bool(row.get('passed'))} "
             f"| {_fmt_bool(row.get('verify_passed'))} "
+            f"| {_fmt_bool(row.get('merged'))} "
+            f"| {_fmt_num(row.get('retry_count'))} "
             f"| {_fmt_num(row.get('attempts'))} "
             f"| {row.get('seed')} "
             f"| {str(row.get('base_sha') or '')[:12]} "
@@ -649,10 +707,15 @@ def load_fixtures(path: str | Path) -> list[dict[str, Any]]:
         raise BenchError(f"fixtures: файл не найден: {path}") from exc
     except json.JSONDecodeError as exc:
         raise BenchError(f"fixtures: не читается JSON ({path}): {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise BenchError(f"fixtures: не читается UTF-8 текст ({path}): {exc}") from exc
     except OSError as exc:
         raise BenchError(f"fixtures: не читается файл ({path}): {exc}") from exc
     if not isinstance(raw, dict):
         raise BenchError("fixtures: ожидается JSON-объект {schema, results}")
+    unknown = set(raw) - _FIXTURES_KEYS
+    if unknown:
+        raise BenchError(f"fixtures: неизвестные поля {sorted(unknown)}")
     schema = raw.get("schema")
     if schema is not None and schema != SCHEMA_FIXTURES:
         raise BenchError(f"fixtures.schema: ожидается {SCHEMA_FIXTURES!r}, получено {schema!r}")

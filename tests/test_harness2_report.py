@@ -365,6 +365,23 @@ class Harness2ReportTest(unittest.TestCase):
         self.assertNotIn(SECRET, json.dumps(rep))
         self.assertIn("***", rendered)
 
+    def test_multi_key_aliases_are_redacted_without_hardcoded_count(self):
+        """Multi-key: секреты под всеми алиасами ключей скрыты, число не задано."""
+        values = {
+            "NVIDIA_API_KEY": "nvapi-fake-base-0001",
+            "NVIDIA_API_KEY_2": "nvapi-fake-second-0002",
+            "NVIDIA_API_KEY_17": "nvapi-fake-many-0017",
+            "SUBQ_API_KEY": "subq-fake-first-0001",
+            "SUBQ_API_KEY_2": "subq-fake-second-0002",
+            "SUBQ_API_KEY_3": "sq3k",
+            "HARNESS2_JUDGE_API_KEY": "jsh1",
+        }
+        text = " ".join(values.values()) + " plain text stays"
+        out = hr.redact_text(text, hr.collect_secrets(dict(values)))
+        for value in values.values():
+            self.assertNotIn(value, out)
+        self.assertIn("plain text stays", out)
+
     def test_redact_file_masks_judgge_log(self):
         log = _write(self.root / "judge.log", f"key is {SECRET}\nplain line\n")
         with mock.patch.dict(os.environ, {"HARNESS2_JUDGE_API_KEY": SECRET}, clear=True):

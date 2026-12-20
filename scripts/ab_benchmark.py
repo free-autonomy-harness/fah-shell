@@ -703,7 +703,7 @@ def build_jobbench_plan(
         "invocations": invocations,
         "notes": [
             "run_task/run_plan execute each invocation per mode with HARNESS2_MEMORY_MODE=baseline|retrieved",
-            "lab mode=run requires NVIDIA_API_KEY in live execution",
+            "lab mode=run resolves provider keys itself (scripts/key_select.py, NVIDIA Q2/service); no key value or key count is embedded in the plan",
             "same pinned model/seed for every invocation",
             "per-invocation timeout_s bounds each lab subprocess",
         ],

@@ -11,10 +11,14 @@ import dataclasses
 import hashlib
 import io
 import json
+import os
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -46,10 +50,22 @@ from scripts.harness_bench import (  # noqa: E402
 BASE = "60c0f5e55f74a907b1605bff9af27fdc47009bc6"
 OTHER_SHA = "ca4a53f43c4d5fd57cca804778045d8d2dfce488"
 MODEL = "nvidia/z-ai/glm-5.3-flash"
+SCRIPT = ROOT / "scripts" / "harness_bench.py"
 ROW_KEYS = {
     "task_id", "leg", "passed", "status", "verify_passed", "attempts",
-    "seed", "base_sha", "model", "patch", "patch_size", "patch_sha256", "pin_ok",
+    "seed", "base_sha", "model", "patch", "patch_size", "patch_sha256",
+    "pr_iterations", "retry_count", "retried", "retry_reason",
+    "merged", "merge_sha", "valid_pr", "reverted", "pin_ok",
 }
+SECRET_PATTERNS = (
+    r"ghp_[A-Za-z0-9]{20,}",
+    r"github_pat_[A-Za-z0-9_]{20,}",
+    r"sk-[A-Za-z0-9]{16,}",
+    r"nvapi-[A-Za-z0-9_-]{16,}",
+    r"AKIA[0-9A-Z]{16}",
+    r"xox[baprs]-[A-Za-z0-9-]{10,}",
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+)
 
 
 def make_task(task_id: str = "demo/t1", *, seed: int = 42, base_sha: str = BASE,
@@ -106,6 +122,33 @@ def raw_results(manifest: BenchManifest, passed: dict[tuple[str, str], bool | No
             entry.update(extra_by_key.get(f"{task.id}:{leg}", {}))
             out.append(entry)
     return out
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+    out: dict = {}
+    for key, value in pairs:
+        if key in out:
+            raise AssertionError(f"дубль ключа в JSON: {key}")
+        out[key] = value
+    return out
+
+
+def make_fixtures(manifest: BenchManifest, *, seed_override: int | None = None) -> dict:
+    results = []
+    for index, task in enumerate(manifest.tasks):
+        for leg in LEGS:
+            entry = {
+                "id": task.id,
+                "leg": leg,
+                "passed": leg == "retrieved" or index == 0,
+                "verify_passed": leg == "retrieved",
+                "attempts": 1 + index,
+                "patch": f"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+{task.id}-{leg}\n",
+            }
+            if seed_override is not None and index == 0 and leg == "baseline":
+                entry["seed"] = seed_override
+            results.append(entry)
+    return {"schema": SCHEMA_FIXTURES, "results": results}
 
 
 class ManifestTest(unittest.TestCase):
@@ -207,6 +250,42 @@ class ManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(BenchError, "неизвестная задача"):
             make_manifest().task("nope")
 
+    def test_shipped_tasks_json_schema_is_exact(self) -> None:
+        text = DEFAULT_MANIFEST.read_text(encoding="utf-8")
+        data = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+        self.assertEqual(set(data), {"schema", "name", "tasks"})
+        self.assertEqual(data["schema"], SCHEMA_MANIFEST)
+        self.assertIsInstance(data["name"], str)
+        self.assertTrue(data["name"].strip())
+        entries = data["tasks"]
+        self.assertEqual(len(entries), 3)
+        ids = [entry["id"] for entry in entries]
+        self.assertEqual(len(ids), len(set(ids)), "id задач обязаны быть уникальны")
+        self.assertEqual(ids, load_manifest(DEFAULT_MANIFEST).task_ids)
+        for entry in entries:
+            self.assertEqual(set(entry), {"id", "issue_body", "base_sha", "model_pin", "seed"})
+            self.assertRegex(entry["id"], r"^[^\s]+$")
+            self.assertTrue(entry["issue_body"].strip())
+            self.assertRegex(entry["base_sha"], r"^[0-9a-f]{40}$")
+            self.assertRegex(entry["model_pin"], r"^[^\s]+$")
+            self.assertIsInstance(entry["seed"], int)
+            self.assertNotIsInstance(entry["seed"], bool)
+
+    def test_shipped_tasks_json_has_no_secrets(self) -> None:
+        text = DEFAULT_MANIFEST.read_text(encoding="utf-8")
+        for pattern in SECRET_PATTERNS:
+            self.assertIsNone(re.search(pattern, text), f"секрет-паттерн в tasks.json: {pattern}")
+        lowered = text.lower()
+        for marker in ("api_key", "apikey", "password", "bearer ", "authorization:"):
+            self.assertNotIn(marker, lowered)
+
+    def test_manifest_order_is_deterministic(self) -> None:
+        first = load_manifest(DEFAULT_MANIFEST)
+        second = load_manifest(DEFAULT_MANIFEST)
+        self.assertEqual(first.task_ids, second.task_ids)
+        self.assertEqual(first.sha256(), second.sha256())
+        self.assertEqual(parse_manifest(first.canonical()).sha256(), first.sha256())
+
 
 class OrderingTest(unittest.TestCase):
     def test_runner_is_called_strictly_sequentially_in_manifest_order(self) -> None:
@@ -291,6 +370,18 @@ class NormalizationTest(unittest.TestCase):
         self.assertEqual(empty.patch_sha256, hashlib.sha256(b"").hexdigest())
         self.assertIsNone(unknown.patch_size)
 
+    def test_patch_metadata_is_recomputed_from_stored_patch(self) -> None:
+        task = make_task()
+        patch = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n"
+        result = normalize_result(
+            {"id": task.id, "leg": "baseline", "patch": patch,
+             "patch_size": 999, "patch_sha256": "deadbeef"},
+            task,
+            "baseline",
+        )
+        self.assertEqual(result.patch_size, len(patch))
+        self.assertEqual(result.patch_sha256, hashlib.sha256(patch.encode()).hexdigest())
+
     def test_explicit_mismatch_is_kept_not_overwritten(self) -> None:
         task = make_task(seed=7)
         result = normalize_result(
@@ -339,6 +430,89 @@ class NormalizationTest(unittest.TestCase):
     def test_row_has_stable_key_set(self) -> None:
         report = run_benchmark(make_manifest(), RecordingRunner())
         self.assertEqual(set(report["rows"][0]), ROW_KEYS)
+
+
+class RetryMergeFieldsTest(unittest.TestCase):
+    """retry/merge-поля строки не теряются и не выдумываются (unknown = None)."""
+
+    def _row(self, report: dict, task_id: str, leg: str) -> dict:
+        return next(
+            row for row in report["rows"]
+            if row["task_id"] == task_id and row["leg"] == leg
+        )
+
+    def test_explicit_retry_and_merge_fields_round_trip(self) -> None:
+        manifest = make_manifest()
+        extra = {
+            "demo/t1:baseline": {
+                "attempts": 3,
+                "pr_iterations": 2,
+                "retry_count": 4,
+                "retry_reason": "flaky verify",
+                "merged": True,
+                "merge_sha": "abc123",
+                "valid_pr": True,
+                "reverted": False,
+            }
+        }
+        row = self._row(build_report(manifest, raw_results(manifest, {}, **extra)),
+                        "demo/t1", "baseline")
+        self.assertEqual(row["pr_iterations"], 2)
+        self.assertEqual(row["retry_count"], 4)  # явный важнее производных
+        self.assertTrue(row["retried"])
+        self.assertEqual(row["retry_reason"], "flaky verify")
+        self.assertTrue(row["merged"])
+        self.assertEqual(row["merge_sha"], "abc123")
+        self.assertTrue(row["valid_pr"])
+        self.assertFalse(row["reverted"])
+
+    def test_retry_count_is_derived_from_pr_iterations_then_attempts(self) -> None:
+        manifest = make_manifest()
+        extra = {
+            "demo/t1:baseline": {"pr_iterations": 3},
+            "demo/t2:baseline": {"attempts": 2},
+            "demo/t3:baseline": {"attempts": 1},
+        }
+        report = build_report(manifest, raw_results(manifest, {}, **extra))
+        self.assertEqual(self._row(report, "demo/t1", "baseline")["retry_count"], 2)
+        self.assertEqual(self._row(report, "demo/t2", "baseline")["retry_count"], 1)
+        self.assertFalse(self._row(report, "demo/t3", "baseline")["retried"])
+
+    def test_unknown_retry_and_merge_fields_stay_none(self) -> None:
+        row = self._row(run_benchmark(make_manifest(), RecordingRunner()),
+                        "demo/t1", "baseline")
+        for field in ("pr_iterations", "retry_count", "retried", "retry_reason",
+                      "merged", "merge_sha", "valid_pr", "reverted"):
+            self.assertIsNone(row[field], field)
+
+    def test_invalid_retry_and_merge_types_are_rejected(self) -> None:
+        task = make_task()
+        for field, value in (
+            ("retry_count", -1),
+            ("pr_iterations", -1),
+            ("merged", "yes"),
+            ("valid_pr", 2),
+            ("reverted", "no"),
+            ("merge_sha", 5),
+            ("retry_reason", 5),
+        ):
+            raw = {"id": task.id, "leg": "baseline", field: value}
+            with self.assertRaises(BenchError, msg=(field, value)):
+                normalize_result(raw, task, "baseline")
+
+    def test_aggregates_count_only_known_retry_and_merge(self) -> None:
+        manifest = make_manifest()
+        extra = {
+            "demo/t1:baseline": {"retry_count": 1, "merged": True},
+            "demo/t2:baseline": {"retry_count": 3, "merged": False},
+            "demo/t3:baseline": {"merged": True},
+        }
+        agg = build_report(manifest, raw_results(manifest, {}, **extra))["by_leg"]["baseline"]
+        self.assertEqual(agg["retry_rate"], 1.0)
+        self.assertEqual(agg["avg_retry_count"], 2.0)
+        self.assertEqual(agg["merged_count"], 2)
+        self.assertEqual(agg["merged_rate"], 0.6667)
+        self.assertIsNone(build_report(manifest, raw_results(manifest))["by_leg"]["baseline"]["merged_rate"])
 
 
 class ReportTest(unittest.TestCase):
@@ -419,6 +593,19 @@ class ReportTest(unittest.TestCase):
         row = next(r for r in report["rows"] if r["task_id"] == "demo/t2" and r["leg"] == "retrieved")
         self.assertFalse(row["pin_ok"])
 
+    def test_base_sha_mismatch_is_reported_not_hidden(self) -> None:
+        manifest = make_manifest()
+        extra = {"demo/t2:retrieved": {"base_sha": OTHER_SHA.upper()}}
+        report = build_report(manifest, raw_results(manifest, {}, **extra))
+        comparison = report["comparison"]
+        self.assertFalse(comparison["pinning_ok"])
+        text = "\n".join(comparison["pin_mismatches"])
+        self.assertIn("demo/t2 (retrieved)", text)
+        self.assertIn(f"base_sha={OTHER_SHA!r}", text)
+        row = next(r for r in report["rows"] if r["task_id"] == "demo/t2" and r["leg"] == "retrieved")
+        self.assertEqual(row["base_sha"], OTHER_SHA)
+        self.assertFalse(row["pin_ok"])
+
     def test_missing_pair_is_fail_closed(self) -> None:
         manifest = make_manifest()
         partial = [r for r in raw_results(manifest) if not (r["id"] == "demo/t2" and r["leg"] == "retrieved")]
@@ -484,25 +671,25 @@ class DeterminismTest(unittest.TestCase):
             self.assertEqual(first["json"].read_bytes(), second["json"].read_bytes())
             self.assertEqual(first["markdown"].read_bytes(), second["markdown"].read_bytes())
 
+    def test_markdown_ignores_by_leg_insertion_order(self) -> None:
+        report = run_benchmark(make_manifest(), RecordingRunner())
+        reordered = dict(report)
+        reordered["by_leg"] = {leg: report["by_leg"][leg] for leg in reversed(LEGS)}
+        self.assertEqual(render_markdown(report), render_markdown(reordered))
+
+    def test_markdown_carries_retry_and_merge_columns(self) -> None:
+        manifest = make_manifest()
+        extra = {"demo/t1:baseline": {"retry_count": 2, "merged": True}}
+        report = build_report(manifest, raw_results(manifest, {}, **extra))
+        markdown = render_markdown(report)
+        self.assertIn("retry rate", markdown)
+        self.assertIn("merged rate", markdown)
+        self.assertIn("| merged | retry |", markdown)
+
 
 class FixturesAndCliTest(unittest.TestCase):
     def _fixtures(self, *, seed_override: int | None = None) -> dict:
-        manifest = load_manifest(DEFAULT_MANIFEST)
-        results = []
-        for index, task in enumerate(manifest.tasks):
-            for leg in LEGS:
-                entry = {
-                    "id": task.id,
-                    "leg": leg,
-                    "passed": leg == "retrieved" or index == 0,
-                    "verify_passed": leg == "retrieved",
-                    "attempts": 1 + index,
-                    "patch": f"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+{task.id}-{leg}\n",
-                }
-                if seed_override is not None and index == 0 and leg == "baseline":
-                    entry["seed"] = seed_override
-                results.append(entry)
-        return {"schema": SCHEMA_FIXTURES, "results": results}
+        return make_fixtures(load_manifest(DEFAULT_MANIFEST), seed_override=seed_override)
 
     def test_fixture_runner_returns_copies(self) -> None:
         runner = FixtureRunner([{"id": "t", "leg": "baseline", "passed": True}])
@@ -533,6 +720,16 @@ class FixturesAndCliTest(unittest.TestCase):
             path = Path(tmp) / "fixtures.json"
             path.write_text(json.dumps({"schema": "other/v1", "results": []}), encoding="utf-8")
             with self.assertRaisesRegex(BenchError, "schema"):
+                load_fixtures(path)
+
+    def test_load_fixtures_rejects_unknown_field(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fixtures.json"
+            path.write_text(
+                json.dumps({"schema": SCHEMA_FIXTURES, "results": [], "extra": 1}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(BenchError, "неизвестные поля"):
                 load_fixtures(path)
 
     def test_cli_check_prints_manifest_summary(self) -> None:
@@ -586,6 +783,159 @@ class FixturesAndCliTest(unittest.TestCase):
                 code = main(["check", "--manifest", str(path)])
             self.assertEqual(code, 2)
             self.assertIn("error:", stderr.getvalue())
+
+
+class NetworkGuardTest(unittest.TestCase):
+    """Сеть запрещена: полный офлайн-путь не должен даже пытаться её открыть."""
+
+    def _guards(self) -> tuple:
+        return (
+            mock.patch("socket.socket", side_effect=AssertionError("network used")),
+            mock.patch("socket.create_connection", side_effect=AssertionError("network used")),
+            mock.patch("socket.getaddrinfo", side_effect=AssertionError("network used")),
+        )
+
+    def test_full_offline_flow_never_touches_network(self) -> None:
+        with contextlib.ExitStack() as stack:
+            for guard in self._guards():
+                stack.enter_context(guard)
+            manifest = load_manifest(DEFAULT_MANIFEST)
+            report = run_benchmark(manifest, FixtureRunner(make_fixtures(manifest)["results"]))
+            markdown = render_markdown(report)
+            with tempfile.TemporaryDirectory() as tmp:
+                paths = write_report(report, Path(tmp) / "out")
+                self.assertTrue(paths["json"].is_file())
+                self.assertTrue(paths["markdown"].is_file())
+        self.assertIn("# JobBench A/B", markdown)
+
+    def test_cli_run_never_touches_network(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fixtures = Path(tmp) / "fixtures.json"
+            fixtures.write_text(
+                json.dumps(make_fixtures(load_manifest(DEFAULT_MANIFEST))), encoding="utf-8"
+            )
+            with contextlib.ExitStack() as stack:
+                for guard in self._guards():
+                    stack.enter_context(guard)
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                code = main(
+                    ["run", "--manifest", str(DEFAULT_MANIFEST), "--fixtures", str(fixtures),
+                     "--out-dir", str(Path(tmp) / "out")]
+                )
+        self.assertEqual(code, 0)
+
+
+class CliErrorTest(unittest.TestCase):
+    """Ошибки входа/выхода → exit 2, короткое сообщение, без traceback."""
+
+    def _run(self, argv: list[str]) -> tuple[int, str]:
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            code = main(argv)
+        text = stderr.getvalue()
+        self.assertNotIn("Traceback", text)
+        return code, text
+
+    def test_missing_manifest_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, stderr = self._run(["check", "--manifest", str(Path(tmp) / "nope.json")])
+        self.assertEqual(code, 2)
+        self.assertIn("error:", stderr)
+        self.assertIn("не найден", stderr)
+
+    def test_manifest_directory_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, stderr = self._run(["check", "--manifest", tmp])
+        self.assertEqual(code, 2)
+        self.assertIn("error:", stderr)
+
+    def test_invalid_json_manifest_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.json"
+            path.write_text("{not json", encoding="utf-8")
+            code, stderr = self._run(["check", "--manifest", str(path)])
+        self.assertEqual(code, 2)
+        self.assertIn("не читается JSON", stderr)
+
+    def test_non_utf8_manifest_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.json"
+            path.write_bytes(b"\xff\xfe{}")
+            code, stderr = self._run(["check", "--manifest", str(path)])
+        self.assertEqual(code, 2)
+        self.assertIn("error:", stderr)
+
+    def test_missing_fixtures_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, stderr = self._run(
+                ["run", "--manifest", str(DEFAULT_MANIFEST),
+                 "--fixtures", str(Path(tmp) / "nope.json"), "--out-dir", str(Path(tmp) / "out")]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("не найден", stderr)
+
+    def test_fixtures_missing_pair_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = load_manifest(DEFAULT_MANIFEST)
+            results = [
+                entry for entry in make_fixtures(manifest)["results"]
+                if not (entry["id"] == manifest.tasks[0].id and entry["leg"] == "retrieved")
+            ]
+            fixtures = Path(tmp) / "fixtures.json"
+            fixtures.write_text(
+                json.dumps({"schema": SCHEMA_FIXTURES, "results": results}), encoding="utf-8"
+            )
+            code, stderr = self._run(
+                ["run", "--manifest", str(DEFAULT_MANIFEST), "--fixtures", str(fixtures),
+                 "--out-dir", str(Path(tmp) / "out")]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("нет результата", stderr)
+
+    def test_unavailable_out_dir_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fixtures = Path(tmp) / "fixtures.json"
+            fixtures.write_text(
+                json.dumps(make_fixtures(load_manifest(DEFAULT_MANIFEST))), encoding="utf-8"
+            )
+            blocker = Path(tmp) / "out"
+            blocker.write_text("not a directory", encoding="utf-8")
+            code, stderr = self._run(
+                ["run", "--manifest", str(DEFAULT_MANIFEST), "--fixtures", str(fixtures),
+                 "--out-dir", str(blocker)]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("error:", stderr)
+
+
+class ByteStabilityTest(unittest.TestCase):
+    """Одинаковый вход → побайтно одинаковые JSON и markdown, в т.ч. между процессами."""
+
+    def _run_cli(self, tmp: Path, out_name: str, *, env: dict | None = None) -> tuple[bytes, bytes]:
+        fixtures = tmp / "fixtures.json"
+        if not fixtures.exists():
+            fixtures.write_text(
+                json.dumps(make_fixtures(load_manifest(DEFAULT_MANIFEST))), encoding="utf-8"
+            )
+        out = tmp / out_name
+        run_env = dict(os.environ)
+        run_env.update(env or {})
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "run", "--manifest", str(DEFAULT_MANIFEST),
+             "--fixtures", str(fixtures), "--out-dir", str(out)],
+            cwd=ROOT, env=run_env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return (out / REPORT_JSON).read_bytes(), (out / REPORT_MARKDOWN).read_bytes()
+
+    def test_cli_output_is_byte_stable_across_hash_seeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = self._run_cli(root, "a", env={"PYTHONHASHSEED": "0"})
+            second = self._run_cli(root, "b", env={"PYTHONHASHSEED": "12345"})
+        self.assertEqual(first, second)
+        self.assertIn(b'"schema": "fah-shell-jobbench-bench-report/v1"', first[0])
 
 
 if __name__ == "__main__":

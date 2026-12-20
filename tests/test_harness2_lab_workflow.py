@@ -117,6 +117,28 @@ class Harness2LabWorkflowTest(unittest.TestCase):
         self.assertIn("HARNESS2_MAX_TASKS must be an integer in 1..3", SCRIPT.read_text(encoding="utf-8"))
 
 
+class Harness2LabScaleTest(unittest.TestCase):
+    """k (upstream scale) идёт из одной константы в solver/judge/report/манифест."""
+
+    def setUp(self) -> None:
+        self.script = SCRIPT.read_text(encoding="utf-8")
+
+    def test_k_is_a_single_documented_constant(self) -> None:
+        # k входит в namespace upstream: три команды и манифест не должны
+        # разъезжаться по значению.
+        self.assertRegex(self.script, r"(?m)^K=1$")
+        self.assertEqual(self.script.count('--k "$K"'), 3)
+        self.assertNotIn("--k 1", self.script)
+        # Семантика pinned upstream: R=4k rollouts и P=3k improver sessions
+        # на задачу, а не число ключей и не параллелизм.
+        self.assertIn("R=4k", self.script)
+        self.assertIn("P=3k", self.script)
+
+    def test_manifest_k_comes_from_the_same_constant(self) -> None:
+        self.assertIn('H2_K="$K"', self.script)
+        self.assertIn('"k": int(os.environ["H2_K"])', self.script)
+
+
 class Harness2LabDurablePathTest(unittest.TestCase):
     """Durable lab: source кэшируется, результаты изолированы по run-id."""
 
@@ -438,6 +460,7 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
         self.stubs = self.root / "stubs"
         self.marker = self.root / "credential-marker"
         self.check_marker = self.root / "check-marker"
+        self.calls = self.root / "calls.log"
 
         self.upstream.mkdir(parents=True)
         (self.upstream / ".git").mkdir()
@@ -532,6 +555,7 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
         self._write_exec(
             self.stubs / "harness2",
             "#!/usr/bin/env bash\n"
+            'printf "harness2 %s\\n" "$*" >> "$FAKE_CALLS_FILE"\n'
             'if [ -n "${FAKE_SOLVER_KEY_FILE:-}" ]; then\n'
             '  printf "%s" "${NVIDIA_API_KEY:-}" > "$FAKE_SOLVER_KEY_FILE"\n'
             "fi\n"
@@ -543,12 +567,14 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
         self._write_exec(
             self.stubs / "harness2-judge",
             "#!/usr/bin/env bash\n"
+            'printf "harness2-judge %s\\n" "$*" >> "$FAKE_CALLS_FILE"\n'
             f"printf '%s\\n' {shlex.quote(FAKE_SECRET)}\n"
             'exit "${FAKE_JUDGE_RC:-0}"\n',
         )
         self._write_exec(
             self.stubs / "harness2-report",
             "#!/usr/bin/env bash\n"
+            'printf "harness2-report %s\\n" "$*" >> "$FAKE_CALLS_FILE"\n'
             f"printf '%s\\n' {shlex.quote(FAKE_SECRET)}\n"
             'exit "${FAKE_REPORT_RC:-0}"\n',
         )
@@ -579,6 +605,7 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
             "NVIDIA_API_KEY": FAKE_SECRET,
             "FAKE_MARKER_FILE": str(self.marker),
             "FAKE_CHECK_MARKER_FILE": str(self.check_marker),
+            "FAKE_CALLS_FILE": str(self.calls),
             "FAKE_RUN_RC": str(run_rc),
             "FAKE_JUDGE_RC": "0",
             "FAKE_REPORT_RC": "0",
@@ -685,6 +712,24 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
             path = sanitized / name
             self.assertTrue(path.is_file(), path)
             self.assertNotIn(FAKE_SECRET, path.read_text(encoding="utf-8"))
+
+    def test_k_is_identical_for_solver_judge_report_and_manifest(self):
+        proc = self._run("kconsistent")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        calls: dict[str, list[str]] = {}
+        for line in self.calls.read_text(encoding="utf-8").splitlines():
+            name, _, rest = line.partition(" ")
+            calls[name] = shlex.split(rest)
+        self.assertEqual(set(calls), {"harness2", "harness2-judge", "harness2-report"})
+        ks = {}
+        for name, args in calls.items():
+            self.assertIn("--k", args, name)
+            ks[name] = args[args.index("--k") + 1]
+        self.assertEqual(set(ks.values()), {"1"}, ks)
+        manifest = json.loads(
+            (self.lab / "runs" / "kconsistent" / "lab-manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(str(manifest["k"]), ks["harness2"])
 
     # --- multi-key (MULTI_KEY_SUPPORT.md): выбор по имени, значения не логируются
     def test_numbered_q2_key_is_used_when_base_absent(self):
