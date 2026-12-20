@@ -10,7 +10,7 @@
   выжимка из артефакта верифицированного прогона, без авторского текста;
 - пайплайн публикатора: validate (structured_memory — тот же schema-модуль,
   он теперь живёт рядом в этом репозитории) → карантин невалидных →
-  канонический дедуп/конфликты по id → GC снапшота по retention →
+  канонический дедуп/конфликты по id и content-key → GC снапшота по retention →
   versioned snapshot → EXPERIENCE.md рядом со snapshot.
 
 Политика источников (v1, операторская): в draft попадают только уроки,
@@ -522,24 +522,39 @@ def classify_draft(
     draft: list[dict[str, Any]],
     snapshot_lessons: list[Any],
     memory: Any,
+    *,
+    content_owner_lessons: list[Any] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     int,
     list[str],
     dict[str, str],
     list[tuple[dict[str, Any], str]],
+    int,
 ]:
     """F5: strict-валидация draft и канонический дедуп/конфликты (§4.2).
 
-    Возвращает `(valid, duplicates, conflicts, conflict_kinds, bad)`:
-    `valid` — уроки к добавлению (по одному на id); `duplicates` — счётчик
-    канонически идентичных повторов; `conflicts` — id в порядке первого
-    появления в draft; `conflict_kinds` — id → "snapshot" | "draft" (для
-    текста подсказки); `bad` — (raw, error) для карантина.
+    Возвращает `(valid, duplicates, conflicts, conflict_kinds, bad,
+    content_duplicates)`: `valid` — уроки к добавлению (по одному на id);
+    `duplicates` — счётчик канонически идентичных повторов (по id и по
+    content-key); `conflicts` — id в порядке первого появления в draft;
+    `conflict_kinds` — id → "snapshot" | "draft" (для текста подсказки);
+    `bad` — (raw, error) для карантина; `content_duplicates` — сколько
+    повторов отсечено именно по content-key (T123, другой id).
 
     Сравнение с снапшотом идёт по сырым id (`lesson_id`, включая битые
     записи): второй id не создаётся даже при невалидном legacy-уроке.
+    `content_owner_lessons` ограничивает пул владельцев content-key
+    (по умолчанию весь снапшот): publish передаёт сюда только уроки,
+    которые останутся доступными после GC, чтобы неэлигибельный урок
+    не съедал свежий дубль.
     """
+    content_key = getattr(memory, "content_key", None)
+    require_provenance = getattr(memory, "require_provenance", None)
+    if content_key is None or require_provenance is None:
+        raise HarnessError(
+            "structured_memory validator lacks T123 provenance/content-key helpers"
+        )
     accepted: list[dict[str, Any]] = []
     bad: list[tuple[dict[str, Any], str]] = []
     for raw in draft:
@@ -547,6 +562,9 @@ def classify_draft(
             # strict: высоконадёжные маркеры секретов (nvapi-/ghp_/sk-/AKIA/…)
             # и KEY=VALUE-маркеры отклоняются ещё до квотирования/снапшота.
             lesson = memory.validate_lesson(raw, strict=True)
+            # T123: структурный провенанс обязателен на publish-пути
+            # (в схеме он опционален, чтобы retrieval живого снапшота жил).
+            require_provenance(lesson)
         except ValueError as exc:
             bad.append((raw, str(exc)))
             continue
@@ -558,12 +576,26 @@ def classify_draft(
             continue
         accepted.append(lesson)
 
+    # T123: content-key уже занятых уроков (снапшот). Тот же урок под другим
+    # id не публикуется повторно; битые legacy-записи пропускаются. Пул
+    # владельцев ограничен content_owner_lessons (publish: живые после GC).
+    content_owner: dict[str, str] = {}
+    for item in (
+        snapshot_lessons if content_owner_lessons is None else content_owner_lessons
+    ):
+        try:
+            existing_lesson = memory.validate_lesson(item, strict=False)
+        except ValueError:
+            continue
+        content_owner.setdefault(content_key(existing_lesson), lesson_id(item))
+
     groups: dict[str, list[dict[str, Any]]] = {}
     for lesson in accepted:
         groups.setdefault(lesson["id"], []).append(lesson)
 
     valid: list[dict[str, Any]] = []
     duplicates = 0
+    content_duplicates = 0
     conflicts: list[str] = []
     conflict_kinds: dict[str, str] = {}
     for lid, group in groups.items():
@@ -590,12 +622,21 @@ def classify_draft(
             # id нет в снапшоте: одинаковые draft → один add, разные → все конфликт.
             conflict = True
         else:
+            key = content_key(group[0])
+            owner = content_owner.get(key)
+            if owner is not None and owner != lid:
+                # T123: тот же урок уже есть под другим id (снапшот или
+                # более ранний draft) → дубль, а не второй урок.
+                duplicates += len(group)
+                content_duplicates += 1
+                continue
+            content_owner[key] = lid
             valid.append(group[0])
             duplicates += len(group) - 1
         if conflict:
             conflicts.append(lid)
             conflict_kinds[lid] = "snapshot" if records else "draft"
-    return valid, duplicates, conflicts, conflict_kinds, bad
+    return valid, duplicates, conflicts, conflict_kinds, bad, content_duplicates
 
 
 def publish(
@@ -621,8 +662,22 @@ def publish(
 
     # F5 сравнивает с ИСХОДНЫМ снапшотом: draft с id, который GC удалит в этом
     # же прогоне, не воскрешает его (duplicate или conflict, но не add).
-    valid, duplicate, conflicts, conflict_kinds, bad = classify_draft(
-        draft, snapshot["lessons"], memory
+    # F1 (T123): content-key владелец — только урок, доступный после прогона.
+    # GC защищает все eligible-id (final_eligible), поэтому eligible-отбор =
+    # «переживёт GC»; expired/superseded/outcome-blocked урок не должен съедать
+    # свежий дубль. Сбой отбора не ослабляет дедуп: fallback — весь снапшот.
+    try:
+        content_owner_lessons = memory.eligible_lessons(
+            snapshot["lessons"], now=now
+        )
+    except Exception:  # noqa: BLE001 - дедуп остаётся консервативным
+        traceback.print_exc()
+        content_owner_lessons = snapshot["lessons"]
+    valid, duplicate, conflicts, conflict_kinds, bad, content_duplicate = classify_draft(
+        draft,
+        snapshot["lessons"],
+        memory,
+        content_owner_lessons=content_owner_lessons,
     )
     quarantined = quarantine(bad, quarantine_dir)
 
@@ -680,6 +735,7 @@ def publish(
         "draft_items": len(draft),
         "added": [item["id"] for item in added],
         "duplicates": duplicate,
+        "duplicates_by_content_key": content_duplicate,
         "conflicts": conflicts,
         "supersedes_hints": hints,
         "quarantined": quarantined,

@@ -278,6 +278,9 @@ SYSTEM_PROMPT = """\
   "unknown";
 - target — ровно значение target из FACTS;
 - source_run — ровно "run-<id>" из FACTS; source_issue — номер issue из FACTS;
+- provenance — объект {"run": "run-<id>", "issue": <номер>} строго из FACTS:
+  run совпадает с source_run, issue — с source_issue (если issue в FACTS есть);
+  pr добавляй только если номер PR реально есть в FACTS;
 - created_at — ISO-8601 с таймзоной (например 2026-12-08T12:00:00+00:00);
 - ttl_days — целое > 0 (обычно 180);
 - outcomes — {"successes": 1, "failures": 0};
@@ -290,6 +293,7 @@ SYSTEM_PROMPT = """\
 {"id": "...", "target": "...", "task_type": "...", "language": "...",
  "symptom": "...", "cause": "...", "action": "...", "verify_evidence": "...",
  "evidence_contrast": "...", "source_run": "run-...", "source_issue": 0,
+ "provenance": {"run": "run-...", "issue": 0},
  "created_at": "...", "ttl_days": 180, "outcomes": {"successes": 1, "failures": 0}}
 """
 
@@ -305,6 +309,7 @@ LESSON_FIELDS = (
     "evidence_contrast",
     "source_run",
     "source_issue",
+    "provenance",
     "created_at",
     "ttl_days",
     "outcomes",
@@ -445,6 +450,14 @@ def _coerce_ints(raw: dict[str, Any]) -> dict[str, Any]:
             if isinstance(value, str) and value.strip().isdigit():
                 fixed[field] = int(value.strip())
         lesson["outcomes"] = fixed
+    provenance = lesson.get("provenance")
+    if isinstance(provenance, dict):
+        fixed_prov = dict(provenance)
+        for field in ("issue", "pr"):
+            value = fixed_prov.get(field)
+            if isinstance(value, str) and value.strip().isdigit():
+                fixed_prov[field] = int(value.strip())
+        lesson["provenance"] = fixed_prov
     return lesson
 
 
@@ -459,6 +472,12 @@ def validate_lesson(
     candidate = _coerce_ints(raw) if isinstance(raw, dict) else raw
     try:
         lesson = structured_memory.validate_lesson(candidate, strict=True)
+    except ValueError as exc:
+        return None, str(exc)
+    try:
+        # T123: структурный провенанс обязателен на publish-пути; в схеме он
+        # опционален, чтобы retrieval живого снапшота не ломался.
+        structured_memory.require_provenance(lesson)
     except ValueError as exc:
         return None, str(exc)
     if not str(lesson.get("evidence_contrast") or "").strip():
@@ -479,6 +498,12 @@ def validate_lesson(
                 return None, f"source_issue must be {issue}"
         except (TypeError, ValueError):
             return None, "source_issue must be an int"
+    provenance = lesson.get("provenance") or {}
+    if issue is not None and provenance.get("issue") is not None:
+        # Схема сверяет provenance.issue с source_issue, но source_issue мог
+        # отсутствовать: провенанс всё равно обязан указывать на issue прогона.
+        if int(provenance["issue"]) != int(issue):
+            return None, f"provenance.issue must be {issue}"
     if target and str(lesson.get("target") or "") != str(target):
         # Урок обязан относиться к тому же target, что и прогон: иначе модель
         # придумала контекст, которого в артефакте нет.
@@ -652,6 +677,29 @@ def collect_facts(
             temp_dir.cleanup()
 
 
+def _require_confirmed_outcome(facts: dict[str, Any]) -> None:
+    """T123: уроки извлекаются только из подтверждённого исхода.
+
+    Прогон уже обязан быть success (run conclusion / meta.status в
+    `_load_facts`); здесь добавляется verify: хотя бы одна проверка и все ok.
+    Невалидированный прогон уроков не даёт (fail-closed).
+    """
+    rows = [row for row in (facts.get("verify_evidence") or []) if isinstance(row, dict)]
+    if not rows:
+        raise ExtractError(
+            "no verify evidence in artifact: уроки извлекаются только из "
+            "прогона с подтверждённым verify ok"
+        )
+    failed = [row for row in rows if row.get("ok") is not True]
+    if failed:
+        names = ", ".join(
+            sorted({str(row.get("name") or "?") for row in failed})
+        )
+        raise ExtractError(
+            f"verify not ok ({names}): уроки извлекаются только из зелёного verify"
+        )
+
+
 def _load_existing_draft(path: Path) -> list[dict[str, Any]]:
     """Существующий draft для merge по id; битый файл — fail-closed.
 
@@ -674,6 +722,91 @@ def _load_existing_draft(path: Path) -> list[dict[str, Any]]:
             "use --force to overwrite"
         )
     return raw
+
+
+def _select_batch_lessons(
+    lessons: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], list[str], int]:
+    """Свести пакет по id по той же политике, что публикатор.
+
+    Один id с одинаковым content-key → один урок (последний вариант,
+    остальные — дубли). Один id с РАЗНЫМ content-key → конфликт: ни один
+    вариант не выбирается, id попадает в ``conflicts`` (publish такое
+    расхождение тоже не публикует). Молчаливого first-wins нет.
+
+    Возвращает ``(chosen, conflicts, duplicates)``.
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for lesson in lessons:
+        lid = str(lesson["id"])
+        if lid not in groups:
+            groups[lid] = []
+            order.append(lid)
+        groups[lid].append(lesson)
+    chosen: dict[str, dict[str, Any]] = {}
+    conflicts: list[str] = []
+    duplicates = 0
+    for lid in order:
+        group = groups[lid]
+        if len({structured_memory.content_key(item) for item in group}) > 1:
+            conflicts.append(lid)
+            continue
+        chosen[lid] = group[-1]
+        duplicates += len(group) - 1
+    return chosen, conflicts, duplicates
+
+
+def _merge_draft_by_id(
+    existing: list[dict[str, Any]], chosen: dict[str, dict[str, Any]]
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], int]:
+    """Слить выбранные уроки с draft по id и пересчитать владельцев content-key.
+
+    Обновление существующего id сначала ОСВОБОЖДАЕТ старый content-key и только
+    потом занимает новый: иначе старый ключ обновлённого урока ошибочно
+    отбрасывал бы другой новый урок как дубль. Если новый ключ уже занят другим
+    id, обновление отклоняется (старый урок остаётся), а не создаёт дубль.
+
+    Возвращает ``(итоговый draft по id, добавленные/обновлённые, дубли)``.
+    """
+    existing_by_id: dict[str, dict[str, Any]] = {}
+    for item in existing:
+        existing_by_id[str(item.get("id"))] = item
+    update_ids = [lid for lid in chosen if lid in existing_by_id]
+    add_ids = [lid for lid in chosen if lid not in existing_by_id]
+
+    # Владельцы content-key в текущем draft: обновления ещё не применены.
+    # Множество id на ключ: legacy-draft может содержать один и тот же контент
+    # под разными id, и освобождение ключа одним из них не должно терять других.
+    taken: dict[str, set[str]] = {}
+    for lid, item in existing_by_id.items():
+        taken.setdefault(structured_memory.content_key(item), set()).add(lid)
+
+    accepted: dict[str, dict[str, Any]] = {}
+    duplicates = 0
+    for lid in update_ids:
+        key = structured_memory.content_key(chosen[lid])
+        if taken.get(key, set()) - {lid}:
+            duplicates += 1
+            continue
+        old_key = structured_memory.content_key(existing_by_id[lid])
+        old_owners = taken.get(old_key)
+        if old_owners is not None:
+            old_owners.discard(lid)
+            if not old_owners:
+                del taken[old_key]
+        taken.setdefault(key, set()).add(lid)
+        accepted[lid] = chosen[lid]
+    for lid in add_ids:
+        key = structured_memory.content_key(chosen[lid])
+        if taken.get(key):
+            duplicates += 1
+            continue
+        taken.setdefault(key, set()).add(lid)
+        accepted[lid] = chosen[lid]
+    merged = dict(existing_by_id)
+    merged.update(accepted)
+    return merged, list(accepted.values()), duplicates
 
 
 def extract_lesson(
@@ -701,6 +834,7 @@ def extract_lesson(
         work_repo=work_repo, facts_out=facts_out, github=github,
     )
     try:
+        _require_confirmed_outcome(facts)
         prompt = build_prompt(facts)
         effective_key = api_key
         if not effective_key:
@@ -725,7 +859,8 @@ def extract_lesson(
 
         issue = facts.get("issue") if isinstance(facts.get("issue"), int) else None
         target = str(facts.get("target") or "") or None
-        valid: list[dict[str, Any]] = []
+        existing = [] if force else _load_existing_draft(out_path)
+        validated: list[dict[str, Any]] = []
         quarantined: list[str] = []
         for raw in raw_lessons:
             lesson, error = validate_lesson(
@@ -736,23 +871,27 @@ def extract_lesson(
                     quarantine_lesson(raw, error or "invalid lesson", quarantine_dir)
                 )
                 continue
-            valid.append(lesson)
+            validated.append(lesson)
+
+        # T123: content-key-дедуп в дополнение к id. Сначала пакет сводится по
+        # id (одинаковое содержимое → дубль, разное → конфликт, как в publish),
+        # затем merge с draft: обновление id освобождает свой старый ключ,
+        # поэтому обновлённый урок не отбрасывает другой новый урок как дубль.
+        chosen, conflicts, duplicates = _select_batch_lessons(validated)
+        merged, valid, content_duplicates = _merge_draft_by_id(existing, chosen)
+        duplicates += content_duplicates
 
         # raw_lessons пуст — модель по промпту вернула {"lessons": []}
         # («недостаточно фактов»): валидный пустой draft, не ошибка.
-        # Ошибка — только когда уроки были, но все ушли в карантин.
-        if not valid and raw_lessons:
+        # Ошибка — только когда КАЖДЫЙ урок ушёл в карантин; дубли (уже есть
+        # в draft), конфликты и пустой результат — валидный no-op.
+        if not valid and raw_lessons and len(quarantined) == len(raw_lessons):
             raise ExtractError(
                 "no valid lesson after validation "
-                f"(quarantined: {len(quarantined)}) — draft.json не создан"
+                f"(quarantined: {len(quarantined)}, duplicates: {duplicates}) "
+                "— draft.json не создан"
             )
 
-        existing = [] if force else _load_existing_draft(out_path)
-        merged: dict[str, dict[str, Any]] = {
-            str(item.get("id")): item for item in existing
-        }
-        for item in valid:
-            merged[str(item["id"])] = item
         draft_lessons = list(merged.values())
         write_json_atomic(out_path, {"lessons": draft_lessons})
         return {
@@ -763,6 +902,8 @@ def extract_lesson(
             "target": facts.get("target"),
             "issue": facts.get("issue"),
             "lesson_count": len(valid),
+            "duplicates": duplicates,
+            "conflicts": conflicts,
             "draft_lesson_count": len(draft_lessons),
             "lessons": [item["id"] for item in valid],
             "quarantined": quarantined,

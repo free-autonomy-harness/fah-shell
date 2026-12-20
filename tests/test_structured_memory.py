@@ -410,3 +410,69 @@ class StrictValidationTest(unittest.TestCase):
     def test_strict_keeps_valid_lesson(self):
         out = memory.validate_lesson(lesson(), strict=True)
         self.assertEqual(out["id"], "pages-source-only")
+
+
+class ProvenanceAndContentKeyTest(unittest.TestCase):
+    """T123: provenance в ALLOWED (не REQUIRED), дедуп по content-key."""
+
+    def test_provenance_optional_for_live_snapshot(self) -> None:
+        base = lesson()
+        self.assertNotIn("provenance", base)
+        validated = memory.validate_lesson(base)
+        self.assertNotIn("provenance", validated)
+
+    def test_provenance_validated_when_present(self) -> None:
+        provenance = {"run": "run-46763530140", "issue": 10, "pr": 42}
+        validated = memory.validate_lesson(lesson(provenance=provenance))
+        self.assertEqual(validated["provenance"], provenance)
+
+    def test_provenance_shape_rejected(self) -> None:
+        cases = [
+            "run-1",  # не объект
+            {"issue": 10},  # нет run
+            {"run": ""},
+            {"run": "run-46763530140", "unknown": 1},
+            {"run": "run-46763530140", "issue": 0},
+            {"run": "run-46763530140", "pr": True},
+        ]
+        for value in cases:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                memory.validate_lesson(lesson(provenance=value))
+
+    def test_provenance_run_must_match_source_run(self) -> None:
+        with self.assertRaisesRegex(ValueError, "provenance.run"):
+            memory.validate_lesson(lesson(provenance={"run": "run-999"}))
+
+    def test_provenance_issue_must_match_source_issue(self) -> None:
+        with self.assertRaisesRegex(ValueError, "provenance.issue"):
+            memory.validate_lesson(
+                lesson(provenance={"run": "run-46763530140", "issue": 11})
+            )
+
+    def test_require_provenance_publish_policy(self) -> None:
+        with self.assertRaisesRegex(ValueError, "provenance is required"):
+            memory.require_provenance(lesson())
+        with self.assertRaisesRegex(ValueError, "issue or a PR"):
+            memory.require_provenance(lesson(provenance={"run": "run-46763530140"}))
+        memory.require_provenance(
+            lesson(provenance={"run": "run-46763530140", "issue": 10})
+        )
+        memory.require_provenance(
+            lesson(provenance={"run": "run-46763530140", "pr": 7})
+        )
+
+    def test_content_key_ignores_id_metadata_and_formatting(self) -> None:
+        a = lesson()
+        b = lesson(
+            id="other-id",
+            source_run="run-2",
+            created_at="2026-12-09T00:00:00Z",
+            symptom="  production   показывает loading ВМЕСТО приложения ",
+        )
+        self.assertEqual(memory.content_key(a), memory.content_key(b))
+
+    def test_content_key_changes_with_action(self) -> None:
+        self.assertNotEqual(
+            memory.content_key(lesson()),
+            memory.content_key(lesson(action="Другое действие")),
+        )

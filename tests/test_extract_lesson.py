@@ -78,6 +78,7 @@ def valid_lesson(**updates):
         "evidence_contrast": "До: страница отдавала index.html с /src/main.tsx; после: отдаёт dist",
         "source_run": f"run-{RUN_ID}",
         "source_issue": ISSUE,
+        "provenance": {"run": f"run-{RUN_ID}", "issue": ISSUE},
         "created_at": "2026-12-08T10:00:00+00:00",
         "ttl_days": 180,
         "outcomes": {"successes": 1, "failures": 0},
@@ -300,6 +301,8 @@ class SchemaValidationTest(unittest.TestCase):
         self.assertEqual(lesson["id"], "pages-source-only-deploy")
 
     def test_schema_violations_are_rejected(self) -> None:
+        no_provenance = valid_lesson()
+        no_provenance.pop("provenance")
         cases = {
             "missing field": {k: v for k, v in valid_lesson().items() if k != "cause"},
             "unknown field": valid_lesson(extra="x"),
@@ -311,6 +314,17 @@ class SchemaValidationTest(unittest.TestCase):
             "bad issue": valid_lesson(source_issue="тринадцать"),
             "bad outcomes": valid_lesson(outcomes={"successes": -1}),
             "no contrast": valid_lesson(evidence_contrast=""),
+            # T123: провенанс обязателен на publish-пути.
+            "no provenance": no_provenance,
+            "provenance without issue or pr": valid_lesson(
+                provenance={"run": f"run-{RUN_ID}"}
+            ),
+            "provenance unknown key": valid_lesson(
+                provenance={"run": f"run-{RUN_ID}", "issue": ISSUE, "branch": "x"}
+            ),
+            "provenance bad pr": valid_lesson(
+                provenance={"run": f"run-{RUN_ID}", "issue": ISSUE, "pr": True}
+            ),
         }
         for name, raw in cases.items():
             with self.subTest(case=name):
@@ -338,6 +352,24 @@ class SchemaValidationTest(unittest.TestCase):
         )
         self.assertIsNone(lesson)
         self.assertIn("target", error or "")
+
+        # T123: провенанс сверяется с фактами прогона и без source_issue.
+        lesson, error = extractor.validate_lesson(
+            valid_lesson(provenance={"run": "run-1", "issue": ISSUE}),
+            run_id=RUN_ID,
+            issue=ISSUE,
+            target=TARGET,
+        )
+        self.assertIsNone(lesson)
+        self.assertIn("provenance.run", error or "")
+
+        raw = valid_lesson(provenance={"run": f"run-{RUN_ID}", "issue": 999})
+        raw.pop("source_issue")
+        lesson, error = extractor.validate_lesson(
+            raw, run_id=RUN_ID, issue=ISSUE, target=TARGET
+        )
+        self.assertIsNone(lesson)
+        self.assertIn("provenance.issue", error or "")
 
 
 class SecretsAndUrlsTest(unittest.TestCase):
@@ -432,6 +464,34 @@ class QuarantineTest(unittest.TestCase):
         self.assertEqual(payload["lesson"]["extra_nested"]["NVIDIA_API_KEY"], "***")
         # Обычные значения и структура сохраняются.
         self.assertEqual(payload["lesson"]["outcomes"]["successes"], 1)
+
+    def test_missing_provenance_is_quarantined(self) -> None:
+        bad = valid_lesson(id="no-provenance")
+        bad.pop("provenance")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            quarantine = root / "memory" / "quarantine"
+            draft = root / "draft.json"
+            stub = NIMStub(json.dumps({"lessons": [bad]}))
+            original = extractor.post_json
+            extractor.post_json = stub
+            try:
+                with self.assertRaises(extractor.ExtractError):
+                    extractor.extract_lesson(
+                        run_id=RUN_ID,
+                        artifact_dir=artifact,
+                        out_path=draft,
+                        quarantine_dir=quarantine,
+                        api_key="test-key",
+                    )
+            finally:
+                extractor.post_json = original
+            self.assertFalse(draft.exists())
+            files = list(quarantine.glob("*.json"))
+            self.assertEqual(len(files), 1)
+            payload = json.loads(files[0].read_text(encoding="utf-8"))
+            self.assertIn("provenance", payload["error"])
 
     def test_mixed_lessons_publish_only_valid_one(self) -> None:
         bad = valid_lesson(id="bad-lesson-id", action="https://example.invalid/x")
@@ -539,7 +599,7 @@ class ExtractionFlowTest(unittest.TestCase):
                 json.dumps(
                     {
                         "lessons": [
-                            valid_lesson(id="new-lesson"),
+                            valid_lesson(id="new-lesson", symptom="совсем новый симптом"),
                             valid_lesson(id="same-lesson", symptom="новый симптом"),
                         ]
                     }
@@ -798,6 +858,232 @@ class MultiKeySelectionTest(unittest.TestCase):
         for value in values.values():
             self.assertNotIn(value, stdout)
             self.assertNotIn(value, stderr)
+
+
+class ContentKeyDedupTest(unittest.TestCase):
+    """T123: дедуп по каноническому content-key в дополнение к id."""
+
+    def _run_batch(
+        self,
+        root: Path,
+        lessons: list[dict],
+        existing: list[dict] | None = None,
+    ) -> tuple[dict, list[dict]]:
+        artifact = write_artifact(root)
+        draft = root / "draft.json"
+        if existing is not None:
+            draft.write_text(
+                json.dumps({"lessons": existing}), encoding="utf-8"
+            )
+        stub = NIMStub(json.dumps({"lessons": lessons}))
+        original = extractor.post_json
+        extractor.post_json = stub
+        try:
+            report = extractor.extract_lesson(
+                run_id=RUN_ID,
+                artifact_dir=artifact,
+                out_path=draft,
+                quarantine_dir=root / "quarantine",
+                api_key="test-key",
+            )
+        finally:
+            extractor.post_json = original
+        data = json.loads(draft.read_text(encoding="utf-8"))
+        return report, data["lessons"]
+
+    def test_content_duplicate_lessons_collapse_to_one(self) -> None:
+        first = valid_lesson(id="first-copy")
+        second = valid_lesson(id="second-copy")  # то же содержимое, другой id
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            draft = root / "draft.json"
+            stub = NIMStub(json.dumps({"lessons": [first, second]}))
+            original = extractor.post_json
+            extractor.post_json = stub
+            try:
+                report = extractor.extract_lesson(
+                    run_id=RUN_ID,
+                    artifact_dir=artifact,
+                    out_path=draft,
+                    quarantine_dir=root / "quarantine",
+                    api_key="test-key",
+                )
+            finally:
+                extractor.post_json = original
+            data = json.loads(draft.read_text(encoding="utf-8"))
+            self.assertEqual([item["id"] for item in data["lessons"]], ["first-copy"])
+            self.assertEqual(report["lesson_count"], 1)
+            self.assertEqual(report["duplicates"], 1)
+
+    def test_content_duplicate_of_existing_draft_is_not_added(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            draft = root / "draft.json"
+            draft.write_text(
+                json.dumps({"lessons": [valid_lesson(id="already-there")]}),
+                encoding="utf-8",
+            )
+            stub = NIMStub(json.dumps({"lessons": [valid_lesson(id="same-content")]}))
+            original = extractor.post_json
+            extractor.post_json = stub
+            try:
+                report = extractor.extract_lesson(
+                    run_id=RUN_ID,
+                    artifact_dir=artifact,
+                    out_path=draft,
+                    quarantine_dir=root / "quarantine",
+                    api_key="test-key",
+                )
+            finally:
+                extractor.post_json = original
+            data = json.loads(draft.read_text(encoding="utf-8"))
+            self.assertEqual([item["id"] for item in data["lessons"]], ["already-there"])
+            self.assertEqual(report["lesson_count"], 0)
+            self.assertEqual(report["duplicates"], 1)
+
+    def test_same_id_updates_existing_draft(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            draft = root / "draft.json"
+            draft.write_text(
+                json.dumps({"lessons": [valid_lesson(action="старое действие")]}),
+                encoding="utf-8",
+            )
+            stub = NIMStub(json.dumps({"lessons": [valid_lesson(action="новое действие")]}))
+            original = extractor.post_json
+            extractor.post_json = stub
+            try:
+                report = extractor.extract_lesson(
+                    run_id=RUN_ID,
+                    artifact_dir=artifact,
+                    out_path=draft,
+                    quarantine_dir=root / "quarantine",
+                    api_key="test-key",
+                )
+            finally:
+                extractor.post_json = original
+            data = json.loads(draft.read_text(encoding="utf-8"))
+            self.assertEqual(len(data["lessons"]), 1)
+            self.assertEqual(data["lessons"][0]["action"], "новое действие")
+            self.assertEqual(report["duplicates"], 0)
+
+    def test_same_id_update_frees_old_content_key_for_another_new_lesson(self) -> None:
+        # Обновление id меняет содержимое: старый content-key больше не занят,
+        # поэтому другой новый урок с этим содержимым не отбрасывается как дубль.
+        with tempfile.TemporaryDirectory() as tmp:
+            report, lessons = self._run_batch(
+                Path(tmp),
+                # Новый урок со СТАРЫМ содержимым идёт первым: пересчёт
+                # владельцев не зависит от порядка в пакете.
+                [
+                    valid_lesson(id="old-content", action="старое действие"),
+                    valid_lesson(id="pages-source-only-deploy", action="новое действие"),
+                ],
+                existing=[valid_lesson(action="старое действие")],
+            )
+            by_id = {item["id"]: item for item in lessons}
+            self.assertEqual(
+                set(by_id), {"pages-source-only-deploy", "old-content"}
+            )
+            self.assertEqual(by_id["pages-source-only-deploy"]["action"], "новое действие")
+            self.assertEqual(by_id["old-content"]["action"], "старое действие")
+            self.assertEqual(report["lesson_count"], 2)
+            self.assertEqual(report["duplicates"], 0)
+
+    def test_same_id_identical_content_in_batch_collapses_to_last(self) -> None:
+        # Один id с одинаковым содержимым: явная политика «последний вариант»,
+        # остальные считаются дублями (publish их тоже считает дублями).
+        with tempfile.TemporaryDirectory() as tmp:
+            report, lessons = self._run_batch(
+                Path(tmp),
+                [
+                    valid_lesson(
+                        id="twin-id", created_at="2026-12-08T10:00:00+00:00"
+                    ),
+                    valid_lesson(
+                        id="twin-id", created_at="2026-12-09T10:00:00+00:00"
+                    ),
+                ],
+            )
+            self.assertEqual(len(lessons), 1)
+            self.assertEqual(lessons[0]["created_at"], "2026-12-09T10:00:00+00:00")
+            self.assertEqual(report["lesson_count"], 1)
+            self.assertEqual(report["duplicates"], 1)
+            self.assertEqual(report["conflicts"], [])
+
+    def test_same_id_different_content_in_batch_is_conflict_not_first_wins(self) -> None:
+        # Один id с РАЗНЫМ содержимым: publish считает это конфликтом. Extract
+        # не выбирает молча первый/последний вариант: урок не обновляется,
+        # id попадает в report["conflicts"].
+        with tempfile.TemporaryDirectory() as tmp:
+            report, lessons = self._run_batch(
+                Path(tmp),
+                [
+                    valid_lesson(id="twin-id", action="первый вариант"),
+                    valid_lesson(id="twin-id", action="второй вариант"),
+                ],
+                existing=[valid_lesson(id="twin-id", action="старое действие")],
+            )
+            self.assertEqual(len(lessons), 1)
+            self.assertEqual(lessons[0]["action"], "старое действие")
+            self.assertEqual(report["lesson_count"], 0)
+            self.assertEqual(report["conflicts"], ["twin-id"])
+
+    def test_same_id_conflict_keeps_unrelated_existing_lesson(self) -> None:
+        # Конфликт одного id не должен затрагивать остальной draft.
+        with tempfile.TemporaryDirectory() as tmp:
+            report, lessons = self._run_batch(
+                Path(tmp),
+                [
+                    valid_lesson(id="twin-id", action="первый вариант"),
+                    valid_lesson(id="twin-id", action="второй вариант"),
+                ],
+                existing=[valid_lesson(id="fresh-id", action="свежий урок")],
+            )
+            self.assertEqual([item["id"] for item in lessons], ["fresh-id"])
+            self.assertEqual(report["conflicts"], ["twin-id"])
+            self.assertEqual(report["lesson_count"], 0)
+
+
+class OutcomeConfirmationTest(unittest.TestCase):
+    """T123: уроки только из подтверждённого исхода (success + verify ok)."""
+
+    def _run(self, meta: dict) -> tuple[dict | None, Path]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        artifact = write_artifact(root, meta=meta)
+        with mock.patch.object(
+            extractor,
+            "call_nvidia",
+            side_effect=AssertionError("model must not be called"),
+        ):
+            with self.assertRaises(extractor.ExtractError):
+                extractor.extract_lesson(
+                    run_id=RUN_ID,
+                    artifact_dir=artifact,
+                    out_path=root / "draft.json",
+                    quarantine_dir=root / "quarantine",
+                    api_key="test-key",
+                )
+        return None, root / "draft.json"
+
+    def test_verify_failure_blocks_extraction(self) -> None:
+        meta = json.loads(json.dumps(META))
+        meta["attempts"][1]["verify"] = [
+            {"name": "external-verify", "ok": False, "error": "red"}
+        ]
+        _, draft = self._run(meta)
+        self.assertFalse(draft.exists())
+
+    def test_missing_verify_blocks_extraction(self) -> None:
+        meta = json.loads(json.dumps(META))
+        meta["attempts"][1].pop("verify")
+        _, draft = self._run(meta)
+        self.assertFalse(draft.exists())
 
 
 class NvidiaPayloadTest(unittest.TestCase):

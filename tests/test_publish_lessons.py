@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -48,6 +49,8 @@ def valid_lesson(**updates) -> dict:
         # P-H2.4: на publish-пути обязателен; в фикстуре по умолчанию задан.
         "evidence_contrast": "Без правила verify красный на run-1, с правилом — зелёный на merge SHA",
         "source_run": "run-1",
+        "source_issue": 1,
+        "provenance": {"run": "run-1", "issue": 1},
         "created_at": "2026-12-03T09:00:00Z",
         "ttl_days": 30,
         "outcomes": {"successes": 1},
@@ -113,6 +116,72 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(second["duplicates"], 1)
         self.assertEqual(second["version_after"], first["version_after"])
         self.assertFalse(second["quarantined"])
+
+    def test_missing_provenance_is_quarantined(self) -> None:
+        item = valid_lesson(id="no-prov")
+        item.pop("provenance")
+        self.draft.write_text(json.dumps({"lessons": [item]}), encoding="utf-8")
+        report = self.publish()
+        self.assertEqual(report["added"], [])
+        self.assertEqual(len(report["quarantined"]), 1)
+        payload = json.loads(
+            Path(report["quarantined"][0]).read_text(encoding="utf-8")
+        )
+        self.assertIn("provenance", payload["error"])
+        self.assertFalse(self.snapshot.exists())
+
+    def test_provenance_without_issue_or_pr_is_quarantined(self) -> None:
+        item = valid_lesson(id="run-only", provenance={"run": "run-1"})
+        self.draft.write_text(json.dumps({"lessons": [item]}), encoding="utf-8")
+        report = self.publish()
+        self.assertEqual(report["added"], [])
+        self.assertEqual(len(report["quarantined"]), 1)
+        payload = json.loads(
+            Path(report["quarantined"][0]).read_text(encoding="utf-8")
+        )
+        self.assertIn("issue or a PR", payload["error"])
+
+    def test_content_key_dedup_within_draft(self) -> None:
+        self.draft.write_text(
+            json.dumps(
+                {"lessons": [valid_lesson(id="first-id"), valid_lesson(id="second-id")]}
+            ),
+            encoding="utf-8",
+        )
+        report = self.publish()
+        self.assertEqual(report["added"], ["first-id"])
+        self.assertEqual(report["duplicates"], 1)
+        self.assertEqual(report["duplicates_by_content_key"], 1)
+        data = json.loads(self.snapshot.read_text(encoding="utf-8"))
+        self.assertEqual([item["id"] for item in data["lessons"]], ["first-id"])
+
+    def test_content_key_dedup_against_snapshot(self) -> None:
+        self.publish()
+        self.draft.write_text(
+            json.dumps({"lessons": [valid_lesson(id="same-content-new-id")]}),
+            encoding="utf-8",
+        )
+        report = self.publish()
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["duplicates_by_content_key"], 1)
+        data = json.loads(self.snapshot.read_text(encoding="utf-8"))
+        self.assertEqual([item["id"] for item in data["lessons"]], ["test-lesson"])
+
+    def test_legacy_snapshot_without_provenance_still_publishes(self) -> None:
+        legacy = valid_lesson(id="legacy")
+        legacy.pop("provenance")
+        self.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot.write_text(
+            json.dumps({"version": "old", "lessons": [legacy]}), encoding="utf-8"
+        )
+        self.draft.write_text(
+            json.dumps(
+                {"lessons": [valid_lesson(id="new-one", symptom="новый симптом")]}
+            ),
+            encoding="utf-8",
+        )
+        report = self.publish()
+        self.assertEqual(report["added"], ["new-one"])
 
     def test_quarantine_redacts_secrets(self) -> None:
         secret = "hunter2-supersecret-value-12345"
@@ -278,7 +347,8 @@ class PublishTest(unittest.TestCase):
                 {
                     "version": "filled",
                     "lessons": [
-                        valid_lesson(id=f"filler-{i:04d}") for i in range(1000)
+                        valid_lesson(id=f"filler-{i:04d}", symptom=f"filler symptom {i}")
+                        for i in range(1000)
                     ],
                 }
             ),
@@ -608,6 +678,98 @@ class PublishConflictTest(MemoryHarness):
         self.assertEqual(report["conflicts"], ["gc-id"])
         self.assertEqual(self.read_snapshot()["lessons"], [])
 
+    def test_stale_snapshot_content_does_not_block_fresh_lesson(self) -> None:
+        # F1 (T123): content_owner не строится по GC-обречённым урокам.
+        # Иначе свежий урок теряется как дубль, а старый удаляется GC.
+        self.write_snapshot([days_ago(400, id="stale-old")])
+        report = self.publish([valid_lesson(id="fresh-new")])
+        self.assertEqual(report["gc"]["removed"], ["stale-old"])
+        self.assertEqual(report["added"], ["fresh-new"])
+        self.assertEqual(report["duplicates_by_content_key"], 0)
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]],
+            ["fresh-new"],
+        )
+
+    def test_ineligible_snapshot_content_does_not_block_fresh_lesson(self) -> None:
+        # outcome-blocked урок остаётся в снапшоте (GC keep), но не eligible:
+        # он не должен съедать свежий урок с тем же содержимым.
+        self.write_snapshot(
+            [
+                days_ago(
+                    400,
+                    id="blocked-old",
+                    ttl_days=1000,
+                    outcomes={"successes": 0},
+                )
+            ]
+        )
+        report = self.publish([valid_lesson(id="fresh-new")])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(report["added"], ["fresh-new"])
+        self.assertEqual(report["duplicates_by_content_key"], 0)
+
+    def test_eligible_selection_error_falls_back_to_whole_snapshot(self) -> None:
+        # N1 (T123 F1): сбой eligible_lessons(now) не ослабляет дедуп и не
+        # теряет свежий урок. Fallback = весь снапшот: дубли по content-key
+        # (включая неэлигибельный урок) не публикуются, новый урок
+        # добавляется, GC ничего не удаляет (gc_error keep-all).
+        self.write_snapshot(
+            [
+                days_ago(10, id="live-owner", symptom="живой симптом"),
+                days_ago(
+                    400,
+                    id="blocked-old",
+                    symptom="заблокированный симптом",
+                    ttl_days=1000,
+                    outcomes={"successes": 0},
+                ),
+            ]
+        )
+
+        class RaisingEligible:
+            """eligible_lessons падает: publish обязан уйти в fallback."""
+
+            def __init__(self, base) -> None:
+                self.base = base
+
+            def __getattr__(self, name):
+                return getattr(self.base, name)
+
+            def eligible_lessons(self, lessons, *, now=None, report=None):
+                raise RuntimeError("eligible boom")
+
+        stderr = io.StringIO()
+        with mock.patch(
+            "scripts.publish_lessons.load_validator",
+            return_value=RaisingEligible(MEMORY),
+        ):
+            with contextlib.redirect_stderr(stderr):
+                report = self.publish(
+                    [
+                        valid_lesson(id="dup-live", symptom="живой симптом"),
+                        valid_lesson(
+                            id="dup-blocked", symptom="заблокированный симптом"
+                        ),
+                        valid_lesson(id="fresh-new", symptom="совсем новый симптом"),
+                    ]
+                )
+        self.assertIn("RuntimeError", stderr.getvalue())
+        # Дедуп консервативен: оба дубля отсечены по content-key.
+        self.assertEqual(report["duplicates_by_content_key"], 2)
+        # Свежий урок с новым содержимым не потерян.
+        self.assertEqual(report["added"], ["fresh-new"])
+        # GC при сбое отбора ничего не удаляет.
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(
+            sorted(report["gc"]["kept_by_reason"]["gc_error"]),
+            ["blocked-old", "live-owner"],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]],
+            ["live-owner", "blocked-old", "fresh-new"],
+        )
+
 
 class SnapshotGcTest(MemoryHarness):
     """F6: GC снапшота с retention, keep-правилами и fixpoint (§5)."""
@@ -787,7 +949,9 @@ class SnapshotGcTest(MemoryHarness):
 
     def test_gc_cap_after_gc_allows_add(self) -> None:
         self.write_snapshot([days_ago(400, id=f"old-{i:04d}") for i in range(1000)])
-        report = self.publish([valid_lesson(id="fresh-id")])
+        report = self.publish(
+            [valid_lesson(id="fresh-id", symptom="уникальный симптом fresh")]
+        )
         self.assertEqual(report["added"], ["fresh-id"])
         self.assertEqual(len(report["gc"]["removed"]), 1000)
         self.assertEqual(
@@ -797,7 +961,7 @@ class SnapshotGcTest(MemoryHarness):
     def test_gc_cap_without_gc_raises(self) -> None:
         self.write_snapshot([days_ago(10, id=f"live-{i:04d}") for i in range(1000)])
         with self.assertRaisesRegex(HarnessError, "exceed 1000"):
-            self.publish([valid_lesson(id="fresh-id")])
+            self.publish([valid_lesson(id="fresh-id", symptom="уникальный симптом fresh")])
 
     def test_gc_no_valid_lessons_skips_whole_gc(self) -> None:
         self.write_snapshot([{"id": "broken-one", "x": 1}, {"id": "broken-two"}])
@@ -879,6 +1043,12 @@ class SnapshotGcTest(MemoryHarness):
                 if value == "explode":
                     raise RuntimeError("boom")
                 return self.base.parse_created_at(value)
+
+            def content_key(self, lesson):
+                return self.base.content_key(lesson)
+
+            def require_provenance(self, lesson):
+                return self.base.require_provenance(lesson)
 
         self.write_snapshot(
             [valid_lesson(id="boom-id", created_at="explode", ttl_days=30)]
@@ -986,7 +1156,32 @@ class SchemaParityTest(unittest.TestCase):
     """Bundled `structured_memory` обязан совпадать по схеме с целевым
     work-checkout: публикатор валидирует своей копией, retrieval в work —
     своей; расхождение = уроки, принятые здесь и отвергнутые там (или наоборот).
-    Без HARNESS_WORK_CHECKOUT тест пропускается, а не падает."""
+    Без HARNESS_WORK_CHECKOUT тест пропускается, а не падает.
+
+    Пин на fah-work адресуется КОНТЕНТОМ (WORK_PARITY_SHA256), а не head SHA:
+    ref в workflow — exact commit из fah-work main (замерженный канон), а не
+    head открытого PR; отдельный CI-шаг проверяет, что он предок origin/main."""
+
+    # Текущий пин: fah-work main 4cc1a89. WORK_PARITY_REF должен совпадать с
+    # ref в .github/workflows/test.yml (это проверяет
+    # test_workflow_pin_matches_parity_contract).
+    WORK_PARITY_REF = "4cc1a89de8ffd9dc5d8daa7ac2e6240506a81261"
+    # sha256 fah-work scripts/structured_memory.py на этом коммите. Меняется
+    # только вместе с реальным изменением work-копии, не при бампе ref.
+    WORK_PARITY_SHA256 = (
+        "4c5ce8b83a153924a554dca0741a64987c04164b194c931d0d4302e40976633a"
+    )
+
+    def test_workflow_pin_matches_parity_contract(self) -> None:
+        # Без PyYAML: parity-джоба в CI не ставит requirements.txt.
+        text = (ROOT / ".github" / "workflows" / "test.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("repository: free-autonomy-harness/fah-work", text)
+        self.assertIn(f"ref: {self.WORK_PARITY_REF}", text)
+        self.assertIn("fetch-depth: 0", text)
+        self.assertIn("Parity pin must be on fah-work main", text)
+        self.assertIn("git merge-base --is-ancestor HEAD origin/main", text)
 
     def _validate_outcome(self, validator, lesson: dict, *, strict: bool):
         try:
@@ -999,9 +1194,18 @@ class SchemaParityTest(unittest.TestCase):
         if not checkout:
             self.skipTest("HARNESS_WORK_CHECKOUT is not set")
         work_scripts = Path(checkout) / "scripts"
+        work_copy = work_scripts / "structured_memory.py"
         self.assertTrue(
-            (work_scripts / "structured_memory.py").exists(),
+            work_copy.exists(),
             f"structured_memory.py missing in work checkout: {work_scripts}",
+        )
+        digest = hashlib.sha256(work_copy.read_bytes()).hexdigest()
+        self.assertEqual(
+            digest,
+            self.WORK_PARITY_SHA256,
+            "fah-work checkout content != pinned parity content; bump "
+            "WORK_PARITY_SHA256 together with the ref in "
+            ".github/workflows/test.yml (ref alone is only a locator)",
         )
         bundled = load_validator(WORK_SCRIPTS)
         work = load_validator(work_scripts)
