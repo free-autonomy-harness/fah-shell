@@ -83,10 +83,41 @@ def load_validator(work_scripts: Path) -> Any:
     )
 
 
+def _clean_unpaired_surrogates(value: Any) -> Any:
+    """Непарные суррогаты из JSON-escape'ов (\\ud800) → U+FFFD.
+
+    `json.loads` принимает одиночный суррогат (формально допустимый escape),
+    но такой текст нельзя закодировать в utf-8: снапшот, отчёт и EXPERIENCE
+    пишутся в utf-8, и публикация падала бы `UnicodeEncodeError` с трейсбеком
+    вместо контролируемого результата. Парные суррогаты `json.loads` уже
+    собрал в обычный astral-символ, поэтому здесь остаются только непарные;
+    замена на U+FFFD — та же политика tolerance, что `errors="replace"` у
+    остальных читателей текста в репозитории.
+    """
+    if isinstance(value, str):
+        return "".join(
+            "\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in value
+        )
+    if isinstance(value, dict):
+        return {
+            _clean_unpaired_surrogates(key): _clean_unpaired_surrogates(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_clean_unpaired_surrogates(item) for item in value]
+    return value
+
+
 def load_draft(path: Path) -> list[dict[str, Any]]:
+    # Битый JSON: ValueError покрывает JSONDecodeError и UnicodeDecodeError
+    # (невалидные байты), а также ValueError от гигантского integer-литерала;
+    # RecursionError — патологическую вложенность. Всё это контролируемая
+    # ошибка ввода, а не трейсбек.
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = _clean_unpaired_surrogates(
+            json.loads(path.read_text(encoding="utf-8"))
+        )
+    except (OSError, ValueError, RecursionError) as exc:
         raise HarnessError(f"draft {path} is not valid JSON: {exc}") from exc
     if isinstance(raw, dict):
         raw = raw.get("lessons")
@@ -98,9 +129,13 @@ def load_draft(path: Path) -> list[dict[str, Any]]:
 def load_snapshot(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"version": "empty", "lessons": []}
+    # См. load_draft: ValueError (JSONDecodeError/UnicodeDecodeError/огромный
+    # int) и RecursionError (вложенность) — это битый JSON, а не трейсбек.
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = _clean_unpaired_surrogates(
+            json.loads(path.read_text(encoding="utf-8"))
+        )
+    except (OSError, ValueError, RecursionError) as exc:
         raise HarnessError(f"snapshot {path} is not valid JSON: {exc}") from exc
     if (
         not isinstance(raw, dict)
@@ -110,6 +145,9 @@ def load_snapshot(path: Path) -> dict[str, Any]:
         raise HarnessError(
             f"snapshot {path} must contain a lessons list of objects"
         )
+    # Снапшот мог быть написан вручную без version: пустая версия вместо
+    # KeyError при публикации (noop сохраняет прежний файл, version_after="")
+    raw.setdefault("version", "")
     return raw
 
 

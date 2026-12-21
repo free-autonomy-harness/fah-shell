@@ -286,6 +286,83 @@ class PublishTest(unittest.TestCase):
         with self.assertRaises(HarnessError):
             self.publish()
 
+    def test_undecodable_draft_bytes_is_harness_error(self) -> None:
+        # Невалидный utf-8 (обрезанная запись/бинарный мусор) раньше вылетал
+        # UnicodeDecodeError мимо HarnessError → трейсбек в main().
+        self.draft.write_bytes(b'[{"id": "\xff\xfe"}]')
+        with self.assertRaises(HarnessError):
+            self.publish()
+
+    def test_undecodable_snapshot_bytes_is_harness_error(self) -> None:
+        self.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot.write_bytes(b'{"version": "v", "lessons": []}\xff\xfe')
+        with self.assertRaises(HarnessError):
+            self.publish()
+
+    def test_huge_integer_literal_is_harness_error(self) -> None:
+        # int-лимит Python отдаёт ValueError из json.loads, а не JSONDecodeError.
+        self.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot.write_bytes(
+            b'{"version": "v", "lessons": [], "counter": ' + b"9" * 5000 + b"}"
+        )
+        with self.assertRaises(HarnessError):
+            self.publish()
+
+    def test_deeply_nested_json_is_harness_error(self) -> None:
+        # Патологическая вложенность: json.loads → RecursionError.
+        self.draft.write_bytes(b"[" * 100000 + b"]" * 100000)
+        with self.assertRaises(HarnessError):
+            self.publish()
+
+    def test_snapshot_without_version_is_published_with_empty_version(self) -> None:
+        # Раньше snapshot["version"] давал KeyError (и до, и после записи файла).
+        self.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot.write_text(
+            json.dumps({"lessons": [valid_lesson(id="old-lesson")]}),
+            encoding="utf-8",
+        )
+        self.draft.write_text("[]", encoding="utf-8")
+        report = self.publish()
+        self.assertEqual(report["version_before"], "")
+        self.assertTrue(report["noop"])
+        # И с добавлением: версия вычисляется, KeyError нет.
+        self.draft.write_text(
+            json.dumps(
+                {"lessons": [valid_lesson(id="new-lesson", action="unique new action")]}
+            ),
+            encoding="utf-8",
+        )
+        report = self.publish()
+        self.assertIn("new-lesson", report["added"])
+        self.assertTrue(report["version_after"].startswith("2026-12-17."))
+
+    def test_lone_surrogate_in_snapshot_is_replaced_not_crash(self) -> None:
+        # "\ud800" — формально валидный JSON-escape: json.loads его принимает,
+        # но utf-8 encode падал UnicodeEncodeError при записи EXPERIENCE.
+        self.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        lesson = valid_lesson(id="legacy-lesson")
+        lesson["symptom"] = "\ud800 broken unicode"
+        self.snapshot.write_text(
+            json.dumps({"version": "v", "lessons": [lesson]}),
+            encoding="ascii",  # суррогат останется escape'ом в файле
+        )
+        self.draft.write_text("[]", encoding="utf-8")
+        report = self.publish()
+        self.assertTrue(report["noop"])
+        experience = (self.snapshot.parent / "EXPERIENCE.md").read_text(encoding="utf-8")
+        self.assertIn("legacy-lesson", experience)
+        self.assertIn("\ufffd", experience)
+        # Суррогат в draft: урок публикуется уже с U+FFFD, файл пишется в utf-8.
+        self.draft.write_text(
+            json.dumps({"lessons": [valid_lesson(id="new-lesson", action="\udc00 x")]}),
+            encoding="ascii",
+        )
+        report = self.publish()
+        self.assertIn("new-lesson", report["added"])
+        data = json.loads(self.snapshot.read_text(encoding="utf-8"))
+        stored = next(item for item in data["lessons"] if item["id"] == "new-lesson")
+        self.assertIn("\ufffd", stored["action"])
+
     def test_non_dict_snapshot_lesson_is_harness_error(self) -> None:
         # Раньше item.get("id") на строке давал AttributeError.
         self.snapshot.parent.mkdir(parents=True, exist_ok=True)
