@@ -135,6 +135,8 @@ def _field_bool(value: Any, field: str) -> bool | None:
 def _field_int(value: Any, field: str, *, minimum: int = 0) -> int | None:
     if value is None:
         return None
+    # bool -- подкласс int: JSON true/false отклоняем явно, иначе k=true
+    # превратился бы в 1 и attempts=true. Проверка строго до isinstance(int).
     if isinstance(value, bool):
         raise BenchmarkError(f"{field}: ожидается целое число, получено {value!r}")
     if isinstance(value, int):
@@ -1284,7 +1286,17 @@ def _mode_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     lessons_known = [r.get("lessons_selected") for r in rows if r.get("lessons_selected") is not None]
     costs_known = [r.get("cost_usd") for r in rows if r.get("cost_usd") is not None]
     cost_unknown = len(rows) - len(costs_known)
-    known_cost_total = round(sum(float(c) for c in costs_known), 4)
+    # Конечные слагаемые могут переполнить float при суммировании
+    # (1e308 + 1e308 = inf): публиковать Infinity нельзя, это ошибка данных.
+    try:
+        known_cost_total = math.fsum(float(c) for c in costs_known)
+    except OverflowError as exc:
+        raise BenchmarkError("cost_usd: сумма стоимости переполнила диапазон float") from exc
+    if not math.isfinite(known_cost_total):
+        raise BenchmarkError(
+            f"cost_usd: сумма стоимости не конечна ({known_cost_total!r})"
+        )
+    known_cost_total = round(known_cost_total, 4)
     return {
         # --- ключи агрегата ab_report.by_mode (совместимость)
         "runs": len(rows),

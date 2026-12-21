@@ -177,7 +177,13 @@ def write_stub_lab(path: Path) -> Path:
         if scenario == "wrong_model":
             solver, seed = "other/model", 7
         k_text = os.environ.get("AB_STUB_K", "1")
-        k = None if k_text == "null" else int(k_text)
+        if k_text == "null":
+            k = None
+        elif k_text in ("true", "false"):
+            # JSON bool как в живом отчёте: bool -- подкласс int в Python.
+            k = k_text == "true"
+        else:
+            k = int(k_text)
         report = {
             "schema": "harness2-lab-report/v2",
             "status": status,
@@ -842,6 +848,15 @@ class JobBenchLabRunnerTest(unittest.TestCase):
                 self.subset.tasks[0], "baseline", self.subset
             )
 
+    def test_boolean_lab_k_is_rejected(self) -> None:
+        """JSON true/false — не int: k=true не должен дать lab_k=1/attempts=true."""
+        for value in ("true", "false"):
+            with self.subTest(k=value):
+                with self.assertRaises(BenchmarkError):
+                    self._runner(env_overrides={"AB_STUB_K": value}).run_task(
+                        self.subset.tasks[0], "baseline", self.subset
+                    )
+
     def test_all_provider_key_aliases_reach_lab_unchanged(self) -> None:
         """Multi-key: каждый живой алиас ключа доходит до lab как есть.
 
@@ -1234,6 +1249,29 @@ class HostileInputTest(unittest.TestCase):
                     {"task_id": T1, "mode": "retrieved"},
                 ],
                 tasks=self.subset.tasks[:1],
+            )
+
+    def test_boolean_is_not_an_int(self) -> None:
+        """bool -- подкласс int, но JSON true/false не должны давать 1/0."""
+        from scripts.ab_benchmark import _field_int
+
+        for value in (True, False):
+            with self.subTest(value=value):
+                with self.assertRaises(BenchmarkError):
+                    _field_int(value, "k", minimum=1)
+        self.assertEqual(_field_int(0, "graded"), 0)
+        self.assertEqual(_field_int("2", "k", minimum=1), 2)
+
+    def test_cost_sum_overflow_fails_closed(self) -> None:
+        """Сумма конечных cost не публикует Infinity: переполнение -> ошибка."""
+        with self.assertRaisesRegex(BenchmarkError, "cost_usd"):
+            build_benchmark_report(
+                self.subset,
+                [
+                    {"task_id": T1, "mode": "baseline", "cost_usd": 1e308},
+                    {"task_id": T2, "mode": "baseline", "cost_usd": 1e308},
+                ],
+                tasks=self.subset.tasks[:2],
             )
 
     def test_deeply_nested_lab_stdout_is_not_a_traceback(self) -> None:
