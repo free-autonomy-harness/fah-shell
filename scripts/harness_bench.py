@@ -90,7 +90,12 @@ def _field_int(value: Any, field: str, *, minimum: int = 0) -> int | None:
     if isinstance(value, int):
         number = value
     elif isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
-        number = int(value.strip())
+        try:
+            number = int(value.strip())
+        except ValueError as exc:
+            # int() отказывается от строк длиннее лимита цифр (Python 3.11+):
+            # это ошибка входа, а не трейсбек наружу.
+            raise BenchError(f"{field}: слишком длинное целое число") from exc
     else:
         raise BenchError(f"{field}: ожидается целое число, получено {value!r}")
     if number < minimum:
@@ -135,10 +140,15 @@ def _rate(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4)
 
 
-def _avg(values: list[float]) -> float | None:
+def _avg(values: list[int | float]) -> float | None:
     if not values:
         return None
-    return round(sum(values) / len(values), 2)
+    try:
+        return round(sum(values) / len(values), 2)
+    except OverflowError as exc:
+        # Огромное целое (attempts/retry_count) не представимо float:
+        # это ошибка входа отчёта, а не трейсбек.
+        raise BenchError("aggregate: число вне представимого диапазона float") from exc
 
 
 # --------------------------------------------------------------------------- manifest
@@ -249,19 +259,37 @@ def parse_manifest(data: Any) -> BenchManifest:
     return BenchManifest(name=name, tasks=tuple(tasks))
 
 
+def _load_json_file(path: str | Path, what: str) -> Any:
+    """Прочитать локальный JSON fail-closed: любая ошибка входа → BenchError.
+
+    ``json.loads`` на гигантском целом числе поднимает ValueError (лимит цифр
+    int в Python 3.11+), а на глубоко вложенном документе — RecursionError.
+    Оба случая обязаны быть контролируемой ошибкой входа, а не трейсбеком;
+    JSONDecodeError (подкласс ValueError) ловится отдельно ради точного
+    сообщения.
+    """
+    file_path = Path(path)
+    try:
+        text = file_path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise BenchError(f"{what}: файл не найден: {file_path}") from exc
+    except UnicodeDecodeError as exc:
+        raise BenchError(f"{what}: не читается UTF-8 текст ({file_path}): {exc}") from exc
+    except OSError as exc:
+        raise BenchError(f"{what}: не читается файл ({file_path}): {exc}") from exc
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise BenchError(f"{what}: не читается JSON ({file_path}): {exc}") from exc
+    except RecursionError as exc:
+        raise BenchError(f"{what}: слишком глубокая вложенность JSON ({file_path})") from exc
+    except ValueError as exc:
+        raise BenchError(f"{what}: недопустимое число в JSON ({file_path}): {exc}") from exc
+
+
 def load_manifest(path: str | Path) -> BenchManifest:
     """Загрузить манифест с диска (только локальный файл, без сети)."""
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise BenchError(f"manifest: файл не найден: {path}") from exc
-    except json.JSONDecodeError as exc:
-        raise BenchError(f"manifest: не читается JSON ({path}): {exc}") from exc
-    except UnicodeDecodeError as exc:
-        raise BenchError(f"manifest: не читается UTF-8 текст ({path}): {exc}") from exc
-    except OSError as exc:
-        raise BenchError(f"manifest: не читается файл ({path}): {exc}") from exc
-    return parse_manifest(raw)
+    return parse_manifest(_load_json_file(path, "manifest"))
 
 
 # --------------------------------------------------------------------------- results
@@ -434,10 +462,10 @@ def _leg_metrics(rows: list[TaskResult]) -> dict[str, Any]:
             sum(1 for row in rows if row.verify_passed is True), len(verify_known)
         ),
         "attempts_total": sum(attempts) if attempts else None,
-        "attempts_avg": _avg([float(value) for value in attempts]),
+        "attempts_avg": _avg(attempts),
         "patch_total_size": sum(patches) if patches else None,
         "retry_rate": _rate(sum(1 for row in retry_known if row.retried), len(retry_known)),
-        "avg_retry_count": _avg([float(value) for value in retry_counts]),
+        "avg_retry_count": _avg(retry_counts),
         "merged_count": sum(1 for row in merged_known if row.merged is True),
         "merged_rate": _rate(
             sum(1 for row in merged_known if row.merged is True), len(merged_known)
@@ -701,16 +729,7 @@ def write_report(report: Mapping[str, Any], out_dir: str | Path) -> dict[str, Pa
 # --------------------------------------------------------------------------- fixtures
 def load_fixtures(path: str | Path) -> list[dict[str, Any]]:
     """Загрузить локальные фикстуры результатов (офлайн-исполнение slice 1)."""
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise BenchError(f"fixtures: файл не найден: {path}") from exc
-    except json.JSONDecodeError as exc:
-        raise BenchError(f"fixtures: не читается JSON ({path}): {exc}") from exc
-    except UnicodeDecodeError as exc:
-        raise BenchError(f"fixtures: не читается UTF-8 текст ({path}): {exc}") from exc
-    except OSError as exc:
-        raise BenchError(f"fixtures: не читается файл ({path}): {exc}") from exc
+    raw = _load_json_file(path, "fixtures")
     if not isinstance(raw, dict):
         raise BenchError("fixtures: ожидается JSON-объект {schema, results}")
     unknown = set(raw) - _FIXTURES_KEYS
