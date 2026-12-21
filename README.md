@@ -251,6 +251,10 @@ retry rate, verify success, реальный merge rate, размер патча
 пинах и полных парах). Поля строк и агрегатов повторяют контракт
 `ab_report.py` (`rows`/`by_mode`/`by_pair`/`baseline_check`, unknown =
 `None`), поэтому benchmark-строки читаются теми же потребителями полей.
+`cost_usd` неизвестной стоимости остаётся `None` (не 0.0), а
+`total_cost_usd` агрегата известен только при полном покрытии
+(`known_cost_usd_total`/`cost_usd_unknown`); `retry_count > attempts`
+отвергается как несогласованные данные.
 
 #### Исполнение lab (slice 2): режимы, парсинг, таймауты
 

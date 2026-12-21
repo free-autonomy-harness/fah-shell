@@ -1242,6 +1242,57 @@ class HostileInputTest(unittest.TestCase):
         self.assertIsNone(_extract_lab_report_json("[" * 200_000))
         self.assertIsNone(_extract_lab_report_json('{"a":' * 200_000))
 
+    def test_lone_surrogate_replaced_not_crashing(self) -> None:
+        subset = parse_subset(subset_data(tasks=[{"task_id": T1 + "\ud800", "domain": DOMAIN}]))
+        task = subset.tasks[0]
+        self.assertNotIn("\ud800", task.task_id)
+        self.assertTrue(task.task_id.endswith("\ufffd"))
+        self.assertRegex(subset.subset_sha256(), r"^[0-9a-f]{64}$")
+        row = normalize_task_result(
+            {"task_id": task.task_id, "mode": "baseline",
+             "patch_ref": "p\ud800", "log_ref": "\ud800", "retry_reason": "\ud800"},
+            subset, task, "baseline",
+        )
+        self.assertEqual(row["patch_ref"], "p\ufffd")
+        self.assertEqual(row["log_ref"], "\ufffd")
+        self.assertEqual(row["retry_reason"], "\ufffd")
+        report = build_benchmark_report(
+            subset,
+            [{"task_id": task.task_id, "mode": "baseline"},
+             {"task_id": task.task_id, "mode": "retrieved"}],
+            tasks=[task],
+        )
+        # Итоговый отчёт и markdown обязаны кодироваться в UTF-8 без ошибок.
+        json.dumps(report, ensure_ascii=False).encode("utf-8")
+        render_markdown(report).encode("utf-8")
+
+    def test_retry_count_above_attempts_rejected(self) -> None:
+        with self.assertRaisesRegex(BenchmarkError, "retry_count"):
+            normalize_task_result(
+                {"task_id": T1, "mode": "baseline", "attempts": 1, "retry_count": 5},
+                self.subset, self.task, "baseline",
+            )
+        # Проверка именно на строгое превышение: равенство не запрещается.
+        row = normalize_task_result(
+            {"task_id": T1, "mode": "baseline", "attempts": 2, "retry_count": 2},
+            self.subset, self.task, "baseline",
+        )
+        self.assertEqual(row["retry_count"], 2)
+
+    def test_render_markdown_tolerates_hand_built_report(self) -> None:
+        text = render_markdown({
+            "manifest": [1],
+            "by_mode": {"baseline": "x",
+                        "retrieved": {"pass_rate": "x", "attempts_avg": float("inf")}},
+            "rows": [1, {"task_id": {"a": 1}, "patch_ref": {"b": 2}}],
+            "comparison": {"regressions": [1, None], "improvements": "x",
+                           "pin_mismatches": 5},
+            "baseline_check": "single violation",
+        })
+        self.assertIn("# Benchmark", text)
+        self.assertIn("1, None", text)
+        self.assertIn("single violation", text)
+
 
 if __name__ == "__main__":
     unittest.main()

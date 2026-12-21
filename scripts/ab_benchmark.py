@@ -85,6 +85,7 @@ BACKENDS = (
     "fixture",
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{40}$")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _SLUG_RE = re.compile(r"[^A-Za-z0-9]+")
 # harness2_lab.sh принимает HARNESS2_MAX_TASKS только в диапазоне 1..3.
 JOBBENCH_MAX_TASKS_PER_RUN = 3
@@ -168,12 +169,23 @@ def _field_float(value: Any, field: str) -> float | None:
     return number
 
 
+def _safe_text(value: str) -> str:
+    """Заменить lone surrogate на U+FFFD: строка остаётся валидным UTF-8.
+
+    JSON допускает escape вида ``"\\ud800"``, но такая строка не кодируется в
+    UTF-8 и позже роняет sha256/запись отчёта. Замена (как ``errors=replace``
+    при чтении внешних данных) сохраняет длину смыслового текста и не даёт
+    трейсбеку; валидный unicode не меняется.
+    """
+    return _SURROGATE_RE.sub("\ufffd", value)
+
+
 def _field_str(value: Any, field: str) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
         raise BenchmarkError(f"{field}: ожидается строка, получено {type(value).__name__}")
-    text = value.strip()
+    text = _safe_text(value).strip()
     return text or None
 
 
@@ -543,6 +555,13 @@ def normalize_task_result(
         retry_count = max(0, pr_iterations - 1)
     if retry_count is None and attempts_present:
         retry_count = max(0, attempts - 1)
+    if retry_count is not None and attempts is not None and retry_count > attempts:
+        # Явный retry_count не может превышать число попыток: это несогласованные
+        # данные отчёта, а не повод молча завысить retry-метрики.
+        raise BenchmarkError(
+            f"result[{task.task_id}/{mode}].retry_count: {retry_count} "
+            f"больше attempts {attempts}"
+        )
     retried = (retry_count > 0) if retry_count is not None else None
 
     patch_ref = (
@@ -796,7 +815,7 @@ def _lab_reason_text(parts: Iterable[Any]) -> str | None:
     for part in parts:
         if part is None:
             continue
-        text = redact_text(str(part)).strip()
+        text = redact_text(_safe_text(str(part))).strip()
         if text and text not in bits:
             bits.append(" ".join(text.split()))
     if not bits:
@@ -1449,9 +1468,22 @@ def _fmt_num(value: Any) -> str:
     return "—" if value is None else str(value)
 
 
+def _as_mapping(value: Any) -> dict[str, Any]:
+    """Только реальный mapping: ручной/битый отчёт не должен ронять рендер."""
+    return value if isinstance(value, dict) else {}
+
+
+def _as_items(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def _join_items(value: Any) -> str:
+    return ", ".join(str(item) for item in _as_items(value)) or "—"
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     report = redact_obj(report)
-    manifest = report.get("manifest") or {}
+    manifest = _as_mapping(report.get("manifest"))
     lines = [
         "# Benchmark для A/B (#195): baseline vs retrieved",
         "",
@@ -1465,7 +1497,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         "revert rate | avg patch | avg attempts | avg wall, с | cost, $ |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for mode, agg in (report.get("by_mode") or {}).items():
+    for mode, agg in _as_mapping(report.get("by_mode")).items():
+        if not isinstance(agg, dict):
+            continue
         lines.append(
             f"| {mode} | {agg.get('runs')} "
             f"| {_fmt_rate(agg.get('pass_rate'))} "
@@ -1479,7 +1513,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {agg.get('total_cost_usd') if agg.get('total_cost_usd') is not None else 'unknown'} |"
         )
 
-    comparison = report.get("comparison") or {}
+    comparison = _as_mapping(report.get("comparison"))
     lines += [
         "",
         "## Сравнение по задачам (quality, не только wall time)",
@@ -1489,9 +1523,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- pass rate delta (retrieved − baseline): "
         f"{comparison.get('pass_rate_delta') if comparison.get('pass_rate_delta') is not None else '—'}",
         f"- regressions: {comparison.get('regression_count')} "
-        f"({', '.join(comparison.get('regressions') or []) or '—'})",
+        f"({_join_items(comparison.get('regressions'))})",
         f"- improvements: {comparison.get('improvement_count')} "
-        f"({', '.join(comparison.get('improvements') or []) or '—'})",
+        f"({_join_items(comparison.get('improvements'))})",
         f"- pinning_ok: {_fmt_bool(comparison.get('pinning_ok'))}, "
         f"comparable: {_fmt_bool(comparison.get('comparable'))}",
         "",
@@ -1499,7 +1533,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         "patch_size | patch_ref | merge_sha |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for row in report.get("rows") or []:
+    for row in _as_items(report.get("rows")):
+        if not isinstance(row, dict):
+            continue
         lines.append(
             f"| {row.get('task_id')} | {row.get('mode')} "
             f"| {_fmt_bool(row.get('passed'))} "
@@ -1514,10 +1550,11 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     violations = report.get("baseline_check")
     if violations is not None:
+        items = [violations] if isinstance(violations, str) else _as_items(violations)
         lines += ["", "## Проверка пинов и полноты пар", ""]
-        if violations:
+        if items:
             lines.append("Нарушения:")
-            lines += [f"- {v}" for v in violations]
+            lines += [f"- {v}" for v in items]
         else:
             lines.append(
                 "Нарушений нет: модель/seed/base SHA совпадают с пином манифеста, "
