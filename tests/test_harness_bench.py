@@ -66,6 +66,11 @@ SECRET_PATTERNS = (
     r"xox[baprs]-[A-Za-z0-9-]{10,}",
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
 )
+# Python 3.11+ ограничивает число цифр при int()/json.loads; если лимит выключен
+# (sys.set_int_max_str_digits(0) или старый Python), huge-int кейсы не применимы.
+INT_DIGIT_LIMIT_ACTIVE = (
+    hasattr(sys, "get_int_max_str_digits") and sys.get_int_max_str_digits() > 0
+)
 
 
 def make_task(task_id: str = "demo/t1", *, seed: int = 42, base_sha: str = BASE,
@@ -285,6 +290,63 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(first.task_ids, second.task_ids)
         self.assertEqual(first.sha256(), second.sha256())
         self.assertEqual(parse_manifest(first.canonical()).sha256(), first.sha256())
+
+
+class HostileInputTest(unittest.TestCase):
+    """Враждебные JSON/числа: fail-closed BenchError, никогда не трейсбек."""
+
+    def _json_file(self, payload: str) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "input.json"
+        path.write_text(payload, encoding="utf-8")
+        return path
+
+    @unittest.skipUnless(INT_DIGIT_LIMIT_ACTIVE, "лимит цифр int отключён в окружении")
+    def test_manifest_huge_integer_literal_fails_closed(self) -> None:
+        path = self._json_file('{"n": ' + "9" * 5000 + "}")
+        with self.assertRaisesRegex(BenchError, "число"):
+            load_manifest(path)
+
+    @unittest.skipUnless(INT_DIGIT_LIMIT_ACTIVE, "лимит цифр int отключён в окружении")
+    def test_fixtures_huge_integer_literal_fails_closed(self) -> None:
+        path = self._json_file(
+            '{"results": [{"id": "t", "leg": "baseline", "attempts": ' + "9" * 5000 + "}]}"
+        )
+        with self.assertRaisesRegex(BenchError, "число"):
+            load_fixtures(path)
+
+    @unittest.skipUnless(INT_DIGIT_LIMIT_ACTIVE, "лимит цифр int отключён в окружении")
+    def test_manifest_huge_integer_string_field_fails_closed(self) -> None:
+        data = {
+            "schema": SCHEMA_MANIFEST,
+            "name": "hostile",
+            "tasks": [
+                {
+                    "id": "t",
+                    "issue_body": "body",
+                    "base_sha": BASE,
+                    "model_pin": "m/x",
+                    "seed": "9" * 5000,
+                }
+            ],
+        }
+        with self.assertRaisesRegex(BenchError, "длинное целое"):
+            parse_manifest(data)
+
+    @unittest.skipIf(sys.getrecursionlimit() >= 100_000, "recursion limit слишком высок")
+    def test_manifest_deeply_nested_json_fails_closed(self) -> None:
+        path = self._json_file("[" * 200_000 + "]" * 200_000)
+        with self.assertRaisesRegex(BenchError, "вложенность"):
+            load_manifest(path)
+
+    def test_manifest_invalid_utf8_fails_closed(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "input.json"
+        path.write_bytes(b"\xff\xfe")
+        with self.assertRaisesRegex(BenchError, "UTF-8"):
+            load_manifest(path)
 
 
 class OrderingTest(unittest.TestCase):
