@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -84,6 +85,7 @@ BACKENDS = (
     "fixture",
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{40}$")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _SLUG_RE = re.compile(r"[^A-Za-z0-9]+")
 # harness2_lab.sh принимает HARNESS2_MAX_TASKS только в диапазоне 1..3.
 JOBBENCH_MAX_TASKS_PER_RUN = 3
@@ -133,12 +135,19 @@ def _field_bool(value: Any, field: str) -> bool | None:
 def _field_int(value: Any, field: str, *, minimum: int = 0) -> int | None:
     if value is None:
         return None
+    # bool -- подкласс int: JSON true/false отклоняем явно, иначе k=true
+    # превратился бы в 1 и attempts=true. Проверка строго до isinstance(int).
     if isinstance(value, bool):
         raise BenchmarkError(f"{field}: ожидается целое число, получено {value!r}")
     if isinstance(value, int):
         number = value
     elif isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
-        number = int(value.strip())
+        try:
+            number = int(value.strip())
+        except ValueError as exc:
+            # int() отказывается от строк длиннее лимита цифр (Python 3.11+):
+            # это ошибка входа, а не трейсбек наружу.
+            raise BenchmarkError(f"{field}: слишком длинное целое число") from exc
     else:
         raise BenchmarkError(f"{field}: ожидается целое число, получено {value!r}")
     if number < minimum:
@@ -151,9 +160,26 @@ def _field_float(value: Any, field: str) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BenchmarkError(f"{field}: ожидается число, получено {value!r}")
-    if value < 0:
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise BenchmarkError(f"{field}: число вне представимого диапазона float") from exc
+    if not math.isfinite(number):
+        raise BenchmarkError(f"{field}: ожидается конечное число, получено {value!r}")
+    if number < 0:
         raise BenchmarkError(f"{field}: отрицательное значение {value!r}")
-    return float(value)
+    return number
+
+
+def _safe_text(value: str) -> str:
+    """Заменить lone surrogate на U+FFFD: строка остаётся валидным UTF-8.
+
+    JSON допускает escape вида ``"\\ud800"``, но такая строка не кодируется в
+    UTF-8 и позже роняет sha256/запись отчёта. Замена (как ``errors=replace``
+    при чтении внешних данных) сохраняет длину смыслового текста и не даёт
+    трейсбеку; валидный unicode не меняется.
+    """
+    return _SURROGATE_RE.sub("\ufffd", value)
 
 
 def _field_str(value: Any, field: str) -> str | None:
@@ -161,7 +187,7 @@ def _field_str(value: Any, field: str) -> str | None:
         return None
     if not isinstance(value, str):
         raise BenchmarkError(f"{field}: ожидается строка, получено {type(value).__name__}")
-    text = value.strip()
+    text = _safe_text(value).strip()
     return text or None
 
 
@@ -191,10 +217,15 @@ def _rate(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4)
 
 
-def _avg(values: list[float]) -> float | None:
+def _avg(values: list[int | float]) -> float | None:
     if not values:
         return None
-    return round(sum(values) / len(values), 2)
+    try:
+        return round(sum(values) / len(values), 2)
+    except OverflowError as exc:
+        # Огромное целое (attempts/retry/patch_size) не представимо float:
+        # это ошибка входа отчёта, а не трейсбек.
+        raise BenchmarkError("aggregate: число вне представимого диапазона float") from exc
 
 
 # --------------------------------------------------------------------------- subset
@@ -361,17 +392,37 @@ def parse_subset(data: Any) -> BenchmarkSubset:
     )
 
 
+def _load_json_file(path: str | Path, what: str) -> Any:
+    """Прочитать локальный JSON fail-closed: любая ошибка входа → BenchmarkError.
+
+    ``json.loads`` на гигантском целом числе поднимает ValueError (лимит цифр
+    int в Python 3.11+), а на глубоко вложенном документе — RecursionError.
+    Оба случая обязаны быть контролируемой ошибкой входа, а не трейсбеком;
+    JSONDecodeError (подкласс ValueError) ловится отдельно ради точного
+    сообщения, UnicodeDecodeError — до ValueError.
+    """
+    file_path = Path(path)
+    try:
+        text = file_path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise BenchmarkError(f"{what}: файл не найден: {file_path}") from exc
+    except UnicodeDecodeError as exc:
+        raise BenchmarkError(f"{what}: не читается UTF-8 текст ({file_path}): {exc}") from exc
+    except OSError as exc:
+        raise BenchmarkError(f"{what}: не читается файл ({file_path}): {exc}") from exc
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise BenchmarkError(f"{what}: не читается JSON ({file_path}): {exc}") from exc
+    except RecursionError as exc:
+        raise BenchmarkError(f"{what}: слишком глубокая вложенность JSON ({file_path})") from exc
+    except ValueError as exc:
+        raise BenchmarkError(f"{what}: недопустимое число в JSON ({file_path}): {exc}") from exc
+
+
 def load_subset(path: Path) -> BenchmarkSubset:
     """Загрузить subset JSON с диска (только локальный файл, без сети)."""
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise BenchmarkError(f"subset: файл не найден: {path}") from exc
-    except json.JSONDecodeError as exc:
-        raise BenchmarkError(f"subset: не читается JSON ({path}): {exc}") from exc
-    except OSError as exc:
-        raise BenchmarkError(f"subset: не читается файл ({path}): {exc}") from exc
-    return parse_subset(raw)
+    return parse_subset(_load_json_file(path, "subset"))
 
 
 def select_tasks(
@@ -434,14 +485,7 @@ def _validate_raw_result(raw: Any, where: str) -> dict[str, Any]:
 
 def load_fixture_results(path: Path) -> list[dict[str, Any]]:
     """Загрузить локальные фикстуры результатов (офлайн slice-1 исполнение)."""
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise BenchmarkError(f"fixtures: файл не найден: {path}") from exc
-    except json.JSONDecodeError as exc:
-        raise BenchmarkError(f"fixtures: не читается JSON ({path}): {exc}") from exc
-    except OSError as exc:
-        raise BenchmarkError(f"fixtures: не читается файл ({path}): {exc}") from exc
+    raw = _load_json_file(path, "fixtures")
     if not isinstance(raw, dict):
         raise BenchmarkError("fixtures: ожидается JSON-объект {schema, results}")
     schema = raw.get("schema")
@@ -505,12 +549,21 @@ def normalize_task_result(
 
     pr_iterations = _field_int(raw.get("pr_iterations"), "pr_iterations")
     attempts_present = raw.get("attempts") is not None
-    attempts = _field_int(raw.get("attempts"), "attempts") or 0
+    # Unknown остаётся None и не превращается в ложный 0: агрегаты (avg_attempts)
+    # пропускают None, а 0 считали бы реальной попыткой.
+    attempts = _field_int(raw.get("attempts"), "attempts")
     retry_count = _field_int(raw.get("retry_count"), "retry_count")
     if retry_count is None and pr_iterations is not None:
         retry_count = max(0, pr_iterations - 1)
     if retry_count is None and attempts_present:
         retry_count = max(0, attempts - 1)
+    if retry_count is not None and attempts is not None and retry_count > attempts:
+        # Явный retry_count не может превышать число попыток: это несогласованные
+        # данные отчёта, а не повод молча завысить retry-метрики.
+        raise BenchmarkError(
+            f"result[{task.task_id}/{mode}].retry_count: {retry_count} "
+            f"больше attempts {attempts}"
+        )
     retried = (retry_count > 0) if retry_count is not None else None
 
     patch_ref = (
@@ -544,7 +597,7 @@ def normalize_task_result(
         "wall_time_s": wall if wall is not None else 0.0,
         "api_calls": _field_int(raw.get("api_calls"), "api_calls") or 0,
         "tokens": _field_int(raw.get("tokens"), "tokens") or 0,
-        "cost_usd": cost if cost is not None else 0.0,
+        "cost_usd": cost,
         "lessons_selected": lessons,
         "lessons_skipped": _field_int(raw.get("lessons_skipped"), "lessons_skipped") or 0,
         "playbook": False,
@@ -727,7 +780,9 @@ def _extract_lab_report_json(text: str) -> dict[str, Any] | None:
     if stripped:
         try:
             data = json.loads(stripped)
-        except ValueError:
+        except (ValueError, RecursionError):
+            # Глубоко вложенный мусор: json падает RecursionError, а не
+            # ValueError; отчёт в таком stdout не ищем (fail-closed).
             data = None
         if isinstance(data, dict):
             return data
@@ -740,6 +795,8 @@ def _extract_lab_report_json(text: str) -> dict[str, Any] | None:
             break
         try:
             obj, end = decoder.raw_decode(text[start:])
+        except RecursionError:
+            break
         except ValueError:
             index = start + 1
             continue
@@ -760,7 +817,7 @@ def _lab_reason_text(parts: Iterable[Any]) -> str | None:
     for part in parts:
         if part is None:
             continue
-        text = redact_text(str(part)).strip()
+        text = redact_text(_safe_text(str(part))).strip()
         if text and text not in bits:
             bits.append(" ".join(text.split()))
     if not bits:
@@ -789,7 +846,10 @@ class JobBenchLabRunner:
     Маппинг lab -> per-task (подробно в README): passed = rc==0 и
     status==success и graded>=1 и score==1.0; verify_passed — то же
     условие (в lab-отчёте нет отдельного verify-suite, есть только
-    judge-оценки); attempts=1 (k=1); patch/merge/pr_iterations остаются
+    judge-оценки); attempts=k из lab-отчёта (у smoke-run k=1),
+    retry_count=k-1 (при k=1 — прежняя семантика main: 0 для passed,
+    unknown для failed); нет k в отчёте → attempts/retry_count unknown
+    (None); patch/merge/pr_iterations остаются
     unknown (`None`) — их в lab-отчёте нет; wall_time_s проставляется
     только для однозадачного чанка (иначе это время всего чанка, а не
     задачи); log_ref — путь к sanitized `harness2-report.json`.
@@ -1064,6 +1124,18 @@ class JobBenchLabRunner:
         if lab_model == "unknown":
             lab_model = None
         lab_seed = _field_int(lab_section.get("seed"), f"{where}.seed", minimum=-2**63)
+        # k lab-отчёта (upstream scale, не число ключей): solver/judge/report
+        # исполняются с одним k, поэтому attempts берём из факта отчёта, а не
+        # из константы 1. Нет k (или он разный у строк) → unknown (None).
+        lab_k = _field_int(report.get("k"), f"{where}.k", minimum=1)
+        if lab_k is None:
+            retry_count = None
+        elif lab_k == 1:
+            # k=1 не меняет прежнюю семантику main: 0 для passed, unknown
+            # (None) для failed. k>1 уже даёт точное число повторов.
+            retry_count = 0 if passed else None
+        else:
+            retry_count = lab_k - 1
 
         errors: list[Any] = []
         if isinstance(row.get("errors"), list):
@@ -1092,9 +1164,9 @@ class JobBenchLabRunner:
             "passed": passed,
             "status": "passed" if passed else "failed",
             "verify_passed": passed,
-            "attempts": 1,
+            "attempts": lab_k,
             "pr_iterations": None,
-            "retry_count": 0 if passed else None,
+            "retry_count": retry_count,
             "retry_reason": retry_reason,
             "patch_ref": None,
             "patch_size": None,
@@ -1109,6 +1181,7 @@ class JobBenchLabRunner:
             "lab_status": lab_status,
             "lab_score": score,
             "lab_graded": graded,
+            "lab_k": lab_k,
             "lab_run_id": executed["run_id"],
             "lab_rc": rc,
             "memory_mode": mode,
@@ -1211,15 +1284,34 @@ def _mode_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     reverted_known = [r for r in rows if r.get("reverted") is not None]
     patch_known = [r.get("patch_size") for r in rows if r.get("patch_size") is not None]
     lessons_known = [r.get("lessons_selected") for r in rows if r.get("lessons_selected") is not None]
+    costs_known = [r.get("cost_usd") for r in rows if r.get("cost_usd") is not None]
+    cost_unknown = len(rows) - len(costs_known)
+    # Конечные слагаемые могут переполнить float при суммировании
+    # (1e308 + 1e308 = inf): публиковать Infinity нельзя, это ошибка данных.
+    try:
+        known_cost_total = math.fsum(float(c) for c in costs_known)
+    except OverflowError as exc:
+        raise BenchmarkError("cost_usd: сумма стоимости переполнила диапазон float") from exc
+    if not math.isfinite(known_cost_total):
+        raise BenchmarkError(
+            f"cost_usd: сумма стоимости не конечна ({known_cost_total!r})"
+        )
+    known_cost_total = round(known_cost_total, 4)
     return {
         # --- ключи агрегата ab_report.by_mode (совместимость)
         "runs": len(rows),
         "merged_rate": _rate(sum(1 for r in merged_known if r.get("merged")), len(merged_known)),
         "revert_rate": _rate(sum(1 for r in reverted_known if r.get("reverted")), len(reverted_known)),
-        "avg_attempts": _avg([float(r.get("attempts") or 0) for r in rows]) if rows else None,
+        "avg_attempts": _avg(
+            [r["attempts"] for r in rows if r.get("attempts") is not None]
+        ),
         "avg_wall_time_s": _avg([float(r.get("wall_time_s") or 0.0) for r in rows]) if rows else None,
-        "total_cost_usd": round(sum(float(r.get("cost_usd") or 0.0) for r in rows), 4),
-        "avg_lessons_selected": _avg([float(v) for v in lessons_known]),
+        # Частичную сумму за целое не выдаём (как ab_report): total известен,
+        # только когда стоимость известна у всех строк режима.
+        "total_cost_usd": known_cost_total if costs_known and not cost_unknown else None,
+        "known_cost_usd_total": known_cost_total,
+        "cost_usd_unknown": cost_unknown,
+        "avg_lessons_selected": _avg(lessons_known),
         # --- quality-метрики #195 (не только wall time)
         "passed_count": sum(1 for r in rows if r.get("passed") is True),
         "failed_count": sum(1 for r in rows if r.get("passed") is False),
@@ -1231,13 +1323,13 @@ def _mode_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "retried_count": sum(1 for r in rows if r.get("retried") is True),
         "retry_rate": _rate(sum(1 for r in rows if r.get("retried") is True), len(retry_known)),
         "merged_count": sum(1 for r in rows if r.get("merged") is True),
-        "avg_patch_size": _avg([float(v) for v in patch_known]),
+        "avg_patch_size": _avg(patch_known),
         "total_patch_size": int(sum(patch_known)) if patch_known else None,
         "avg_pr_iterations": _avg(
-            [float(r["pr_iterations"]) for r in rows if r.get("pr_iterations") is not None]
+            [r["pr_iterations"] for r in rows if r.get("pr_iterations") is not None]
         ),
         "avg_retry_count": _avg(
-            [float(r["retry_count"]) for r in rows if r.get("retry_count") is not None]
+            [r["retry_count"] for r in rows if r.get("retry_count") is not None]
         ),
     }
 
@@ -1388,9 +1480,22 @@ def _fmt_num(value: Any) -> str:
     return "—" if value is None else str(value)
 
 
+def _as_mapping(value: Any) -> dict[str, Any]:
+    """Только реальный mapping: ручной/битый отчёт не должен ронять рендер."""
+    return value if isinstance(value, dict) else {}
+
+
+def _as_items(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def _join_items(value: Any) -> str:
+    return ", ".join(str(item) for item in _as_items(value)) or "—"
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     report = redact_obj(report)
-    manifest = report.get("manifest") or {}
+    manifest = _as_mapping(report.get("manifest"))
     lines = [
         "# Benchmark для A/B (#195): baseline vs retrieved",
         "",
@@ -1404,7 +1509,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         "revert rate | avg patch | avg attempts | avg wall, с | cost, $ |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for mode, agg in (report.get("by_mode") or {}).items():
+    for mode, agg in _as_mapping(report.get("by_mode")).items():
+        if not isinstance(agg, dict):
+            continue
         lines.append(
             f"| {mode} | {agg.get('runs')} "
             f"| {_fmt_rate(agg.get('pass_rate'))} "
@@ -1415,10 +1522,10 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {_fmt_num(agg.get('avg_patch_size'))} "
             f"| {agg.get('avg_attempts') if agg.get('avg_attempts') is not None else '—'} "
             f"| {agg.get('avg_wall_time_s') if agg.get('avg_wall_time_s') is not None else '—'} "
-            f"| {agg.get('total_cost_usd')} |"
+            f"| {agg.get('total_cost_usd') if agg.get('total_cost_usd') is not None else 'unknown'} |"
         )
 
-    comparison = report.get("comparison") or {}
+    comparison = _as_mapping(report.get("comparison"))
     lines += [
         "",
         "## Сравнение по задачам (quality, не только wall time)",
@@ -1428,9 +1535,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- pass rate delta (retrieved − baseline): "
         f"{comparison.get('pass_rate_delta') if comparison.get('pass_rate_delta') is not None else '—'}",
         f"- regressions: {comparison.get('regression_count')} "
-        f"({', '.join(comparison.get('regressions') or []) or '—'})",
+        f"({_join_items(comparison.get('regressions'))})",
         f"- improvements: {comparison.get('improvement_count')} "
-        f"({', '.join(comparison.get('improvements') or []) or '—'})",
+        f"({_join_items(comparison.get('improvements'))})",
         f"- pinning_ok: {_fmt_bool(comparison.get('pinning_ok'))}, "
         f"comparable: {_fmt_bool(comparison.get('comparable'))}",
         "",
@@ -1438,7 +1545,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         "patch_size | patch_ref | merge_sha |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for row in report.get("rows") or []:
+    for row in _as_items(report.get("rows")):
+        if not isinstance(row, dict):
+            continue
         lines.append(
             f"| {row.get('task_id')} | {row.get('mode')} "
             f"| {_fmt_bool(row.get('passed'))} "
@@ -1453,10 +1562,11 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     violations = report.get("baseline_check")
     if violations is not None:
+        items = [violations] if isinstance(violations, str) else _as_items(violations)
         lines += ["", "## Проверка пинов и полноты пар", ""]
-        if violations:
+        if items:
             lines.append("Нарушения:")
-            lines += [f"- {v}" for v in violations]
+            lines += [f"- {v}" for v in items]
         else:
             lines.append(
                 "Нарушений нет: модель/seed/base SHA совпадают с пином манифеста, "

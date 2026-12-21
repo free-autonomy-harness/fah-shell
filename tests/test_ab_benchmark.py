@@ -46,6 +46,11 @@ from scripts.ab_benchmark import (  # noqa: E402
 )
 
 BASE_SHA = "ca4a53f43c4d5fd57cca804778045d8d2dfce488"
+# Python 3.11+ ограничивает число цифр при int()/json.loads; если лимит выключен
+# (sys.set_int_max_str_digits(0) или старый Python), huge-int кейсы не применимы.
+INT_DIGIT_LIMIT_ACTIVE = (
+    hasattr(sys, "get_int_max_str_digits") and sys.get_int_max_str_digits() > 0
+)
 DOMAIN = "bookkeeping_accounting_and_auditing_clerks"
 T1 = f"{DOMAIN}/task1"
 T2 = f"{DOMAIN}/task2"
@@ -171,6 +176,14 @@ def write_stub_lab(path: Path) -> Path:
         errors = ["solver exploded"] if scenario == "lab_fail" else []
         if scenario == "wrong_model":
             solver, seed = "other/model", 7
+        k_text = os.environ.get("AB_STUB_K", "1")
+        if k_text == "null":
+            k = None
+        elif k_text in ("true", "false"):
+            # JSON bool как в живом отчёте: bool -- подкласс int в Python.
+            k = k_text == "true"
+        else:
+            k = int(k_text)
         report = {
             "schema": "harness2-lab-report/v2",
             "status": status,
@@ -181,7 +194,7 @@ def write_stub_lab(path: Path) -> Path:
             "task": ",".join(task_ids),
             "solver_model": solver,
             "judge_model": "z-ai/glm-5.3-flash",
-            "k": 1,
+            "k": k,
             "rows": len(task_ids),
             "graded": graded * len(task_ids),
             "lab": {
@@ -509,6 +522,19 @@ class ReportTest(unittest.TestCase):
         self.assertIsNone(report["by_mode"]["baseline"]["avg_patch_size"])
         self.assertIsNone(report["by_pair"][T1]["regression"])
 
+    def test_unknown_attempts_not_counted_as_zero_in_avg(self) -> None:
+        """Unknown attempts не занижают avg_attempts: None пропускается, не 0."""
+        report = build_benchmark_report(
+            self.subset,
+            [
+                {"task_id": T1, "mode": "baseline", "attempts": 2},
+                {"task_id": T2, "mode": "baseline"},  # attempts unknown
+            ],
+            tasks=self.subset.tasks[:2],
+        )
+        self.assertIsNone(report["rows"][1]["attempts"])
+        self.assertEqual(report["by_mode"]["baseline"]["avg_attempts"], 2.0)
+
     def test_pinning_mismatch_and_missing_mode_flagged(self) -> None:
         results = raw_results()
         results[1] = {**results[1], "model": "other/model", "seed": 7}
@@ -693,7 +719,12 @@ class JobBenchLabRunnerTest(unittest.TestCase):
         self.capture = self.dir / "capture.log"
         self.lab_dir = self.dir / "lab"
 
-    def _runner(self, scenario: str = "success", **kwargs) -> JobBenchLabRunner:
+    def _runner(
+        self,
+        scenario: str = "success",
+        env_overrides: dict[str, str] | None = None,
+        **kwargs,
+    ) -> JobBenchLabRunner:
         kwargs.setdefault("lab_dir", self.lab_dir)
         env = {
             "PATH": os.environ.get("PATH", ""),
@@ -701,6 +732,7 @@ class JobBenchLabRunnerTest(unittest.TestCase):
             "AB_STUB_TASKS_FILE": str(self.tasks_file),
             "AB_STUB_SCENARIO": scenario,
         }
+        env.update(env_overrides or {})
         return JobBenchLabRunner(self.stub, env=env, **kwargs)
 
     def _captures(self) -> list[dict[str, str]]:
@@ -764,6 +796,66 @@ class JobBenchLabRunnerTest(unittest.TestCase):
         raw = self._runner().run_task(self.subset.tasks[0], "baseline", self.subset)
         self.assertEqual(raw["lessons_selected"], 0)  # baseline = без памяти
         self.assertEqual(self._captures()[0]["memory_mode"], "baseline")
+
+    def test_attempts_come_from_lab_report_k(self) -> None:
+        """k lab-отчёта переносится в attempts/retry_count, а не берётся 1.
+
+        Lab гоняет solver/judge/report с одним k; если k станет 2, строка не
+        должна молча врать про одну попытку.
+        """
+        raw = self._runner(env_overrides={"AB_STUB_K": "2"}).run_task(
+            self.subset.tasks[0], "baseline", self.subset
+        )
+        self.assertEqual(raw["lab_k"], 2)
+        self.assertEqual(raw["attempts"], 2)
+        self.assertEqual(raw["retry_count"], 1)
+        row = normalize_task_result(raw, self.subset, self.subset.tasks[0], "baseline")
+        self.assertEqual(row["attempts"], 2)
+        self.assertEqual(row["retry_count"], 1)
+
+    def test_missing_lab_k_stays_unknown(self) -> None:
+        """Нет k в lab-отчёте → attempts/retry_count unknown (None), не 1/0."""
+        raw = self._runner(env_overrides={"AB_STUB_K": "null"}).run_task(
+            self.subset.tasks[0], "baseline", self.subset
+        )
+        self.assertIsNone(raw["lab_k"])
+        self.assertIsNone(raw["attempts"])
+        self.assertIsNone(raw["retry_count"])
+        row = normalize_task_result(raw, self.subset, self.subset.tasks[0], "baseline")
+        self.assertIsNone(row["attempts"])
+        self.assertIsNone(row["retry_count"])
+
+    def test_k1_keeps_previous_retry_semantics(self) -> None:
+        """k=1 не меняет main-семантику: passed → 0, failed → unknown."""
+        passed_raw = self._runner().run_task(self.subset.tasks[0], "baseline", self.subset)
+        self.assertEqual(passed_raw["lab_k"], 1)
+        self.assertEqual(passed_raw["retry_count"], 0)
+        failed_raw = self._runner(scenario="lab_fail").run_task(
+            self.subset.tasks[0], "baseline", self.subset
+        )
+        self.assertEqual(failed_raw["lab_k"], 1)
+        self.assertIsNone(failed_raw["retry_count"])
+        # Нормализатор по-прежнему выводит retry_count из attempts=1
+        # (поведение main), поэтому в строке среза будет 0/False.
+        row = normalize_task_result(failed_raw, self.subset, self.subset.tasks[0], "baseline")
+        self.assertEqual(row["retry_count"], 0)
+        self.assertIs(row["retried"], False)
+
+    def test_invalid_lab_k_is_fail_closed(self) -> None:
+        """k < 1 в отчёте — ошибка, а не тихая подмена единицей."""
+        with self.assertRaises(BenchmarkError):
+            self._runner(env_overrides={"AB_STUB_K": "0"}).run_task(
+                self.subset.tasks[0], "baseline", self.subset
+            )
+
+    def test_boolean_lab_k_is_rejected(self) -> None:
+        """JSON true/false — не int: k=true не должен дать lab_k=1/attempts=true."""
+        for value in ("true", "false"):
+            with self.subTest(k=value):
+                with self.assertRaises(BenchmarkError):
+                    self._runner(env_overrides={"AB_STUB_K": value}).run_task(
+                        self.subset.tasks[0], "baseline", self.subset
+                    )
 
     def test_all_provider_key_aliases_reach_lab_unchanged(self) -> None:
         """Multi-key: каждый живой алиас ключа доходит до lab как есть.
@@ -1044,6 +1136,200 @@ class CliTest(unittest.TestCase):
         ])
         self.assertEqual(rc, 2)
         self.assertIn("нет результата", err)
+
+
+class HostileInputTest(unittest.TestCase):
+    """Враждебные JSON/числа: контролируемая ошибка или unknown, не трейсбек."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.subset = parse_subset(subset_data())
+        self.task = self.subset.tasks[0]
+
+    def _file(self, name: str, payload: str | bytes) -> Path:
+        path = self.dir / name
+        if isinstance(payload, bytes):
+            path.write_bytes(payload)
+        else:
+            path.write_text(payload, encoding="utf-8")
+        return path
+
+    @unittest.skipUnless(INT_DIGIT_LIMIT_ACTIVE, "лимит цифр int отключён в окружении")
+    def test_huge_integer_literal_fails_closed(self) -> None:
+        for name, loader in (("subset", load_subset), ("fixtures", load_fixture_results)):
+            with self.subTest(loader=name):
+                path = self._file(f"{name}.json", '{"n": ' + "9" * 5000 + "}")
+                with self.assertRaisesRegex(BenchmarkError, "число"):
+                    loader(path)
+
+    @unittest.skipUnless(INT_DIGIT_LIMIT_ACTIVE, "лимит цифр int отключён в окружении")
+    def test_huge_integer_string_field_fails_closed(self) -> None:
+        data = subset_data()
+        data["pinned"] = {**data["pinned"], "seed": "9" * 5000}
+        with self.assertRaisesRegex(BenchmarkError, "длинное целое"):
+            parse_subset(data)
+
+    def test_invalid_utf8_fails_closed(self) -> None:
+        for name, loader in (("subset", load_subset), ("fixtures", load_fixture_results)):
+            with self.subTest(loader=name):
+                path = self._file(f"{name}-utf8.json", b'{"schema": "\xff\xfe"}')
+                with self.assertRaisesRegex(BenchmarkError, "UTF-8"):
+                    loader(path)
+
+    @unittest.skipIf(sys.getrecursionlimit() >= 100_000, "recursion limit слишком высок")
+    def test_deeply_nested_json_fails_closed(self) -> None:
+        path = self._file("deep.json", "[" * 200_000 + "]" * 200_000)
+        with self.assertRaisesRegex(BenchmarkError, "вложенность"):
+            load_subset(path)
+
+    def test_non_finite_and_huge_numbers_rejected(self) -> None:
+        for raw in (
+            {"task_id": T1, "mode": "baseline", "cost_usd": float("inf")},
+            {"task_id": T1, "mode": "baseline", "cost_usd": float("nan")},
+            {"task_id": T1, "mode": "baseline", "cost_usd": 10 ** 400},
+            {"task_id": T1, "mode": "baseline", "wall_time_s": 10 ** 400},
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(BenchmarkError):
+                    normalize_task_result(raw, self.subset, self.task, "baseline")
+
+    def test_unknown_cost_is_none_not_zero(self) -> None:
+        row = normalize_task_result(
+            {"task_id": T1, "mode": "baseline"}, self.subset, self.task, "baseline"
+        )
+        self.assertIsNone(row["cost_usd"])
+        report = build_benchmark_report(
+            self.subset,
+            [{"task_id": T1, "mode": "baseline"}, {"task_id": T1, "mode": "retrieved"}],
+            tasks=self.subset.tasks[:1],
+        )
+        agg = report["by_mode"]["baseline"]
+        self.assertIsNone(agg["total_cost_usd"])
+        self.assertEqual(agg["known_cost_usd_total"], 0.0)
+        self.assertEqual(agg["cost_usd_unknown"], 1)
+        self.assertIn("unknown", render_markdown(report))
+
+    def test_partial_cost_total_is_not_presented_as_complete(self) -> None:
+        report = build_benchmark_report(
+            self.subset,
+            [
+                {"task_id": T1, "mode": "baseline", "cost_usd": 1.5},
+                {"task_id": T1, "mode": "retrieved", "cost_usd": 0.5},
+                {"task_id": T2, "mode": "baseline"},
+                {"task_id": T2, "mode": "retrieved", "cost_usd": 0.25},
+            ],
+            tasks=self.subset.tasks[:2],
+        )
+        baseline = report["by_mode"]["baseline"]
+        self.assertIsNone(baseline["total_cost_usd"])
+        self.assertEqual(baseline["known_cost_usd_total"], 1.5)
+        self.assertEqual(baseline["cost_usd_unknown"], 1)
+        self.assertEqual(report["by_mode"]["retrieved"]["total_cost_usd"], 0.75)
+
+    def test_all_known_cost_total_is_summed(self) -> None:
+        report = build_benchmark_report(
+            self.subset,
+            [
+                {"task_id": T1, "mode": "baseline", "cost_usd": 1.5},
+                {"task_id": T1, "mode": "retrieved", "cost_usd": 0.5},
+            ],
+            tasks=self.subset.tasks[:1],
+        )
+        self.assertEqual(report["by_mode"]["baseline"]["total_cost_usd"], 1.5)
+        self.assertEqual(report["by_mode"]["retrieved"]["total_cost_usd"], 0.5)
+
+    def test_huge_attempts_aggregate_fails_closed(self) -> None:
+        with self.assertRaisesRegex(BenchmarkError, "представимого"):
+            build_benchmark_report(
+                self.subset,
+                [
+                    {"task_id": T1, "mode": "baseline", "attempts": 10 ** 400},
+                    {"task_id": T1, "mode": "retrieved"},
+                ],
+                tasks=self.subset.tasks[:1],
+            )
+
+    def test_boolean_is_not_an_int(self) -> None:
+        """bool -- подкласс int, но JSON true/false не должны давать 1/0."""
+        from scripts.ab_benchmark import _field_int
+
+        for value in (True, False):
+            with self.subTest(value=value):
+                with self.assertRaises(BenchmarkError):
+                    _field_int(value, "k", minimum=1)
+        self.assertEqual(_field_int(0, "graded"), 0)
+        self.assertEqual(_field_int("2", "k", minimum=1), 2)
+
+    def test_cost_sum_overflow_fails_closed(self) -> None:
+        """Сумма конечных cost не публикует Infinity: переполнение -> ошибка."""
+        with self.assertRaisesRegex(BenchmarkError, "cost_usd"):
+            build_benchmark_report(
+                self.subset,
+                [
+                    {"task_id": T1, "mode": "baseline", "cost_usd": 1e308},
+                    {"task_id": T2, "mode": "baseline", "cost_usd": 1e308},
+                ],
+                tasks=self.subset.tasks[:2],
+            )
+
+    def test_deeply_nested_lab_stdout_is_not_a_traceback(self) -> None:
+        from scripts.ab_benchmark import _extract_lab_report_json
+
+        self.assertIsNone(_extract_lab_report_json("[" * 200_000))
+        self.assertIsNone(_extract_lab_report_json('{"a":' * 200_000))
+
+    def test_lone_surrogate_replaced_not_crashing(self) -> None:
+        subset = parse_subset(subset_data(tasks=[{"task_id": T1 + "\ud800", "domain": DOMAIN}]))
+        task = subset.tasks[0]
+        self.assertNotIn("\ud800", task.task_id)
+        self.assertTrue(task.task_id.endswith("\ufffd"))
+        self.assertRegex(subset.subset_sha256(), r"^[0-9a-f]{64}$")
+        row = normalize_task_result(
+            {"task_id": task.task_id, "mode": "baseline",
+             "patch_ref": "p\ud800", "log_ref": "\ud800", "retry_reason": "\ud800"},
+            subset, task, "baseline",
+        )
+        self.assertEqual(row["patch_ref"], "p\ufffd")
+        self.assertEqual(row["log_ref"], "\ufffd")
+        self.assertEqual(row["retry_reason"], "\ufffd")
+        report = build_benchmark_report(
+            subset,
+            [{"task_id": task.task_id, "mode": "baseline"},
+             {"task_id": task.task_id, "mode": "retrieved"}],
+            tasks=[task],
+        )
+        # Итоговый отчёт и markdown обязаны кодироваться в UTF-8 без ошибок.
+        json.dumps(report, ensure_ascii=False).encode("utf-8")
+        render_markdown(report).encode("utf-8")
+
+    def test_retry_count_above_attempts_rejected(self) -> None:
+        with self.assertRaisesRegex(BenchmarkError, "retry_count"):
+            normalize_task_result(
+                {"task_id": T1, "mode": "baseline", "attempts": 1, "retry_count": 5},
+                self.subset, self.task, "baseline",
+            )
+        # Проверка именно на строгое превышение: равенство не запрещается.
+        row = normalize_task_result(
+            {"task_id": T1, "mode": "baseline", "attempts": 2, "retry_count": 2},
+            self.subset, self.task, "baseline",
+        )
+        self.assertEqual(row["retry_count"], 2)
+
+    def test_render_markdown_tolerates_hand_built_report(self) -> None:
+        text = render_markdown({
+            "manifest": [1],
+            "by_mode": {"baseline": "x",
+                        "retrieved": {"pass_rate": "x", "attempts_avg": float("inf")}},
+            "rows": [1, {"task_id": {"a": 1}, "patch_ref": {"b": 2}}],
+            "comparison": {"regressions": [1, None], "improvements": "x",
+                           "pin_mismatches": 5},
+            "baseline_check": "single violation",
+        })
+        self.assertIn("# Benchmark", text)
+        self.assertIn("1, None", text)
+        self.assertIn("single violation", text)
 
 
 if __name__ == "__main__":

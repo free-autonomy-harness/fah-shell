@@ -251,6 +251,10 @@ retry rate, verify success, реальный merge rate, размер патча
 пинах и полных парах). Поля строк и агрегатов повторяют контракт
 `ab_report.py` (`rows`/`by_mode`/`by_pair`/`baseline_check`, unknown =
 `None`), поэтому benchmark-строки читаются теми же потребителями полей.
+`cost_usd` неизвестной стоимости остаётся `None` (не 0.0), а
+`total_cost_usd` агрегата известен только при полном покрытии
+(`known_cost_usd_total`/`cost_usd_unknown`); `retry_count > attempts`
+отвергается как несогласованные данные.
 
 #### Исполнение lab (slice 2): режимы, парсинг, таймауты
 
@@ -288,7 +292,10 @@ subset — не первые задачи домена в lab-порядке) �
 Маппинг lab-отчёта в per-task схему среза 1: `passed` — только при
 rc=0, `status=success`, `graded>=1` и `score==1.0`; `verify_passed` —
 то же условие (отдельного verify-suite в lab-отчёте нет, есть только
-judge-оценки); `attempts=1` (k=1); `patch_*`/`merged`/`pr_iterations` —
+judge-оценки); `attempts=k` из lab-отчёта (у smoke-run `k=1`),
+`retry_count=k-1` (при `k=1` — прежняя семантика: `0` для passed,
+unknown для failed); нет `k` в отчёте → оба `None` (unknown, не 1 и не 0);
+`patch_*`/`merged`/`pr_iterations` —
 `None` (lab-отчёт их не содержит); `wall_time_s` проставляется только
 для однозадачного чанка (иначе это время чанка, не задачи);
 `log_ref` — путь к sanitized `harness2-report.json` (или `lab-run:<id>`,
