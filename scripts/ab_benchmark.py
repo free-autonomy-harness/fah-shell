@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -138,7 +139,12 @@ def _field_int(value: Any, field: str, *, minimum: int = 0) -> int | None:
     if isinstance(value, int):
         number = value
     elif isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
-        number = int(value.strip())
+        try:
+            number = int(value.strip())
+        except ValueError as exc:
+            # int() отказывается от строк длиннее лимита цифр (Python 3.11+):
+            # это ошибка входа, а не трейсбек наружу.
+            raise BenchmarkError(f"{field}: слишком длинное целое число") from exc
     else:
         raise BenchmarkError(f"{field}: ожидается целое число, получено {value!r}")
     if number < minimum:
@@ -151,9 +157,15 @@ def _field_float(value: Any, field: str) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BenchmarkError(f"{field}: ожидается число, получено {value!r}")
-    if value < 0:
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise BenchmarkError(f"{field}: число вне представимого диапазона float") from exc
+    if not math.isfinite(number):
+        raise BenchmarkError(f"{field}: ожидается конечное число, получено {value!r}")
+    if number < 0:
         raise BenchmarkError(f"{field}: отрицательное значение {value!r}")
-    return float(value)
+    return number
 
 
 def _field_str(value: Any, field: str) -> str | None:
@@ -191,10 +203,15 @@ def _rate(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4)
 
 
-def _avg(values: list[float]) -> float | None:
+def _avg(values: list[int | float]) -> float | None:
     if not values:
         return None
-    return round(sum(values) / len(values), 2)
+    try:
+        return round(sum(values) / len(values), 2)
+    except OverflowError as exc:
+        # Огромное целое (attempts/retry/patch_size) не представимо float:
+        # это ошибка входа отчёта, а не трейсбек.
+        raise BenchmarkError("aggregate: число вне представимого диапазона float") from exc
 
 
 # --------------------------------------------------------------------------- subset
@@ -361,17 +378,37 @@ def parse_subset(data: Any) -> BenchmarkSubset:
     )
 
 
+def _load_json_file(path: str | Path, what: str) -> Any:
+    """Прочитать локальный JSON fail-closed: любая ошибка входа → BenchmarkError.
+
+    ``json.loads`` на гигантском целом числе поднимает ValueError (лимит цифр
+    int в Python 3.11+), а на глубоко вложенном документе — RecursionError.
+    Оба случая обязаны быть контролируемой ошибкой входа, а не трейсбеком;
+    JSONDecodeError (подкласс ValueError) ловится отдельно ради точного
+    сообщения, UnicodeDecodeError — до ValueError.
+    """
+    file_path = Path(path)
+    try:
+        text = file_path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise BenchmarkError(f"{what}: файл не найден: {file_path}") from exc
+    except UnicodeDecodeError as exc:
+        raise BenchmarkError(f"{what}: не читается UTF-8 текст ({file_path}): {exc}") from exc
+    except OSError as exc:
+        raise BenchmarkError(f"{what}: не читается файл ({file_path}): {exc}") from exc
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise BenchmarkError(f"{what}: не читается JSON ({file_path}): {exc}") from exc
+    except RecursionError as exc:
+        raise BenchmarkError(f"{what}: слишком глубокая вложенность JSON ({file_path})") from exc
+    except ValueError as exc:
+        raise BenchmarkError(f"{what}: недопустимое число в JSON ({file_path}): {exc}") from exc
+
+
 def load_subset(path: Path) -> BenchmarkSubset:
     """Загрузить subset JSON с диска (только локальный файл, без сети)."""
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise BenchmarkError(f"subset: файл не найден: {path}") from exc
-    except json.JSONDecodeError as exc:
-        raise BenchmarkError(f"subset: не читается JSON ({path}): {exc}") from exc
-    except OSError as exc:
-        raise BenchmarkError(f"subset: не читается файл ({path}): {exc}") from exc
-    return parse_subset(raw)
+    return parse_subset(_load_json_file(path, "subset"))
 
 
 def select_tasks(
@@ -434,14 +471,7 @@ def _validate_raw_result(raw: Any, where: str) -> dict[str, Any]:
 
 def load_fixture_results(path: Path) -> list[dict[str, Any]]:
     """Загрузить локальные фикстуры результатов (офлайн slice-1 исполнение)."""
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise BenchmarkError(f"fixtures: файл не найден: {path}") from exc
-    except json.JSONDecodeError as exc:
-        raise BenchmarkError(f"fixtures: не читается JSON ({path}): {exc}") from exc
-    except OSError as exc:
-        raise BenchmarkError(f"fixtures: не читается файл ({path}): {exc}") from exc
+    raw = _load_json_file(path, "fixtures")
     if not isinstance(raw, dict):
         raise BenchmarkError("fixtures: ожидается JSON-объект {schema, results}")
     schema = raw.get("schema")
@@ -546,7 +576,7 @@ def normalize_task_result(
         "wall_time_s": wall if wall is not None else 0.0,
         "api_calls": _field_int(raw.get("api_calls"), "api_calls") or 0,
         "tokens": _field_int(raw.get("tokens"), "tokens") or 0,
-        "cost_usd": cost if cost is not None else 0.0,
+        "cost_usd": cost,
         "lessons_selected": lessons,
         "lessons_skipped": _field_int(raw.get("lessons_skipped"), "lessons_skipped") or 0,
         "playbook": False,
@@ -729,7 +759,9 @@ def _extract_lab_report_json(text: str) -> dict[str, Any] | None:
     if stripped:
         try:
             data = json.loads(stripped)
-        except ValueError:
+        except (ValueError, RecursionError):
+            # Глубоко вложенный мусор: json падает RecursionError, а не
+            # ValueError; отчёт в таком stdout не ищем (fail-closed).
             data = None
         if isinstance(data, dict):
             return data
@@ -742,6 +774,8 @@ def _extract_lab_report_json(text: str) -> dict[str, Any] | None:
             break
         try:
             obj, end = decoder.raw_decode(text[start:])
+        except RecursionError:
+            break
         except ValueError:
             index = start + 1
             continue
@@ -1229,17 +1263,24 @@ def _mode_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     reverted_known = [r for r in rows if r.get("reverted") is not None]
     patch_known = [r.get("patch_size") for r in rows if r.get("patch_size") is not None]
     lessons_known = [r.get("lessons_selected") for r in rows if r.get("lessons_selected") is not None]
+    costs_known = [r.get("cost_usd") for r in rows if r.get("cost_usd") is not None]
+    cost_unknown = len(rows) - len(costs_known)
+    known_cost_total = round(sum(float(c) for c in costs_known), 4)
     return {
         # --- ключи агрегата ab_report.by_mode (совместимость)
         "runs": len(rows),
         "merged_rate": _rate(sum(1 for r in merged_known if r.get("merged")), len(merged_known)),
         "revert_rate": _rate(sum(1 for r in reverted_known if r.get("reverted")), len(reverted_known)),
         "avg_attempts": _avg(
-            [float(r["attempts"]) for r in rows if r.get("attempts") is not None]
+            [r["attempts"] for r in rows if r.get("attempts") is not None]
         ),
         "avg_wall_time_s": _avg([float(r.get("wall_time_s") or 0.0) for r in rows]) if rows else None,
-        "total_cost_usd": round(sum(float(r.get("cost_usd") or 0.0) for r in rows), 4),
-        "avg_lessons_selected": _avg([float(v) for v in lessons_known]),
+        # Частичную сумму за целое не выдаём (как ab_report): total известен,
+        # только когда стоимость известна у всех строк режима.
+        "total_cost_usd": known_cost_total if costs_known and not cost_unknown else None,
+        "known_cost_usd_total": known_cost_total,
+        "cost_usd_unknown": cost_unknown,
+        "avg_lessons_selected": _avg(lessons_known),
         # --- quality-метрики #195 (не только wall time)
         "passed_count": sum(1 for r in rows if r.get("passed") is True),
         "failed_count": sum(1 for r in rows if r.get("passed") is False),
@@ -1251,13 +1292,13 @@ def _mode_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "retried_count": sum(1 for r in rows if r.get("retried") is True),
         "retry_rate": _rate(sum(1 for r in rows if r.get("retried") is True), len(retry_known)),
         "merged_count": sum(1 for r in rows if r.get("merged") is True),
-        "avg_patch_size": _avg([float(v) for v in patch_known]),
+        "avg_patch_size": _avg(patch_known),
         "total_patch_size": int(sum(patch_known)) if patch_known else None,
         "avg_pr_iterations": _avg(
-            [float(r["pr_iterations"]) for r in rows if r.get("pr_iterations") is not None]
+            [r["pr_iterations"] for r in rows if r.get("pr_iterations") is not None]
         ),
         "avg_retry_count": _avg(
-            [float(r["retry_count"]) for r in rows if r.get("retry_count") is not None]
+            [r["retry_count"] for r in rows if r.get("retry_count") is not None]
         ),
     }
 
@@ -1435,7 +1476,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {_fmt_num(agg.get('avg_patch_size'))} "
             f"| {agg.get('avg_attempts') if agg.get('avg_attempts') is not None else '—'} "
             f"| {agg.get('avg_wall_time_s') if agg.get('avg_wall_time_s') is not None else '—'} "
-            f"| {agg.get('total_cost_usd')} |"
+            f"| {agg.get('total_cost_usd') if agg.get('total_cost_usd') is not None else 'unknown'} |"
         )
 
     comparison = report.get("comparison") or {}

@@ -46,6 +46,11 @@ from scripts.ab_benchmark import (  # noqa: E402
 )
 
 BASE_SHA = "ca4a53f43c4d5fd57cca804778045d8d2dfce488"
+# Python 3.11+ ограничивает число цифр при int()/json.loads; если лимит выключен
+# (sys.set_int_max_str_digits(0) или старый Python), huge-int кейсы не применимы.
+INT_DIGIT_LIMIT_ACTIVE = (
+    hasattr(sys, "get_int_max_str_digits") and sys.get_int_max_str_digits() > 0
+)
 DOMAIN = "bookkeeping_accounting_and_auditing_clerks"
 T1 = f"{DOMAIN}/task1"
 T2 = f"{DOMAIN}/task2"
@@ -1116,6 +1121,126 @@ class CliTest(unittest.TestCase):
         ])
         self.assertEqual(rc, 2)
         self.assertIn("нет результата", err)
+
+
+class HostileInputTest(unittest.TestCase):
+    """Враждебные JSON/числа: контролируемая ошибка или unknown, не трейсбек."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.subset = parse_subset(subset_data())
+        self.task = self.subset.tasks[0]
+
+    def _file(self, name: str, payload: str | bytes) -> Path:
+        path = self.dir / name
+        if isinstance(payload, bytes):
+            path.write_bytes(payload)
+        else:
+            path.write_text(payload, encoding="utf-8")
+        return path
+
+    @unittest.skipUnless(INT_DIGIT_LIMIT_ACTIVE, "лимит цифр int отключён в окружении")
+    def test_huge_integer_literal_fails_closed(self) -> None:
+        for name, loader in (("subset", load_subset), ("fixtures", load_fixture_results)):
+            with self.subTest(loader=name):
+                path = self._file(f"{name}.json", '{"n": ' + "9" * 5000 + "}")
+                with self.assertRaisesRegex(BenchmarkError, "число"):
+                    loader(path)
+
+    @unittest.skipUnless(INT_DIGIT_LIMIT_ACTIVE, "лимит цифр int отключён в окружении")
+    def test_huge_integer_string_field_fails_closed(self) -> None:
+        data = subset_data()
+        data["pinned"] = {**data["pinned"], "seed": "9" * 5000}
+        with self.assertRaisesRegex(BenchmarkError, "длинное целое"):
+            parse_subset(data)
+
+    def test_invalid_utf8_fails_closed(self) -> None:
+        for name, loader in (("subset", load_subset), ("fixtures", load_fixture_results)):
+            with self.subTest(loader=name):
+                path = self._file(f"{name}-utf8.json", b'{"schema": "\xff\xfe"}')
+                with self.assertRaisesRegex(BenchmarkError, "UTF-8"):
+                    loader(path)
+
+    @unittest.skipIf(sys.getrecursionlimit() >= 100_000, "recursion limit слишком высок")
+    def test_deeply_nested_json_fails_closed(self) -> None:
+        path = self._file("deep.json", "[" * 200_000 + "]" * 200_000)
+        with self.assertRaisesRegex(BenchmarkError, "вложенность"):
+            load_subset(path)
+
+    def test_non_finite_and_huge_numbers_rejected(self) -> None:
+        for raw in (
+            {"task_id": T1, "mode": "baseline", "cost_usd": float("inf")},
+            {"task_id": T1, "mode": "baseline", "cost_usd": float("nan")},
+            {"task_id": T1, "mode": "baseline", "cost_usd": 10 ** 400},
+            {"task_id": T1, "mode": "baseline", "wall_time_s": 10 ** 400},
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(BenchmarkError):
+                    normalize_task_result(raw, self.subset, self.task, "baseline")
+
+    def test_unknown_cost_is_none_not_zero(self) -> None:
+        row = normalize_task_result(
+            {"task_id": T1, "mode": "baseline"}, self.subset, self.task, "baseline"
+        )
+        self.assertIsNone(row["cost_usd"])
+        report = build_benchmark_report(
+            self.subset,
+            [{"task_id": T1, "mode": "baseline"}, {"task_id": T1, "mode": "retrieved"}],
+            tasks=self.subset.tasks[:1],
+        )
+        agg = report["by_mode"]["baseline"]
+        self.assertIsNone(agg["total_cost_usd"])
+        self.assertEqual(agg["known_cost_usd_total"], 0.0)
+        self.assertEqual(agg["cost_usd_unknown"], 1)
+        self.assertIn("unknown", render_markdown(report))
+
+    def test_partial_cost_total_is_not_presented_as_complete(self) -> None:
+        report = build_benchmark_report(
+            self.subset,
+            [
+                {"task_id": T1, "mode": "baseline", "cost_usd": 1.5},
+                {"task_id": T1, "mode": "retrieved", "cost_usd": 0.5},
+                {"task_id": T2, "mode": "baseline"},
+                {"task_id": T2, "mode": "retrieved", "cost_usd": 0.25},
+            ],
+            tasks=self.subset.tasks[:2],
+        )
+        baseline = report["by_mode"]["baseline"]
+        self.assertIsNone(baseline["total_cost_usd"])
+        self.assertEqual(baseline["known_cost_usd_total"], 1.5)
+        self.assertEqual(baseline["cost_usd_unknown"], 1)
+        self.assertEqual(report["by_mode"]["retrieved"]["total_cost_usd"], 0.75)
+
+    def test_all_known_cost_total_is_summed(self) -> None:
+        report = build_benchmark_report(
+            self.subset,
+            [
+                {"task_id": T1, "mode": "baseline", "cost_usd": 1.5},
+                {"task_id": T1, "mode": "retrieved", "cost_usd": 0.5},
+            ],
+            tasks=self.subset.tasks[:1],
+        )
+        self.assertEqual(report["by_mode"]["baseline"]["total_cost_usd"], 1.5)
+        self.assertEqual(report["by_mode"]["retrieved"]["total_cost_usd"], 0.5)
+
+    def test_huge_attempts_aggregate_fails_closed(self) -> None:
+        with self.assertRaisesRegex(BenchmarkError, "представимого"):
+            build_benchmark_report(
+                self.subset,
+                [
+                    {"task_id": T1, "mode": "baseline", "attempts": 10 ** 400},
+                    {"task_id": T1, "mode": "retrieved"},
+                ],
+                tasks=self.subset.tasks[:1],
+            )
+
+    def test_deeply_nested_lab_stdout_is_not_a_traceback(self) -> None:
+        from scripts.ab_benchmark import _extract_lab_report_json
+
+        self.assertIsNone(_extract_lab_report_json("[" * 200_000))
+        self.assertIsNone(_extract_lab_report_json('{"a":' * 200_000))
 
 
 if __name__ == "__main__":
