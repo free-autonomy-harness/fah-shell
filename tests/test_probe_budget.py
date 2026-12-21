@@ -89,10 +89,15 @@ class ProbeBudgetTest(unittest.TestCase):
         missing = urllib.error.HTTPError(
             "https://api.github.test/missing", 404, "Not Found", {}, None
         )
-        with mock.patch(
-            "scripts.ab_support.urllib.request.urlopen", side_effect=missing
-        ):
-            value = GitHub("test-token").get_variable("owner/repo", "BUDGET")
+        try:
+            with mock.patch(
+                "scripts.ab_support.urllib.request.urlopen", side_effect=missing
+            ):
+                value = GitHub("test-token").get_variable("owner/repo", "BUDGET")
+        finally:
+            # HTTPError держит файловый объект ответа: без close() сборщик
+            # мусора выдаёт ResourceWarning в stderr следующего теста.
+            missing.close()
         self.assertIsNone(value)
 
     def test_counts_only_experiment_modes(self) -> None:
@@ -235,6 +240,59 @@ class ProbeBudgetTest(unittest.TestCase):
         self.assertIn("бюджет: 1", out)
         self.assertIn("остаток: 0", out)
         self.assertIn("HARNESS_PROBE_BUDGET", out)
+
+    def test_over_budget_via_variable_exits_1_not_2(self) -> None:
+        """A-36 (P-H2.6): production-источник бюджета — repo variable.
+
+        51 проба при HARNESS_PROBE_BUDGET=50 обязана дать exit 1 (превышение)
+        с таблицей проб и total cost, а не exit 2 (ошибка конфигурации).
+        Раньше over-budget проверялся только через --budget, а variable-путь
+        завершался только успехом.
+        """
+        for i in range(51):
+            make_run(self.dir, f"run-retrieved-{i:02d}",
+                     memory={"enabled": True}, cost=0.1)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+        env["GH_TOKEN"] = "token-from-env"
+        gh = mock.Mock()
+        gh.token = "token-from-env"
+        gh.get_variable.return_value = "50"
+        report_path = self.dir.parent / "probe_budget.json"
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(probe_budget, "GitHub", return_value=gh):
+            rc, out, err = self.run_main("--artifacts", str(self.dir),
+                                         "--report", str(report_path))
+        self.assertEqual(rc, 1)
+        self.assertEqual(err, "")
+        self.assertIn("| run-retrieved-00 | retrieved | 0.1 |", out)
+        self.assertIn("проб: 51, стоимость: $5.1000, бюджет: 50, остаток: -1", out)
+        self.assertIn("БЮДЖЕТ ПРЕВЫШЕН", out)
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertTrue(data["over_budget"])
+        self.assertEqual(
+            data["budget_source"],
+            f"variable {probe_budget.BUDGET_VARIABLE} in {probe_budget.DEFAULT_REPO}",
+        )
+
+    def test_exactly_at_budget_via_variable_exits_0(self) -> None:
+        """Граница: 50 проб при бюджете 50 — exit 0, остаток 0, без тревоги."""
+        for i in range(50):
+            make_run(self.dir, f"run-retrieved-{i:02d}",
+                     memory={"enabled": True}, cost=0.1)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+        env["GH_TOKEN"] = "token-from-env"
+        gh = mock.Mock()
+        gh.token = "token-from-env"
+        gh.get_variable.return_value = "50"
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(probe_budget, "GitHub", return_value=gh):
+            rc, out, err = self.run_main("--artifacts", str(self.dir))
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("проб: 50, стоимость: $5.0000, бюджет: 50, остаток: 0", out)
+        self.assertNotIn("БЮДЖЕТ ПРЕВЫШЕН", out)
 
     def test_variable_network_error_is_config_error(self) -> None:
         # Сетевая/JSON-ошибка при чтении переменной (HarnessError из common.py)
