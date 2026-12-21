@@ -140,10 +140,15 @@ def _rate(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4)
 
 
-def _avg(values: list[float]) -> float | None:
+def _avg(values: list[int | float]) -> float | None:
     if not values:
         return None
-    return round(sum(values) / len(values), 2)
+    try:
+        return round(sum(values) / len(values), 2)
+    except OverflowError as exc:
+        # Огромное целое (attempts/retry_count) не представимо float:
+        # это ошибка входа отчёта, а не трейсбек.
+        raise BenchError("aggregate: число вне представимого диапазона float") from exc
 
 
 # --------------------------------------------------------------------------- manifest
@@ -457,10 +462,10 @@ def _leg_metrics(rows: list[TaskResult]) -> dict[str, Any]:
             sum(1 for row in rows if row.verify_passed is True), len(verify_known)
         ),
         "attempts_total": sum(attempts) if attempts else None,
-        "attempts_avg": _avg([float(value) for value in attempts]),
+        "attempts_avg": _avg(attempts),
         "patch_total_size": sum(patches) if patches else None,
         "retry_rate": _rate(sum(1 for row in retry_known if row.retried), len(retry_known)),
-        "avg_retry_count": _avg([float(value) for value in retry_counts]),
+        "avg_retry_count": _avg(retry_counts),
         "merged_count": sum(1 for row in merged_known if row.merged is True),
         "merged_rate": _rate(
             sum(1 for row in merged_known if row.merged is True), len(merged_known)

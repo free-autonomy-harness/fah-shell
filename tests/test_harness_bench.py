@@ -340,6 +340,18 @@ class HostileInputTest(unittest.TestCase):
         with self.assertRaisesRegex(BenchError, "вложенность"):
             load_manifest(path)
 
+    def test_report_huge_aggregates_fail_closed(self) -> None:
+        manifest = make_manifest()
+        for field in ("attempts", "retry_count"):
+            with self.subTest(field=field):
+                raws = [
+                    {"id": task.id, "leg": leg, field: 10 ** 400}
+                    for task in manifest.tasks
+                    for leg in LEGS
+                ]
+                with self.assertRaisesRegex(BenchError, "представимого"):
+                    build_report(manifest, raws)
+
     def test_manifest_invalid_utf8_fails_closed(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
