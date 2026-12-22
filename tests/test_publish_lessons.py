@@ -1552,6 +1552,34 @@ class SnapshotGcTest(MemoryHarness):
             report["gc"]["kept_by_reason"]["last_lesson_floor"], ["old-id"]
         )
 
+    def test_floor_cli_default_off(self) -> None:
+        # CLI-дефолт floor-флага выключен: без env и без флага урок удаляется.
+        self.write_snapshot([days_ago(400, id="old-id")])
+        self.draft.write_text(json.dumps({"lessons": []}), encoding="utf-8")
+        stdout = io.StringIO()
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key != "HARNESS_LAST_LESSON_FLOOR"
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            with contextlib.redirect_stdout(stdout):
+                rc = main(
+                    [
+                        "publish",
+                        "--draft",
+                        str(self.draft),
+                        "--snapshot",
+                        str(self.snapshot),
+                        "--quarantine",
+                        str(self.quarantine),
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["gc"]["removed"], ["old-id"])
+        self.assertEqual(report["gc"]["kept_by_reason"]["last_lesson_floor"], [])
+
 
 class SchemaParityTest(unittest.TestCase):
     """Bundled `structured_memory` обязан совпадать по схеме с целевым
@@ -1785,6 +1813,16 @@ class KeptByReasonUniqueTest(unittest.TestCase):
             ]
         )
         self.assertEqual(merged["retention"], ["z", "a"])
+
+    def test_record_reason_keeps_highest_priority(self) -> None:
+        reasons: dict[int, str] = {}
+        record_reason(reasons, 0, "superseded_by_removed")
+        record_reason(reasons, 0, "retention")
+        self.assertEqual(reasons[0], "retention")
+        record_reason(reasons, 0, "duplicate_id")
+        self.assertEqual(reasons[0], "duplicate_id")
+        record_reason(reasons, 0, "outcome_blocked")  # lower priority: no change
+        self.assertEqual(reasons[0], "duplicate_id")
 
 
 class GcDifferentialTest(unittest.TestCase):
