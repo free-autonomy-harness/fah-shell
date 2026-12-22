@@ -393,7 +393,8 @@ python3 scripts/publish_lessons.py facts --run-id 12345 --work-repo owner/repo \
   содержимым (или битый legacy-урок/дубль id в снапшоте) не перезаписывается
   и попадает в `conflicts` отчёта с подсказкой `supersedes_hints` (новый id +
   `supersedes: X`; старый останется для аудита и уйдёт из retrieval только
-  после публикации замены). Второй id автоматически не создаётся;
+  после публикации замены, а GC может удалить его после retention >180 дней,
+  если keep-правила не защитят). Второй id автоматически не создаётся;
 - GC снапшота при публикации: удаляются только уроки, загруженные из
   исходного снапшота, и только retired по `eligible_lessons(now)`
   (superseded/expired/outcome_blocked/invalid) при возрасте строго > 180
@@ -403,9 +404,18 @@ python3 scripts/publish_lessons.py facts --run-id 12345 --work-repo owner/repo \
   дубли id в снапшоте, fixpoint по supersedes-цепочкам (заместитель, который
   сам удаляется, не уносит замещаемого). Если в снапшоте нет ни одного
   схемно-валидного урока, GC пропускается целиком (`no_valid_lessons`), а не
-  «удаляет всё». Отчёт: `gc.removed`, `gc.kept_by_reason`,
-  `conflicts`, `supersedes_hints`; `noop =` нет добавлений и нет GC-удалений
-  (карантин и конфликты сами по себе `noop` не сбрасывают);
+  «удаляет всё». Floor «последний урок» (`--last-lesson-floor` / env
+  `HARNESS_LAST_LESSON_FLOOR=1`) по умолчанию **выключен**: включать ли его
+  всегда — решает владелец. При включении GC не оставляет снапшот без
+  единого valid урока: последний удалённый valid-урок возвращается с причиной
+  `last_lesson_floor`. Каждый id попадает максимум в одну причину
+  `kept_by_reason`; при срабатывании нескольких keep-правил приоритет:
+  `gc_error` > `no_valid_lessons` > `last_lesson_floor` > `duplicate_id` >
+  `outcome_blocked` > `invalid_created_at` > `future_created_at` >
+  `retention` > `superseded_by_removed`. Отчёт: `gc.removed`,
+  `gc.kept_by_reason`, `conflicts`, `supersedes_hints`; `noop =` нет
+  добавлений и нет GC-удалений (карантин и конфликты сами по себе `noop` не
+  сбрасывают);
 - публикация снапшота — ручной доверенный `fah-shell / memory-publish`
   (stage C, ниже): PR только создаётся, автоматически не принимается и в
   основную ветку целевого репозитория напрямую не пишется.

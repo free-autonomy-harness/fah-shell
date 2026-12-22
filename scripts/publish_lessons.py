@@ -329,13 +329,14 @@ def render_experience(lessons: list[dict[str, Any]]) -> str:
 RETENTION = timedelta(days=180)
 
 # Стабильная схема report.gc.kept_by_reason: все причины присутствуют всегда.
-# Порядок — приоритет при разборе: gc_error > no_valid_lessons > duplicate_id >
+# Порядок = приоритет, когда у одного id сработало несколько keep-правил:
+# gc_error > no_valid_lessons > last_lesson_floor > duplicate_id >
 # outcome_blocked > invalid_created_at > future_created_at > retention >
-# superseded_by_removed. Спекой пинованы: outcome над retention/superseded,
-# retention над superseded.
+# superseded_by_removed. В список причин попадает только одна причина на id.
 GC_REASONS = (
     "gc_error",
     "no_valid_lessons",
+    "last_lesson_floor",
     "duplicate_id",
     "outcome_blocked",
     "invalid_created_at",
@@ -343,11 +344,49 @@ GC_REASONS = (
     "retention",
     "superseded_by_removed",
 )
+GC_PRIORITY = {reason: index for index, reason in enumerate(GC_REASONS)}
 
 
 def display_lesson_id(item: Any) -> str:
     """id для report: пустой/отсутствующий → `<no-id>` (запись всё равно видна)."""
     return lesson_id(item) or "<no-id>"
+
+
+def record_reason(keep_reason: dict[int, str], index: int, reason: str) -> None:
+    """Записать причину индекса, сохранив более приоритетную (GC_PRIORITY).
+
+    Одна запись может попасть под несколько правил в разных раундах fixpoint'а
+    (например superseded_by_removed, затем retention): в отчёт идёт одна
+    причина по приоритету, а не последняя записанная.
+    """
+    current = keep_reason.get(index)
+    if current is None or GC_PRIORITY[reason] < GC_PRIORITY[current]:
+        keep_reason[index] = reason
+
+
+def assemble_kept_by_reason(
+    decisions: list[tuple[int, str, str]],
+) -> dict[str, list[str]]:
+    """Собрать финальный `kept_by_reason` из решений `(index, display_id, reason)`.
+
+    Один id может получить несколько причин (разные копии записи в снапшоте
+    или разные раунды fixpoint'а): остаётся ровно одна причина по приоритету
+    `GC_REASONS`. `<no-id>` — не id (запись без id/не-dict), такие записи
+    сохраняются по одной на запись. Порядок внутри причины — порядок снапшота.
+    """
+    out: dict[str, list[str]] = {reason: [] for reason in GC_REASONS}
+    best: dict[str, str] = {}
+    for _, display, reason in decisions:
+        if display == "<no-id>":
+            continue
+        current = best.get(display)
+        if current is None or GC_PRIORITY[reason] < GC_PRIORITY[current]:
+            best[display] = reason
+    for _, display, reason in decisions:
+        if display != "<no-id>" and best[display] != reason:
+            continue
+        out[reason].append(display)
+    return out
 
 
 def outcome_blocked(lesson: Any) -> bool:
@@ -444,6 +483,7 @@ def collect_garbage(
     *,
     memory: Any,
     now: datetime,
+    last_lesson_floor: bool = False,
 ) -> tuple[list[Any], dict[str, Any]]:
     """GC снапшота с retention и fixpoint (§5).
 
@@ -453,6 +493,11 @@ def collect_garbage(
     (цепочки supersedes). Работа идёт по индексам, а не по равенству dict:
     уроки-близнецы с одним id иначе удалились бы вместе. Возвращает
     (оставшиеся записи в исходном порядке, report gc).
+
+    `last_lesson_floor` (opt-in, по умолчанию off): если после fixpoint'а не
+    осталось ни одного схемно-валидного урока, последний удалённый valid-урок
+    возвращается в снапшот с причиной `last_lesson_floor`. Пустой `valid`
+    сюда не доходит: `no_valid_lessons` возвращает всё как есть.
     """
     kept_by_reason: dict[str, list[str]] = {reason: [] for reason in GC_REASONS}
     report: dict[str, Any] = {"removed": [], "kept_by_reason": kept_by_reason}
@@ -480,6 +525,7 @@ def collect_garbage(
     )
     duplicate_ids = {lid for lid, count in id_counts.items() if count > 1}
     keep_reason: dict[int, str] = {}
+    removed_entries: list[tuple[int, Any]] = []
     remaining = entries
     final_eligible: set[str] = set()
     rounds = 0
@@ -493,10 +539,13 @@ def collect_garbage(
             )
         except Exception:  # noqa: BLE001 - отбор сломался: не удалять ничего
             traceback.print_exc()
-            keep_reason.clear()
-            for i, _ in remaining:
-                if i in valid_idx:
-                    kept_by_reason["gc_error"].append(display_lesson_id(records[i]))
+            report["kept_by_reason"] = assemble_kept_by_reason(
+                [
+                    (i, display_lesson_id(records[i]), "gc_error")
+                    for i, _ in remaining
+                    if i in valid_idx
+                ]
+            )
             return [record for _, record in remaining], report
         final_eligible = {lesson_id(lesson) for lesson in eligible}
         candidates: list[tuple[int, Any]] = []
@@ -509,7 +558,7 @@ def collect_garbage(
                 traceback.print_exc()
                 reason = "gc_error"
             if reason is not None:
-                keep_reason[i] = reason
+                record_reason(keep_reason, i, reason)
                 continue
             candidates.append((i, record))
         if not candidates:
@@ -521,22 +570,47 @@ def collect_garbage(
         ]
         for i, _ in candidates:
             if lesson_id(records[i]) in protected:
-                keep_reason[i] = "superseded_by_removed"
+                record_reason(keep_reason, i, "superseded_by_removed")
         if not remove:
             break
         removed_idx = {i for i, _ in remove}
-        report["removed"].extend(lesson_id(record) for _, record in remove)
+        removed_entries.extend(remove)
         remaining = [
             (i, record) for i, record in remaining if i not in removed_idx
         ]
 
-    remaining_idx = {i for i, _ in remaining}
-    for i, reason in keep_reason.items():
-        if i not in remaining_idx:
-            continue  # позже удалён: финального keep-решения нет
-        if lesson_id(records[i]) in final_eligible:
+    floor_idx: set[int] = set()
+    if (
+        last_lesson_floor
+        and valid_idx
+        and not any(i in valid_idx for i, _ in remaining)
+    ):
+        # Консервативный floor: не оставляем снапшот без единого valid-урока.
+        # Возвращаем последний по порядку снапшота удалённый valid-урок.
+        restorable = [
+            (i, record) for i, record in removed_entries if i in valid_idx
+        ]
+        if restorable:
+            index, record = max(restorable, key=lambda pair: pair[0])
+            removed_entries = [
+                (i, item) for i, item in removed_entries if i != index
+            ]
+            remaining = sorted(
+                remaining + [(index, record)], key=lambda pair: pair[0]
+            )
+            record_reason(keep_reason, index, "last_lesson_floor")
+            floor_idx.add(index)
+
+    report["removed"] = [lesson_id(record) for _, record in removed_entries]
+    decisions: list[tuple[int, str, str]] = []
+    for i, _ in remaining:
+        reason = keep_reason.get(i)
+        if reason is None:
+            continue
+        if i not in floor_idx and lesson_id(records[i]) in final_eligible:
             continue  # стал eligible в следующих раундах
-        kept_by_reason[reason].append(display_lesson_id(records[i]))
+        decisions.append((i, display_lesson_id(records[i]), reason))
+    report["kept_by_reason"] = assemble_kept_by_reason(decisions)
     return [record for _, record in remaining], report
 
 
@@ -547,8 +621,8 @@ def supersedes_hint(lid: str, kind: str) -> str:
             f"id '{lid}' уже есть в снапшоте с другим содержимым. Если это "
             f"замена, опубликуйте урок с НОВЫМ id и полем supersedes: {lid}. "
             f"Старый {lid} останется в снапшоте и уйдёт из retrieval только "
-            f"после публикации нового урока; GC удалит его после retention "
-            f"(>180 дней)."
+            f"после публикации нового урока; GC может удалить его после "
+            f"retention (>180 дней), если keep-правила не защитят."
         )
     return (
         f"несколько черновиков с id '{lid}' различаются по содержимому: "
@@ -685,6 +759,7 @@ def publish(
     work_scripts: Path,
     report_path: Path | None = None,
     now: datetime | None = None,
+    last_lesson_floor: bool = False,
 ) -> dict[str, Any]:
     """Валидация → карантин → дедуп/конфликты → GC → versioned snapshot.
 
@@ -692,6 +767,8 @@ def publish(
     исходному снапшоту → GC исходного снапшота → add валидных неконфликтных
     draft → cap → write snapshot → version → EXPERIENCE. `now` инжектируется
     тестами: retention GC и версия снапшота считаются от одного момента.
+    `last_lesson_floor` (opt-in, дефолт off) передаётся в GC: не удалять
+    последний remaining valid урок.
     """
     memory = load_validator(work_scripts)
     now = now or datetime.now(timezone.utc)
@@ -721,7 +798,10 @@ def publish(
 
     # F6: GC только исходного снапшота; draft-уроки в нём не участвуют.
     remaining, gc_report = collect_garbage(
-        snapshot["lessons"], memory=memory, now=now
+        snapshot["lessons"],
+        memory=memory,
+        now=now,
+        last_lesson_floor=last_lesson_floor,
     )
     lessons = list(remaining) + valid
     if len(lessons) > MAX_LESSONS:  # cap после GC: GC может освободить место
@@ -899,6 +979,15 @@ def main(argv: list[str] | None = None) -> int:
         help="каталог с structured_memory.py (по умолчанию: scripts/ этого репозитория)",
     )
     p_pub.add_argument("--report", type=Path, default=None)
+    p_pub.add_argument(
+        "--last-lesson-floor",
+        action="store_true",
+        default=os.environ.get("HARNESS_LAST_LESSON_FLOOR", "").strip() == "1",
+        help=(
+            "не удалять последний remaining valid урок (env "
+            "HARNESS_LAST_LESSON_FLOOR=1; по умолчанию выключено)"
+        ),
+    )
 
     p_fact = sub.add_parser("facts", help="выжимка артефакта верифицированного прогона")
     p_fact.add_argument("--run-id", required=True, type=int)
@@ -913,6 +1002,7 @@ def main(argv: list[str] | None = None) -> int:
             quarantine_dir=args.quarantine,
             work_scripts=args.work_scripts,
             report_path=args.report,
+            last_lesson_floor=args.last_lesson_floor,
         )
     else:
         token = os.environ.get("GH_TOKEN", "").strip()
