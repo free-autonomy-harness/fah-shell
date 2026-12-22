@@ -108,6 +108,11 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.work-write.outputs.token }}
           WORK_REPO: ${{ steps.work.outputs.repo }}
+          # F1 (fuzz): строковый id может быть lone surrogate из JSON
+          # ("\ud800") — isinstance(str) такой id пропускает, а print в
+          # UTF-8 stdout падает UnicodeEncodeError и валит шаг до PR.
+          # Экранируем при печати (\ud800), не ослабляя type-гейт.
+          PYTHONIOENCODING: utf-8:backslashreplace
         run: |
           set -euo pipefail
           ADDED=$(python3 -c "import json;r=json.load(open('report.json'));print(len(r['added']))")
@@ -133,10 +138,12 @@ jobs:
           # GC/conflicts из report.json (§5.9): поля могут отсутствовать в
           # старом report или иметь неверный тип (gc не объект, removed не
           # список, элементы не строки) — тогда явные «нет данных», а не
-          # падение и не выдуманный счётчик. Битый report.json по-прежнему
-          # валит шаг (set -e, без fallback).
-          GC_REMOVED=$(python3 -c "import json;r=json.load(open('report.json'));g=r.get('gc');ids=g.get('removed') if isinstance(g,dict) else None;ids=ids if isinstance(ids,list) and all(isinstance(i,str) for i in ids) else None;print('0 (ids: нет данных)' if ids is None else '%d (ids: %s)' % (len(ids), ', '.join(ids) or 'нет'))")
-          CONFLICTS=$(python3 -c "import json;r=json.load(open('report.json'));ids=r.get('conflicts');ids=ids if isinstance(ids,list) and all(isinstance(i,str) for i in ids) else None;print('0 (ids: нет данных)' if ids is None else '%d (ids: %s)' % (len(ids), ', '.join(ids) or 'нет'))")
+          # падение и не выдуманный счётчик. Пустой id печатается явно как
+          # '' (F2), чтобы не было «1 (ids: нет)»; «нет» остаётся только
+          # для пустого списка. Битый report.json по-прежнему валит шаг
+          # (set -e, без fallback).
+          GC_REMOVED=$(python3 -c "import json;r=json.load(open('report.json'));g=r.get('gc');ids=g.get('removed') if isinstance(g,dict) else None;ids=ids if isinstance(ids,list) and all(isinstance(i,str) for i in ids) else None;print('0 (ids: нет данных)' if ids is None else '%d (ids: %s)' % (len(ids), ', '.join(i or repr('') for i in ids) or 'нет'))")
+          CONFLICTS=$(python3 -c "import json;r=json.load(open('report.json'));ids=r.get('conflicts');ids=ids if isinstance(ids,list) and all(isinstance(i,str) for i in ids) else None;print('0 (ids: нет данных)' if ids is None else '%d (ids: %s)' % (len(ids), ', '.join(i or repr('') for i in ids) or 'нет'))")
           TOTAL=$(python3 -c "import json;d=json.load(open('work-checkout/memory/published.json'));print(len(d['lessons']))" 2>/dev/null || echo 0)
           {
             echo "Доверенная публикация structured memory (fah-shell / memory-publish)."

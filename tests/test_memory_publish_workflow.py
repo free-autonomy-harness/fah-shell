@@ -19,6 +19,8 @@
   fail-closed (fallback только у TOTAL), `gh pr create` не подавляется;
 - §5.9: body печатает `GC удалено уроков` (gc.removed) и `Конфликты id`
   (conflicts); отсутствующие поля — явные нули/«нет данных», не падение.
+- F1/F2 (fuzz): lone surrogate в строковом id экранируется при печати
+  (не UnicodeEncodeError), пустой id печатается как `''`, а не «нет».
 
 И динамически: shell-валидация inputs реально принимает/отвергает
 случаи (ловит битые regex), `bash -n` проходит по каждому run-блоку,
@@ -472,8 +474,17 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
             stub.chmod(0o755)
         script = root / "open-pr.sh"
         script.write_text(run, encoding="utf-8")
+        # Литеральный env шага (без ${{ }} выражений) применяется как в
+        # реальном workflow: F1-фикс PYTHONIOENCODING проверяется именно
+        # через объявление шага, а не только через окружение теста.
+        step_env = {
+            key: value
+            for key, value in (self._step("Open PR with new snapshot").get("env") or {}).items()
+            if isinstance(value, str) and "${{" not in value
+        }
         env = {
             **os.environ,
+            **step_env,
             "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
             "WORK_REPO": DEFAULT_WORK_REPO,
             "GH_TOKEN": "test-token",
@@ -628,6 +639,45 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("- GC удалено уроков: 0 (ids: нет)", body)
         self.assertIn("- Конфликты id: 0 (ids: нет)", body)
+
+    def test_open_pr_step_pins_pyioencoding_for_unprintable_ids(self) -> None:
+        """F1: шаг печатает отчёт с backslashreplace, а не падает на stdout."""
+        env = self._step("Open PR with new snapshot")["env"]
+        self.assertEqual(env["PYTHONIOENCODING"], "utf-8:backslashreplace")
+
+    def test_open_pr_body_lone_surrogate_id_is_escaped_not_fatal(self) -> None:
+        """F1 (fuzz): lone surrogate проходит isinstance(str), но печатается.
+
+        Без фикса print в UTF-8 stdout падает UnicodeEncodeError, шаг rc=1
+        и pr-body.md не создаётся. С фиксом id экранируется как \\ud800.
+        """
+        report = {
+            "added": ["lesson-1"],
+            "version_after": 2,
+            "quarantined": [],
+            "lessons_with_contrast": 1,
+            "gc": {"removed": ["\ud800"]},
+            "conflicts": ["\ud800"],
+        }
+        proc, body = self._run_open_pr_step(gh_rc=0, report=report)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(r"- GC удалено уроков: 1 (ids: \ud800)", body)
+        self.assertIn(r"- Конфликты id: 1 (ids: \ud800)", body)
+
+    def test_open_pr_body_empty_string_id_is_shown_explicitly(self) -> None:
+        """F2: [""] → 1 (ids: ''), а не «1 (ids: нет)»; [] остаётся «нет»."""
+        report = {
+            "added": ["lesson-1"],
+            "version_after": 2,
+            "quarantined": [],
+            "lessons_with_contrast": 1,
+            "gc": {"removed": [""]},
+            "conflicts": ["", "dup-1"],
+        }
+        proc, body = self._run_open_pr_step(gh_rc=0, report=report)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("- GC удалено уроков: 1 (ids: '')", body)
+        self.assertIn("- Конфликты id: 2 (ids: '', dup-1)", body)
 
     def test_open_pr_step_fails_on_broken_report(self) -> None:
         """Битый report.json валит шаг: GC/conflicts без fallback (§6)."""
