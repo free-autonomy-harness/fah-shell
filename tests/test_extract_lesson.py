@@ -609,6 +609,87 @@ class SchemaValidationTest(unittest.TestCase):
         self.assertIsNone(lesson)
         self.assertIn("provenance.issue", error or "")
 
+    def test_huge_numeric_strings_are_schema_errors_not_exceptions(self) -> None:
+        # int() от строки ограничен 4300 цифрами и бросал ValueError из
+        # _coerce_ints ДО schema-try (гейт-ревью shell#52). Теперь значение
+        # остаётся строкой и отклоняется схемой: fail-closed список ошибок.
+        huge = "9" * 5000
+        cases = {
+            "source_issue": valid_lesson(source_issue=huge),
+            "ttl_days": valid_lesson(ttl_days=huge),
+            "outcomes.successes": valid_lesson(outcomes={"successes": huge}),
+            "outcomes.failures": valid_lesson(
+                outcomes={"successes": 1, "failures": huge}
+            ),
+            "provenance.issue": valid_lesson(
+                provenance={"run": f"run-{RUN_ID}", "issue": huge}
+            ),
+            "provenance.pr": valid_lesson(
+                provenance={"run": f"run-{RUN_ID}", "pr": huge}
+            ),
+        }
+        for name, raw in cases.items():
+            with self.subTest(case=name):
+                lesson, error = extractor.validate_lesson(
+                    raw, run_id=RUN_ID, issue=ISSUE, target=TARGET
+                )
+                self.assertIsNone(lesson)
+                self.assertTrue(error)
+
+    def test_coerce_ints_preserves_ordinary_values(self) -> None:
+        coerced = extractor._coerce_ints(
+            {
+                "source_issue": " 42 ",
+                "ttl_days": "180",
+                "outcomes": {"successes": "0", "failures": "2"},
+                "provenance": {"issue": "7", "pr": "3"},
+            }
+        )
+        self.assertEqual(coerced["source_issue"], 42)
+        self.assertEqual(coerced["ttl_days"], 180)
+        self.assertEqual(coerced["outcomes"], {"successes": 0, "failures": 2})
+        self.assertEqual(coerced["provenance"], {"issue": 7, "pr": 3})
+        # Отрицательное значение source_issue по-прежнему приводится к int
+        # (схема потом отклонит его сама), нечисловая строка не трогается.
+        self.assertEqual(
+            extractor._coerce_ints({"source_issue": "-5"})["source_issue"], -5
+        )
+        self.assertEqual(
+            extractor._coerce_ints({"source_issue": "тринадцать"})["source_issue"],
+            "тринадцать",
+        )
+
+    def test_coerce_ints_leaves_unconvertible_strings_untouched(self) -> None:
+        huge = "9" * 5000
+        coerced = extractor._coerce_ints(
+            {
+                "source_issue": huge,
+                "ttl_days": huge,
+                "outcomes": {"successes": huge},
+                "provenance": {"issue": huge},
+            }
+        )
+        self.assertEqual(coerced["source_issue"], huge)
+        self.assertEqual(coerced["ttl_days"], huge)
+        self.assertEqual(coerced["outcomes"]["successes"], huge)
+        self.assertEqual(coerced["provenance"]["issue"], huge)
+
+    def test_infinite_issue_reference_is_schema_error_not_overflow(self) -> None:
+        # "1e999" из JSON становится float('inf'); int(inf) бросал
+        # OverflowError из сверки issue до try (соседняя дыра того же класса).
+        inf = float("inf")
+        lesson, error = extractor.validate_lesson(
+            valid_lesson(), run_id=RUN_ID, issue=inf, target=TARGET
+        )
+        self.assertIsNone(lesson)
+        self.assertIn("source_issue", error or "")
+        # inf как значение поля: схема отклоняет его без исключения.
+        lesson, error = extractor.validate_lesson(
+            valid_lesson(source_issue=inf), run_id=RUN_ID, issue=ISSUE, target=TARGET
+        )
+        self.assertIsNone(lesson)
+        self.assertTrue(error)
+
 
 class SecretsAndUrlsTest(unittest.TestCase):
     def test_url_in_lesson_text_is_rejected(self) -> None:
