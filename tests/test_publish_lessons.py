@@ -836,6 +836,51 @@ class PublishConflictTest(MemoryHarness):
         self.assertEqual(report["duplicates"], 1)
         self.assertEqual(report["conflicts"], [])
 
+    def test_spaced_snapshot_id_same_content_duplicate_not_second_entry(self) -> None:
+        # Fuzz: retrieval нормализует "  spaced  " в "spaced"; draft spaced с
+        # тем же контентом не должен добавляться рядом (двойной retrieval).
+        self.write_snapshot([valid_lesson(id="  spaced  ")])
+        report = self.publish([valid_lesson(id="spaced")])
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["duplicates"], 1)
+        self.assertEqual(report["conflicts"], [])
+        lessons = self.read_snapshot()["lessons"]
+        self.assertEqual([item["id"] for item in lessons], ["  spaced  "])
+        found = MEMORY.retrieve(
+            lessons,
+            target="sandbox",
+            title="Production отдаёт исходный index вместо dist",
+            body="Deploy-workflow отсутствовал",
+            task_type="frontend",
+            language="typescript",
+            exclude_issue=999,
+            now=NOW,
+        )
+        self.assertEqual([lesson["id"] for lesson in found], ["spaced"])
+
+    def test_spaced_snapshot_id_different_content_conflicts(self) -> None:
+        # Тот же нормализованный id с другим контентом — конфликт (kind
+        # snapshot), а не вторая запись в снапшоте.
+        self.write_snapshot([valid_lesson(id="  spaced  ", symptom="old")])
+        report = self.publish([valid_lesson(id="spaced", symptom="new")])
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["conflicts"], ["spaced"])
+        hint = report["supersedes_hints"][0]
+        self.assertEqual(hint["id"], "spaced")
+        self.assertIn("снапшоте", hint["hint"])
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]], ["  spaced  "]
+        )
+
+    def test_spaced_snapshot_duplicate_copies_conflict(self) -> None:
+        # "  spaced  " и spaced после нормализации — дубль id в снапшоте.
+        self.write_snapshot(
+            [valid_lesson(id="  spaced  "), valid_lesson(id="spaced")]
+        )
+        report = self.publish([valid_lesson(id="spaced")])
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["conflicts"], ["spaced"])
+
     def test_canonical_broken_created_at_falls_back_to_raw_string(self) -> None:
         self.write_snapshot([valid_lesson(id="broken-date", created_at="garbage")])
         report = self.publish([valid_lesson(id="broken-date", created_at="garbage")])

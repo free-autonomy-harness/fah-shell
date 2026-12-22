@@ -887,8 +887,11 @@ def classify_draft(
     `bad` — (raw, error) для карантина; `content_duplicates` — сколько
     повторов отсечено именно по content-key (T123, другой id).
 
-    Сравнение с снапшотом идёт по сырым id (`lesson_id`, включая битые
-    записи): второй id не создаётся даже при невалидном legacy-уроке.
+    Сравнение с снапшотом идёт по id в нормализации retrieval
+    (`validate_lesson`: strip), поэтому draft `spaced` и снапшот
+    `"  spaced  "` считаются одной записью (duplicate/conflict, без
+    двойного retrieval). Битая legacy-запись сравнивается сырым
+    `lesson_id`: второй id не создаётся даже при невалидном уроке.
     `content_owner_lessons` ограничивает пул владельцев content-key
     (по умолчанию весь снапшот): publish передаёт сюда только уроки,
     которые останутся доступными после GC, чтобы неэлигибельный урок
@@ -932,7 +935,18 @@ def classify_draft(
             existing_lesson = memory.validate_lesson(item, strict=False)
         except ValueError:
             continue
-        content_owner.setdefault(content_key(existing_lesson), lesson_id(item))
+        content_owner.setdefault(content_key(existing_lesson), existing_lesson["id"])
+
+    # id снапшота для сравнения — в нормализации retrieval (validate_lesson:
+    # strip), как в GC/retrieve. Битая legacy-запись падает обратно на сырой
+    # lesson_id: консервативное сравнение не создаёт второй id.
+    def snapshot_record_id(item: Any) -> str:
+        try:
+            return memory.validate_lesson(item, strict=False)["id"]
+        except (ValueError, TypeError):
+            return lesson_id(item)
+
+    snapshot_ids = [snapshot_record_id(item) for item in snapshot_lessons]
 
     groups: dict[str, list[dict[str, Any]]] = {}
     for lesson in accepted:
@@ -948,7 +962,9 @@ def classify_draft(
             canons = [canonical_lesson(memory, lesson) for lesson in group]
         except Exception:  # noqa: BLE001 - сравнить не смогли → консервативно конфликт
             canons = None
-        records = [item for item in snapshot_lessons if lesson_id(item) == lid]
+        records = [
+            item for item, sid in zip(snapshot_lessons, snapshot_ids) if sid == lid
+        ]
         conflict = False
         if len(records) > 1:
             # Дубль id в снапшоте: конфликт даже при совпадении canonical.
