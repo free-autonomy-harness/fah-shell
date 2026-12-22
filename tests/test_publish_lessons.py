@@ -1580,6 +1580,30 @@ class SnapshotGcTest(MemoryHarness):
         self.assertEqual(report["gc"]["removed"], ["old-id"])
         self.assertEqual(report["gc"]["kept_by_reason"]["last_lesson_floor"], [])
 
+    def test_floor_guarantees_snapshot_not_retrieval(self) -> None:
+        # LOW ревью: floor возвращает урок в снапшот, но retrieval может его
+        # не отдать. Здесь legacy-запись (схемно невалидна, поэтому не
+        # кандидат GC) с валидной датой и supersedes держит old-id вне
+        # выдачи. Задокументированное ограничение, а не гарантия retrieval.
+        self.write_snapshot(
+            [
+                days_ago(400, id="old-id", ttl_days=1000),
+                {
+                    "id": "legacy",
+                    "supersedes": "old-id",
+                    "created_at": (NOW - timedelta(days=10)).isoformat(),
+                },
+            ]
+        )
+        report = self.publish([], last_lesson_floor=True)
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "last_lesson_floor"), ["old-id"])
+        snapshot = self.read_snapshot()["lessons"]
+        self.assertEqual(
+            [item.get("id") for item in snapshot], ["old-id", "legacy"]
+        )
+        self.assertEqual(MEMORY.eligible_lessons(snapshot, now=NOW), [])
+
 
 class SchemaParityTest(unittest.TestCase):
     """Bundled `structured_memory` обязан совпадать по схеме с целевым
@@ -1803,6 +1827,24 @@ class KeptByReasonUniqueTest(unittest.TestCase):
             ]
         )
         self.assertEqual(merged["no_valid_lessons"], ["<no-id>"])
+
+    def test_assemble_no_id_lands_in_one_reason_only(self) -> None:
+        # `<no-id>` — общий плейсхолдер, а не id: как и настоящий id, он
+        # попадает ровно в одну причину по приоритету, а не во все сразу.
+        merged = assemble_kept_by_reason(
+            [
+                (0, "<no-id>", "retention"),
+                (1, "<no-id>", "gc_error"),
+                (2, "<no-id>", "duplicate_id"),
+            ]
+        )
+        self.assertEqual(merged["gc_error"], ["<no-id>"])
+        self.assertEqual(merged["retention"], [])
+        self.assertEqual(merged["duplicate_id"], [])
+        reasons_with_no_id = [
+            reason for reason, ids in merged.items() if "<no-id>" in ids
+        ]
+        self.assertEqual(reasons_with_no_id, ["gc_error"])
 
     def test_assemble_keeps_first_occurrence_order(self) -> None:
         merged = assemble_kept_by_reason(

@@ -401,13 +401,11 @@ def assemble_kept_by_reason(
     out: dict[str, list[str]] = {reason: [] for reason in GC_REASONS}
     best: dict[str, str] = {}
     for _, display, reason in decisions:
-        if display == "<no-id>":
-            continue
         current = best.get(display)
         if current is None or GC_PRIORITY[reason] < GC_PRIORITY[current]:
             best[display] = reason
     for _, display, reason in decisions:
-        if display != "<no-id>" and best[display] != reason:
+        if best[display] != reason:
             continue
         out[reason].append(display)
     return {reason: _unique_ordered(ids) for reason, ids in out.items()}
@@ -535,6 +533,13 @@ def collect_garbage(
     осталось ни одного схемно-валидного урока, последний удалённый valid-урок
     возвращается в снапшот с причиной `last_lesson_floor`. Пустой `valid`
     сюда не доходит: `no_valid_lessons` возвращает всё как есть.
+
+    Floor гарантирует непустой снапшот, а НЕ непустой retrieval: восстановленный
+    урок остаётся обычной записью и может быть отфильтрован retrieval по TTL
+    (`expired`) или по `supersedes` (заместитель, в т.ч. legacy-запись без
+    валидной схемы: supersedes-блок `eligible_lessons` смотрит на все записи).
+    Floor не правит содержимое урока и не удаляет другие записи, поэтому
+    «память никогда не пуста для retrieval» он не обещает.
     """
     kept_by_reason: dict[str, list[str]] = {reason: [] for reason in GC_REASONS}
     report: dict[str, Any] = {"removed": [], "kept_by_reason": kept_by_reason}

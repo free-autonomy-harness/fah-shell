@@ -408,7 +408,10 @@ python3 scripts/publish_lessons.py facts --run-id 12345 --work-repo owner/repo \
   `HARNESS_LAST_LESSON_FLOOR=1`) по умолчанию **выключен**: включать ли его
   всегда — решает владелец. При включении GC не оставляет снапшот без
   единого valid урока: последний удалённый valid-урок возвращается с причиной
-  `last_lesson_floor`. Каждый id попадает максимум в одну причину
+  `last_lesson_floor`. Это гарантия снапшота, а не выдачи retrieval:
+  восстановленный урок может быть отфильтрован retrieval по TTL или
+  `supersedes` (в т.ч. от legacy-записи, не проходящей схему). Каждый id
+  попадает максимум в одну причину
   `kept_by_reason`; при срабатывании нескольких keep-правил приоритет:
   `gc_error` > `no_valid_lessons` > `last_lesson_floor` > `duplicate_id` >
   `outcome_blocked` > `invalid_created_at` > `future_created_at` >
