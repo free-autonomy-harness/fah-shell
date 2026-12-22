@@ -662,9 +662,10 @@ def reference_gc(
     entries = list(enumerate(lessons))
     records = dict(entries)
     valid_idx = set()
+    normalized: dict[int, str] = {}
     for i, record in entries:
         try:
-            memory.validate_lesson(record)
+            normalized[i] = lesson_id(memory.validate_lesson(record))
         except Exception:  # noqa: BLE001
             continue
         valid_idx.add(i)
@@ -673,9 +674,12 @@ def reference_gc(
             dict.fromkeys(display_lesson_id(record) for _, record in entries)
         )
         return list(lessons), report
-    id_counts = Counter(
-        lesson_id(record) for _, record in entries if lesson_id(record)
-    )
+
+    def norm(index: int) -> str:
+        """id в нормализации retrieval (validate_lesson: strip)."""
+        return normalized.get(index, lesson_id(records[index]))
+
+    id_counts = Counter(norm(i) for i, _ in entries if norm(i))
     duplicate_ids = {lid for lid, count in id_counts.items() if count > 1}
     keep_reason: dict[int, str] = {}
     removed_entries: list = []
@@ -692,7 +696,7 @@ def reference_gc(
         final_eligible = {lesson_id(item) for item in eligible}
         candidates = []
         for i, record in remaining:
-            if i not in valid_idx or lesson_id(record) in final_eligible:
+            if i not in valid_idx or norm(i) in final_eligible:
                 continue
             reason = static_keep_reason(record, memory, now, duplicate_ids)
             if reason is not None:
@@ -736,15 +740,15 @@ def reference_gc(
             )
             record_reason(keep_reason, index, "last_lesson_floor")
             floor_idx.add(index)
-    report["removed"] = [lesson_id(record) for _, record in removed_entries]
+    report["removed"] = [norm(i) for i, _ in removed_entries]
     decisions = []
     for i, _ in remaining:
         reason = keep_reason.get(i)
         if reason is None:
             continue
-        if i not in floor_idx and lesson_id(records[i]) in final_eligible:
+        if i not in floor_idx and norm(i) in final_eligible:
             continue
-        decisions.append((i, display_lesson_id(records[i]), reason))
+        decisions.append((i, norm(i) or "<no-id>", reason))
     report["kept_by_reason"] = assemble_kept_by_reason(decisions)
     return [record for _, record in remaining], report
 
@@ -1257,6 +1261,37 @@ class SnapshotGcTest(MemoryHarness):
         report = self.publish([])
         self.assertEqual(self.kept(report, "duplicate_id"), ["twin-id"])
         self.assertEqual(len(self.read_snapshot()["lessons"]), 3)
+
+    # --- fuzz-находка: id с пробелами нормализуется и в GC -----------------
+
+    def test_gc_spaced_id_eligible_is_not_removed(self) -> None:
+        # "  spaced  " retrieval нормализует в "spaced" и считает eligible;
+        # GC не должен удалять запись как «чужой» id (fuzz-находка).
+        self.write_snapshot([days_ago(400, id="  spaced  ", ttl_days=1000)])
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]],
+            ["  spaced  "],
+        )
+
+    def test_gc_spaced_id_duplicate_counts_as_duplicate(self) -> None:
+        # "  spaced  " и "spaced" — один id после нормализации: обе копии
+        # защищены правилом duplicate_id, а причина перечисляет id один раз.
+        self.write_snapshot(
+            [days_ago(400, id="  spaced  "), days_ago(400, id="spaced")]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "duplicate_id"), ["spaced"])
+
+    def test_gc_spaced_id_removed_and_kept_ids_normalized(self) -> None:
+        self.write_snapshot(
+            [days_ago(400, id="  gone  "), days_ago(100, id="  old  ")]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], ["gone"])
+        self.assertEqual(self.kept(report, "retention"), ["old"])
 
     def test_gc_only_touches_original_snapshot_ids(self) -> None:
         # Draft-урок этого прогона в GC не участвует, даже если он давно просрочен.
@@ -1910,6 +1945,20 @@ class GcDifferentialTest(unittest.TestCase):
             [
                 valid_lesson(id="mutual-a", created_at=created, supersedes="mutual-b"),
                 valid_lesson(id="mutual-b", created_at=created, supersedes="mutual-a"),
+            ]
+        )
+
+    def test_spaced_ids_match_reference(self) -> None:
+        # id с пробелами: нормализация в eligible/duplicate/removed/kept
+        # обязана совпадать с эталоном.
+        self.assert_same_gc([days_ago(400, id="  spaced  ", ttl_days=1000)])
+        self.assert_same_gc(
+            [days_ago(400, id="  spaced  "), days_ago(400, id="spaced")]
+        )
+        self.assert_same_gc(
+            [
+                days_ago(400, id="  spaced  ", ttl_days=1000),
+                days_ago(10, id="newer-id", supersedes="spaced"),
             ]
         )
 

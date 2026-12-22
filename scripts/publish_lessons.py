@@ -446,7 +446,12 @@ def static_keep_reason(
     Порядок причин фиксирован (см. GC_REASONS); любая причина означает keep,
     поэтому комбинации безопасны.
     """
-    lid = lesson_id(lesson)
+    try:
+        # duplicate_ids собраны по нормализованным id (как их видит retrieval):
+        # сырой id "  spaced  " обязан считаться дублем "spaced".
+        lid = lesson_id(memory.validate_lesson(lesson))
+    except Exception:  # noqa: BLE001 - схемно-битая запись: остаётся сырой id
+        lid = lesson_id(lesson)
     if lid and lid in duplicate_ids:
         return "duplicate_id"
     if outcome_blocked(lesson):
@@ -549,12 +554,18 @@ def collect_garbage(
     entries = list(enumerate(lessons))
     records = dict(entries)
     valid_idx: set[int] = set()
+    # id в нормализации retrieval: validate_lesson применяет strip к id, и
+    # eligible_lessons возвращает уже нормализованные id. Сырой id записи
+    # ("  spaced  ") нельзя сравнивать с этим множеством (fuzz-находка:
+    # retrieval-eligible урок удалялся как «чужой»).
+    normalized_ids: dict[int, str] = {}
     for i, record in entries:
         try:
-            memory.validate_lesson(record)
+            validated = memory.validate_lesson(record)
         except Exception:  # noqa: BLE001 - схемно-битая запись не кандидат
             continue
         valid_idx.add(i)
+        normalized_ids[i] = lesson_id(validated)
     if not valid_idx:
         # Снапшот не разобрали: ничего не удаляем (guard от «удалить всё»).
         kept_by_reason["no_valid_lessons"] = _unique_ordered(
@@ -562,9 +573,11 @@ def collect_garbage(
         )
         return list(lessons), report
 
-    id_counts = Counter(
-        lesson_id(record) for _, record in entries if lesson_id(record)
-    )
+    def normalized_id(index: int) -> str:
+        """id записи в нормализации retrieval (validate_lesson: strip)."""
+        return normalized_ids.get(index, lesson_id(records[index]))
+
+    id_counts = Counter(normalized_id(i) for i, _ in entries if normalized_id(i))
     duplicate_ids = {lid for lid, count in id_counts.items() if count > 1}
     keep_reason: dict[int, str] = {}
 
@@ -575,7 +588,7 @@ def collect_garbage(
         traceback.print_exc()
         report["kept_by_reason"] = assemble_kept_by_reason(
             [
-                (i, display_lesson_id(records[i]), "gc_error")
+                (i, normalized_id(i) or "<no-id>", "gc_error")
                 for i, _ in remaining
                 if i in valid_idx
             ]
@@ -587,6 +600,11 @@ def collect_garbage(
         for i, record in entries
     }
     display_ids = {i: lesson_id(record) for i, record in entries}
+    # Сравнения с eligible-множеством идут по нормализованному id; supersedes-
+    # зеркала ниже намеренно остаются на сырых id: eligible_lessons сравнивает
+    # там target с other["id"] без нормализации, и GC обязан зеркалить это
+    # ровно, иначе разойдётся с retrieval в сторону удаления.
+    compare_ids = {i: normalized_id(i) for i, _ in entries}
     supersede_targets = {
         i: (
             record.get("supersedes")
@@ -755,7 +773,7 @@ def collect_garbage(
         }
         candidates: list[tuple[int, Any]] = []
         for i, record in remaining:
-            if i not in valid_idx or display_ids[i] in final_eligible:
+            if i not in valid_idx or compare_ids[i] in final_eligible:
                 continue
             reason = cached_static_reason(i)
             if reason is not None:
@@ -816,15 +834,15 @@ def collect_garbage(
             record_reason(keep_reason, index, "last_lesson_floor")
             floor_idx.add(index)
 
-    report["removed"] = [lesson_id(record) for _, record in removed_entries]
+    report["removed"] = [normalized_id(i) for i, _ in removed_entries]
     decisions: list[tuple[int, str, str]] = []
     for i, _ in remaining:
         reason = keep_reason.get(i)
         if reason is None:
             continue
-        if i not in floor_idx and lesson_id(records[i]) in final_eligible:
+        if i not in floor_idx and compare_ids[i] in final_eligible:
             continue  # стал eligible в следующих раундах
-        decisions.append((i, display_lesson_id(records[i]), reason))
+        decisions.append((i, compare_ids[i] or "<no-id>", reason))
     report["kept_by_reason"] = assemble_kept_by_reason(decisions)
     return [record for _, record in remaining], report
 
