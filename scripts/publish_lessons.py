@@ -215,9 +215,19 @@ def write_atomic(path: Path, payload: dict[str, Any]) -> None:
 # PASSWORD/PRIVATE_KEY. redact_secrets() вырезает только значения, реально
 # лежащие в os.environ; секрет из черновика (напр. NVIDIA_API_KEY=hunter2) там
 # отсутствует, поэтому значение после =/: глушим отдельным правилом.
+#
+# Линейность (fuzz-находка): ключ матчится без вложенной неоднозначности.
+# `(?<![A-Za-z0-9_.-])` якорит попытку на начале run'а ключевых символов
+# (левее всё равно не бывает левее-первого матча: ведущий `*` старого регекса
+# мог поглотить любой префикс run'а), `(?=...)` требует маркер где-то в run'е,
+# а сам ключ — один greedy `*` без маркера внутри. Старый вид
+# `[key]*(?:KEY|...) [key]*` на длинном run'е без `=/:` перебирал все пары
+# «позиция маркера × хвост» → O(n²) бэктрекинга; здесь на run максимум один
+# проход lookahead O(n) и один проход ключа O(n).
 _ENV_ASSIGNMENT = re.compile(
-    r"([A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PRIVATE_KEY)[A-Za-z0-9_.-]*"
-    r"\s*[=:]\s*)"
+    r"(?<![A-Za-z0-9_.-])"
+    r"(?=[A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PRIVATE_KEY))"
+    r"([A-Za-z0-9_.-]*\s*[=:]\s*)"
     r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;&}\])\"']+)",
     re.IGNORECASE,
 )
@@ -364,6 +374,18 @@ def record_reason(keep_reason: dict[int, str], index: int, reason: str) -> None:
         keep_reason[index] = reason
 
 
+def _unique_ordered(items: Any) -> list[str]:
+    """Уникальные значения в порядке первого появления (детерминированный report)."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item in seen:
+            continue
+        seen.add(item)
+        out.append(item)
+    return out
+
+
 def assemble_kept_by_reason(
     decisions: list[tuple[int, str, str]],
 ) -> dict[str, list[str]]:
@@ -371,8 +393,10 @@ def assemble_kept_by_reason(
 
     Один id может получить несколько причин (разные копии записи в снапшоте
     или разные раунды fixpoint'а): остаётся ровно одна причина по приоритету
-    `GC_REASONS`. `<no-id>` — не id (запись без id/не-dict), такие записи
-    сохраняются по одной на запись. Порядок внутри причины — порядок снапшота.
+    `GC_REASONS`. `<no-id>` — не id (запись без id/не-dict), это общий
+    плейсхолдер. Порядок внутри причины — порядок снапшота, повторы одного
+    значения схлопываются в первое вхождение: список причины — множество id,
+    а не список записей (fuzz-находка: duplicate_id: ['d-1', 'd-1']).
     """
     out: dict[str, list[str]] = {reason: [] for reason in GC_REASONS}
     best: dict[str, str] = {}
@@ -386,7 +410,7 @@ def assemble_kept_by_reason(
         if display != "<no-id>" and best[display] != reason:
             continue
         out[reason].append(display)
-    return out
+    return {reason: _unique_ordered(ids) for reason, ids in out.items()}
 
 
 def outcome_blocked(lesson: Any) -> bool:
@@ -494,6 +518,19 @@ def collect_garbage(
     уроки-близнецы с одним id иначе удалились бы вместе. Возвращает
     (оставшиеся записи в исходном порядке, report gc).
 
+    Fixpoint инкрементальный, но семантически это тот же полный пересчёт:
+    eligible-множество раунда = по-записная базовая пригодность
+    (`eligible_lessons([record])` — validate/TTL/outcomes/дата не зависят от
+    соседей) минус инкрементально поддержанное superseded-множество. Оно
+    зеркалит supersedes-блок `eligible_lessons`: id замещён, если минимальная
+    дата живых копий этого id меньше максимальной даты живых заместителей.
+    Защита кандидатов считается тем же зеркалом `superseded_by_candidate`
+    (минимальная дата живых копий по lesson_id меньше максимальной даты
+    кандидатов-заместителей). Удаление записей только уменьшает оба
+    множества, поэтому указатели в отсортированных по дате списках двигаются
+    монотонно: O(n log n) на подготовку и O(n) на раунд вместо O(n²)
+    повторного `eligible_lessons` (худшая цепочка была O(n³)).
+
     `last_lesson_floor` (opt-in, по умолчанию off): если после fixpoint'а не
     осталось ни одного схемно-валидного урока, последний удалённый valid-урок
     возвращается в снапшот с причиной `last_lesson_floor`. Пустой `valid`
@@ -515,9 +552,9 @@ def collect_garbage(
         valid_idx.add(i)
     if not valid_idx:
         # Снапшот не разобрали: ничего не удаляем (guard от «удалить всё»).
-        kept_by_reason["no_valid_lessons"] = [
+        kept_by_reason["no_valid_lessons"] = _unique_ordered(
             display_lesson_id(record) for _, record in entries
-        ]
+        )
         return list(lessons), report
 
     id_counts = Counter(
@@ -525,6 +562,179 @@ def collect_garbage(
     )
     duplicate_ids = {lid for lid, count in id_counts.items() if count > 1}
     keep_reason: dict[int, str] = {}
+
+    def gc_error_report(
+        remaining: list[tuple[int, Any]],
+    ) -> tuple[list[Any], dict[str, Any]]:
+        """Отбор сломался: keep всё, valid-записи под gc_error (fail-closed)."""
+        traceback.print_exc()
+        report["kept_by_reason"] = assemble_kept_by_reason(
+            [
+                (i, display_lesson_id(records[i]), "gc_error")
+                for i, _ in remaining
+                if i in valid_idx
+            ]
+        )
+        return [record for _, record in remaining], report
+
+    raw_ids = {
+        i: (record.get("id") if isinstance(record, dict) else None)
+        for i, record in entries
+    }
+    display_ids = {i: lesson_id(record) for i, record in entries}
+    supersede_targets = {
+        i: (
+            record.get("supersedes")
+            if isinstance(record, dict) and isinstance(record.get("supersedes"), str)
+            else None
+        )
+        for i, record in entries
+    }
+    alive: set[int] = set(range(len(lessons)))
+    dates: dict[int, datetime | None] = {}
+
+    def date_of(index: int) -> datetime | None:
+        """created_at записи (None для не-dict/битой даты).
+
+        (ValueError, TypeError, OverflowError) — «даты нет», как в
+        eligible_lessons; прочие исключения пробрасываются наружу и уводят GC
+        в fail-closed gc_error (keep всё), как упавший eligible_lessons.
+        """
+        if index not in dates:
+            record = records[index]
+            try:
+                dates[index] = (
+                    memory.parse_created_at(record.get("created_at"))
+                    if isinstance(record, dict)
+                    else None
+                )
+            except (ValueError, TypeError, OverflowError):
+                dates[index] = None
+        return dates[index]
+
+    try:
+        # Базовая пригодность записи без учёта supersedes: validate/TTL/
+        # outcomes/дата зависят только от самой записи. Исключение здесь =
+        # eligible_lessons упал бы и на полном списке (main-цикл).
+        base_eid: dict[int, str | None] = {}
+        for i, record in entries:
+            usable = memory.eligible_lessons([record], now=now)
+            base_eid[i] = lesson_id(usable[0]) if usable else None
+
+        # --- зеркало supersedes-блока eligible_lessons ---------------------
+        # id замещён, если есть живая копия (dict, other.get("id") == target)
+        # с датой старше живой записи-заместителя (supersedes == target).
+        copies: dict[str, list[int]] = {}
+        for i, record in entries:
+            if isinstance(record, dict) and isinstance(record.get("id"), str):
+                if date_of(i) is not None:
+                    copies.setdefault(record["id"], []).append(i)
+        superseders: dict[str, list[int]] = {}
+        for i, _ in entries:
+            target = supersede_targets[i]
+            if target is None:
+                continue
+            if date_of(i) is not None:
+                superseders.setdefault(target, []).append(i)
+        for group in list(copies.values()) + list(superseders.values()):
+            group.sort(key=lambda i: (dates[i], i))
+        copy_lo = {target: 0 for target in copies}
+        sup_hi = {target: len(group) - 1 for target, group in superseders.items()}
+        superseded_ids: set[str] = set()
+
+        def refresh_superseded(target: str) -> None:
+            if target in copies:
+                group = copies[target]
+                while (
+                    copy_lo[target] < len(group)
+                    and group[copy_lo[target]] not in alive
+                ):
+                    copy_lo[target] += 1
+            if target in superseders:
+                group = superseders[target]
+                while sup_hi[target] >= 0 and group[sup_hi[target]] not in alive:
+                    sup_hi[target] -= 1
+            if (
+                target in copies
+                and target in superseders
+                and copy_lo[target] < len(copies[target])
+                and sup_hi[target] >= 0
+                and dates[copies[target][copy_lo[target]]]
+                < dates[superseders[target][sup_hi[target]]]
+            ):
+                superseded_ids.add(target)
+            else:
+                superseded_ids.discard(target)
+
+        for target in copies.keys() & superseders.keys():
+            refresh_superseded(target)
+
+        # --- зеркало superseded_by_candidate ------------------------------
+        # Копии ищутся по lesson_id(other) (в т.ч. ""), даты — с широким
+        # catch, как в оригинале: битый заместитель просто не защищает.
+        protect_copies: dict[str, list[int]] = {}
+        protect_lo: dict[str, int] = {}
+        protect_ready = False
+
+        def ensure_protect_copies() -> None:
+            nonlocal protect_ready
+            if protect_ready:
+                return
+            for i, _ in entries:
+                try:
+                    date = date_of(i)
+                except Exception:  # noqa: BLE001 - как superseded_by_candidate
+                    continue
+                if date is not None:
+                    protect_copies.setdefault(display_ids[i], []).append(i)
+            for group in protect_copies.values():
+                group.sort(key=lambda i: (dates[i], i))
+            protect_ready = True
+
+        def protected_now(candidates: list[tuple[int, Any]]) -> set[str]:
+            ensure_protect_copies()
+            newest: dict[str, datetime] = {}
+            for i, _ in candidates:
+                target = supersede_targets[i]
+                if target is None:
+                    continue
+                try:
+                    newer = date_of(i)
+                except Exception:  # noqa: BLE001 - как superseded_by_candidate
+                    continue
+                if newer is None:
+                    continue
+                if target not in newest or newer > newest[target]:
+                    newest[target] = newer
+            protected: set[str] = set()
+            for target, newer in newest.items():
+                group = protect_copies.get(target)
+                if not group:
+                    continue
+                lo = protect_lo.get(target, 0)
+                while lo < len(group) and group[lo] not in alive:
+                    lo += 1
+                protect_lo[target] = lo
+                if lo < len(group) and dates[group[lo]] < newer:
+                    protected.add(target)
+            return protected
+    except Exception:  # noqa: BLE001 - отбор сломался: не удалять ничего
+        return gc_error_report(entries)
+
+    static_cache: dict[int, str | None] = {}
+
+    def cached_static_reason(i: int) -> str | None:
+        """static_keep_reason один раз на запись: входы в раундах не меняются."""
+        if i not in static_cache:
+            try:
+                static_cache[i] = static_keep_reason(
+                    records[i], memory, now, duplicate_ids
+                )
+            except Exception:  # noqa: BLE001 - один битый урок не роняет publish
+                traceback.print_exc()
+                static_cache[i] = "gc_error"
+        return static_cache[i]
+
     removed_entries: list[tuple[int, Any]] = []
     remaining = entries
     final_eligible: set[str] = set()
@@ -533,43 +743,30 @@ def collect_garbage(
         rounds += 1
         if rounds > len(lessons) + 1:  # защита от не-терминации (недостижима)
             break
-        try:
-            eligible = memory.eligible_lessons(
-                [record for _, record in remaining], now=now
-            )
-        except Exception:  # noqa: BLE001 - отбор сломался: не удалять ничего
-            traceback.print_exc()
-            report["kept_by_reason"] = assemble_kept_by_reason(
-                [
-                    (i, display_lesson_id(records[i]), "gc_error")
-                    for i, _ in remaining
-                    if i in valid_idx
-                ]
-            )
-            return [record for _, record in remaining], report
-        final_eligible = {lesson_id(lesson) for lesson in eligible}
+        final_eligible = {
+            base_eid[i]
+            for i, _ in remaining
+            if base_eid[i] is not None and base_eid[i] not in superseded_ids
+        }
         candidates: list[tuple[int, Any]] = []
         for i, record in remaining:
-            if i not in valid_idx or lesson_id(record) in final_eligible:
+            if i not in valid_idx or display_ids[i] in final_eligible:
                 continue
-            try:
-                reason = static_keep_reason(record, memory, now, duplicate_ids)
-            except Exception:  # noqa: BLE001 - один битый урок не роняет publish
-                traceback.print_exc()
-                reason = "gc_error"
+            reason = cached_static_reason(i)
             if reason is not None:
                 record_reason(keep_reason, i, reason)
                 continue
             candidates.append((i, record))
         if not candidates:
             break
-        protected = superseded_by_candidate(remaining, candidates, memory)
+        protected = protected_now(candidates)
         remove = [
-            (i, record) for i, record in candidates
-            if lesson_id(record) not in protected
+            (i, record)
+            for i, record in candidates
+            if display_ids[i] not in protected
         ]
         for i, _ in candidates:
-            if lesson_id(records[i]) in protected:
+            if display_ids[i] in protected:
                 record_reason(keep_reason, i, "superseded_by_removed")
         if not remove:
             break
@@ -578,6 +775,19 @@ def collect_garbage(
         remaining = [
             (i, record) for i, record in remaining if i not in removed_idx
         ]
+        for i in removed_idx:
+            alive.discard(i)
+        for i in removed_idx:
+            affected: set[str] = set()
+            if dates.get(i) is not None:
+                raw = raw_ids[i]
+                if isinstance(raw, str) and raw in copies:
+                    affected.add(raw)
+                target = supersede_targets[i]
+                if target is not None and target in superseders:
+                    affected.add(target)
+            for target in affected:
+                refresh_superseded(target)
 
     floor_idx: set[int] = set()
     if (
