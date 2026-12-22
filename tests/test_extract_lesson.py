@@ -141,6 +141,30 @@ class NIMStub:
         return {"choices": [{"message": {"content": self.content}}]}
 
 
+class FakeHTTPResponse:
+    def __init__(self, payload: bytes) -> None:
+        self.payload = payload
+
+    def read(self, size: int = -1) -> bytes:
+        return self.payload
+
+    def __enter__(self) -> "FakeHTTPResponse":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+
+class FakeHTTPOpener:
+    """opener для post_json: отдаёт заранее заданные байты ответа."""
+
+    def __init__(self, payload: bytes) -> None:
+        self.payload = payload
+
+    def open(self, request: object, timeout: int | None = None) -> FakeHTTPResponse:
+        return FakeHTTPResponse(self.payload)
+
+
 class FactsPackageTest(unittest.TestCase):
     def test_facts_contain_route_attempts_wall_files_and_verify(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -231,6 +255,220 @@ class FactsPackageTest(unittest.TestCase):
         self.assertNotIn("ghp_", json.dumps(facts))
         self.assertEqual(facts["files"], ["src/***.tsx", "src/main.tsx"])
         self.assertIn("***", facts["run_name"])
+
+
+class HostileJsonInputTest(unittest.TestCase):
+    """Враждебный JSON артефакта/ответа модели: ExtractError, не трейсбек."""
+
+    def test_meta_invalid_utf8_is_extract_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "harness-output"
+            artifact.mkdir()
+            (artifact / "meta.json").write_bytes(b'{"target": "\xff"}')
+            with self.assertRaises(extractor.ExtractError):
+                extractor.build_facts(artifact)
+
+    def test_usage_invalid_utf8_is_skipped_not_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp))
+            (artifact / "usage-broken.json").write_bytes(b'{"model": "\xff"}')
+            facts = extractor.build_facts(artifact)
+        self.assertEqual(len(facts["usage"]), 1)
+        self.assertEqual(facts["usage"][0]["api_calls"], 3)
+
+    def test_meta_non_list_attempts_and_files_are_ignored(self) -> None:
+        meta = dict(META)
+        meta["attempts"] = 5
+        meta["files"] = 123
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp), meta=meta)
+            facts = extractor.build_facts(artifact)
+        self.assertEqual(facts["attempts"], [])
+        self.assertEqual(facts["verify_evidence"], [])
+        self.assertEqual(facts["files"], [])
+
+    def test_oversized_integer_in_model_answer_is_extract_error(self) -> None:
+        # 5000 цифр больше лимита int в json: fail-closed, не ValueError.
+        raw = '{"lessons": [{"ttl_days": ' + "9" * 5000 + "}]}"
+        with self.assertRaises(extractor.ExtractError):
+            extractor.parse_lessons(raw)
+
+    def test_deeply_nested_json_is_extract_error(self) -> None:
+        deep = "[" * 200_000 + "]" * 200_000
+        with self.assertRaises(extractor.ExtractError):
+            extractor.parse_lessons(deep)
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "harness-output"
+            artifact.mkdir()
+            (artifact / "meta.json").write_text(deep, encoding="utf-8")
+            with self.assertRaises(extractor.ExtractError):
+                extractor.build_facts(artifact)
+
+    def test_parser_boundary_nesting_is_controlled(self) -> None:
+        # Глубина, которую json ещё парсит, но рекурсивная пост-обработка
+        # (redact_obj/_finite_json/_strings) уже нет: fail-closed ExtractError,
+        # а не RecursionError наружу.
+        deep = "[" * 994 + "]" * 994
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "harness-output"
+            artifact.mkdir()
+            (artifact / "meta.json").write_text(
+                '{"subagents": {"calls": ' + deep + "}}", encoding="utf-8"
+            )
+            with self.assertRaises(extractor.ExtractError):
+                extractor.build_facts(artifact)
+            # run-метаданные из GitHub API ограничены тем же пределом.
+            with self.assertRaises(extractor.ExtractError):
+                extractor.build_facts(artifact, run={"name": "agent x", "deep": deep})
+        with self.assertRaises(extractor.ExtractError):
+            extractor.parse_lessons('{"lessons": [{"deep": ' + deep + "}]}")
+
+    def test_existing_draft_nesting_is_controlled(self) -> None:
+        # Форма валидная (lessons list), но урок вложен глубже предела:
+        # ошибка обязана быть про глубину, иначе guard не пиннится (на base
+        # этот тест раньше проходил по shape-причине).
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "draft.json"
+            path.write_text(
+                '{"lessons": [{"id": "deep", "extra": '
+                + "[" * 994
+                + "]" * 994
+                + "}]}",
+                encoding="utf-8",
+            )
+            with self.assertRaises(extractor.ExtractError) as raised:
+                extractor._load_existing_draft(path)
+        self.assertIn("nested deeper", str(raised.exception))
+
+    def test_surrogate_in_lesson_content_is_rejected_before_content_key(self) -> None:
+        # Ревью B2: validate_lesson принимал суррогат, а content_key падал
+        # UnicodeEncodeError с трейсбеком.
+        lesson = valid_lesson(symptom="\ud800")
+        validated, error = extractor.validate_lesson(lesson)
+        self.assertIsNone(validated)
+        self.assertIn("surrogate", error or "")
+        # Defense in depth: прямые вызовы дедупа тоже дают ExtractError.
+        with self.assertRaises(extractor.ExtractError):
+            extractor._select_batch_lessons([lesson])
+        with self.assertRaises(extractor.ExtractError):
+            extractor._merge_draft_by_id([lesson], {})
+
+    def test_existing_draft_with_surrogate_is_extract_error(self) -> None:
+        # Ревью B2: существующий draft с суррогатом ронял _merge_draft_by_id.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "draft.json"
+            path.write_text(
+                json.dumps({"lessons": [valid_lesson(symptom="\ud800")]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(extractor.ExtractError) as raised:
+                extractor._load_existing_draft(path)
+        self.assertIn("surrogate", str(raised.exception))
+        self.assertIn("--force", str(raised.exception))
+
+    def test_surrogate_lesson_is_quarantined_end_to_end(self) -> None:
+        # Модель вернула урок с суррогатом: карантин + ExtractError (все уроки
+        # отброшены), без UnicodeEncodeError наружу; draft не создан.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            draft = root / "draft.json"
+            stub = NIMStub(json.dumps({"lessons": [valid_lesson(symptom="\ud800")]}))
+            original = extractor.post_json
+            extractor.post_json = stub
+            try:
+                with self.assertRaises(extractor.ExtractError):
+                    extractor.extract_lesson(
+                        run_id=RUN_ID,
+                        artifact_dir=artifact,
+                        out_path=draft,
+                        quarantine_dir=root / "quarantine",
+                        api_key="test-key",
+                    )
+            finally:
+                extractor.post_json = original
+            self.assertFalse(draft.exists())
+            quarantined = list((root / "quarantine").glob("*.json"))
+            self.assertEqual(len(quarantined), 1)
+            self.assertIn(
+                "\\ud800", quarantined[0].read_text(encoding="utf-8")
+            )
+
+    def test_post_json_deep_response_is_extract_error(self) -> None:
+        # Non-blocking из ревью: ответ API без depth-bound ронял RecursionError.
+        deep = ("[" * 200_000 + "]" * 200_000).encode("utf-8")
+        with mock.patch.object(extractor, "HTTP_OPENER", FakeHTTPOpener(deep)):
+            with self.assertRaises(extractor.ExtractError):
+                extractor.post_json("https://example.invalid", {}, {}, 1)
+
+    def test_post_json_invalid_utf8_is_extract_error(self) -> None:
+        with mock.patch.object(extractor, "HTTP_OPENER", FakeHTTPOpener(b"\xff")):
+            with self.assertRaises(extractor.ExtractError):
+                extractor.post_json("https://example.invalid", {}, {}, 1)
+
+    def test_depth_limit_boundary(self) -> None:
+        value: object = 1
+        for _ in range(extractor.MAX_JSON_DEPTH - 1):
+            value = [value]
+        self.assertFalse(extractor._too_deep(value))
+        self.assertTrue(extractor._too_deep([value]))
+
+    def test_normal_nesting_is_preserved(self) -> None:
+        # Обычные (не патологические) вложенные данные не теряются и не
+        # обрезаются пределом.
+        nested: object = 1
+        for _ in range(50):
+            nested = [nested]
+        meta = dict(META)
+        meta["subagents"] = {"calls": nested}
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp), meta=meta)
+            facts = extractor.build_facts(artifact)
+        self.assertEqual(facts["subagents"]["calls"], nested)
+        self.assertEqual(
+            len(extractor.parse_lessons('{"lessons": [{"x": ' + json.dumps(nested) + "}]}")),
+            1,
+        )
+
+    def test_non_finite_numbers_never_reach_facts_json(self) -> None:
+        # NaN/Infinity из meta.json не должны попасть в facts.json литералами.
+        meta = dict(META)
+        meta["attempts"] = [{"duration_s": float("nan")},
+                            {"duration_s": float("inf")}]
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp), meta=meta)
+            facts = extractor.build_facts(artifact)
+        self.assertIsNone(facts["wall_seconds"])
+        self.assertIsNone(facts["attempts"][0]["duration_s"])
+        self.assertIsNone(facts["attempts"][1]["duration_s"])
+        json.dumps(facts, allow_nan=False)  # строгий JSON: без NaN/Infinity
+
+    def test_lone_surrogates_are_written_and_printed_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            facts_path = Path(tmp) / "facts.json"
+            extractor.write_json_atomic(facts_path, {"x": "\ud800"})
+            self.assertIn("\\ud800", facts_path.read_text(encoding="utf-8"))
+
+            quarantine = extractor.quarantine_lesson(
+                {"id": "\ud800", "symptom": "\ud800"}, "bad", Path(tmp) / "q")
+            self.assertIn("\\ud800", Path(quarantine).read_text(encoding="utf-8"))
+
+    def test_cli_output_escapes_lone_surrogate(self) -> None:
+        meta = dict(META)
+        meta["target"] = "\ud800"
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp))
+            # ensure_ascii=True: суррогат в файле как JSON-escape, как его
+            # пишет реальный json.dumps по умолчанию.
+            (artifact / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = extractor.main([
+                    "--artifact-dir", str(artifact),
+                    "--facts-out", str(Path(tmp) / "facts.json"),
+                ])
+        self.assertEqual(rc, 0)
+        self.assertIn("\\ud800", out.getvalue())
 
 
 class FailClosedParsingTest(unittest.TestCase):

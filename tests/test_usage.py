@@ -20,6 +20,15 @@ def write_usage(directory: Path, name: str, payload: Any) -> Path:
     return path
 
 
+def strict_loads(text: str) -> Any:
+    """json.loads, который отвергает литералы NaN/Infinity (строгий JSON)."""
+
+    def reject(value: str) -> None:
+        raise AssertionError(f"non-finite JSON literal: {value}")
+
+    return json.loads(text, parse_constant=reject)
+
+
 class LoadUsageTests(unittest.TestCase):
     def test_missing_file_returns_empty_dict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -40,6 +49,38 @@ class LoadUsageTests(unittest.TestCase):
             path = write_usage(Path(tmp), "usage.json", [1, 2, 3])
             self.assertEqual(usage.load_usage(path), {})
 
+    def test_invalid_utf8_returns_empty_dict(self) -> None:
+        # Битые байты в артефакте: пропуск файла, а не UnicodeDecodeError.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usage.json"
+            path.write_bytes(b'{"model": "\xff"}')
+            self.assertEqual(usage.load_usage(path), {})
+
+    def test_deeply_nested_json_returns_empty_dict(self) -> None:
+        # Патологическая вложенность: файл пропускается, а не RecursionError.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usage.json"
+            path.write_text("[" * 200_000 + "]" * 200_000, encoding="utf-8")
+            self.assertEqual(usage.load_usage(path), {})
+
+    def test_parser_boundary_nesting_returns_empty_dict(self) -> None:
+        # Глубина, которую json-парсер ещё принимает, но рекурсивный
+        # json.dumps(indent=2) уже нет: guard обязан отклонить файл.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usage.json"
+            path.write_text(
+                '{"route": ' + "[" * 996 + "1" + "]" * 996 + ', "api_calls": 1}',
+                encoding="utf-8",
+            )
+            self.assertEqual(usage.load_usage(path), {})
+
+    def test_normal_nesting_is_preserved(self) -> None:
+        # Обычные вложенные route/model не теряются и не обрезаются guard'ом.
+        payload = {"route": [["minimax"]], "model": {"name": "m"}, "api_calls": 1}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_usage(Path(tmp), "usage.json", payload)
+            self.assertEqual(usage.load_usage(path), payload)
+
 
 class SafeFloatAndNumberTests(unittest.TestCase):
     def test_safe_float_variants(self) -> None:
@@ -55,6 +96,8 @@ class SafeFloatAndNumberTests(unittest.TestCase):
         self.assertIsNone(usage._safe_float(float("inf")))
         self.assertIsNone(usage._safe_float(float("-inf")))
         self.assertIsNone(usage._safe_float(["1"]))
+        # Число вне float-range: неизвестно, а не OverflowError.
+        self.assertIsNone(usage._safe_float(10**400))
 
     def test_number_compatibility_for_consumers(self) -> None:
         self.assertEqual(usage.number(None), 0.0)
@@ -77,6 +120,22 @@ class AggregateTests(unittest.TestCase):
         self.assertEqual(report["rows"], [])
         self.assertEqual(report["totals"]["estimated_cost_usd"], 0.0)
         self.assertEqual(report["totals"]["cost_unknown_count"], 0)
+
+    def test_oversized_integer_fields_are_unknown_not_crash(self) -> None:
+        # JSON-число больше float-range не должно ронять агрегацию.
+        huge = "1" + "0" * 400
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "usage-huge.json").write_text(
+                f'{{"api_calls": {huge}, "input_tokens": {huge}, '
+                f'"estimated_cost": {huge}}}',
+                encoding="utf-8",
+            )
+            report = self.aggregate(directory)
+        row = report["rows"][0]
+        self.assertEqual(row["api_calls"], 0)
+        self.assertEqual(row["input_tokens"], 0)
+        self.assertIsNone(row["estimated_cost_usd"])
 
     def test_missing_and_invalid_cost_are_none_not_zero(self) -> None:
         cases = [
@@ -196,6 +255,36 @@ class RenderTests(unittest.TestCase):
         self.assertIn("unknown", usage.format_cost(None))
         self.assertIn("0.0000", usage.format_cost(0.0))
 
+    def test_format_cost_non_finite_is_unknown(self) -> None:
+        # inf/NaN не должны печататься как правдоподобный итог.
+        for bad in (float("inf"), float("-inf"), float("nan")):
+            with self.subTest(bad=bad):
+                self.assertIn("unknown", usage.format_cost(bad))
+
+    def test_overflowing_cost_total_is_unknown(self) -> None:
+        # Сумма двух огромных стоимостей переполняется в inf: честнее unknown.
+        with tempfile.TemporaryDirectory() as tmp:
+            write_usage(Path(tmp), "usage-a.json", {"estimated_cost": 1e308})
+            write_usage(Path(tmp), "usage-b.json", {"estimated_cost": 1e308})
+            report = usage.aggregate(Path(tmp))
+            output = self.render(Path(tmp))
+            as_json = self.render(Path(tmp), "--json")
+        self.assertIsNone(report["totals"]["estimated_cost_usd"])
+        self.assertIn("unknown", output)
+        self.assertNotIn("inf", output)
+        self.assertIsNone(json.loads(as_json)["totals"]["estimated_cost_usd"])
+
+    def test_lone_surrogate_in_output_is_escaped(self) -> None:
+        # JSON с \ud800 в строке: печать не падает и не отдаёт сырой суррогат.
+        with tempfile.TemporaryDirectory() as tmp:
+            write_usage(Path(tmp), "usage.json",
+                        '{"route": "r\\ud800", "model": "m\\udfff"}')
+            output = self.render(Path(tmp))
+            as_json = self.render(Path(tmp), "--json")
+        self.assertIn("\\ud800", output)
+        self.assertIn("\\udfff", as_json)
+        self.assertNotIn("\ud800", output)
+
     def test_all_unknown_prints_unknown_not_zero(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             write_usage(Path(tmp), "usage.json", {"estimated_cost_usd": "garbage"})
@@ -237,6 +326,46 @@ class RenderTests(unittest.TestCase):
         costs = {Path(row["file"]).name: row["estimated_cost_usd"] for row in report["rows"]}
         self.assertEqual(costs["usage-a.json"], 0.5)
         self.assertIsNone(costs["usage-b.json"])
+
+    def test_json_output_at_parser_boundary_nesting_does_not_crash(self) -> None:
+        # Ревью B1: json.loads принимает глубину 996, а json.dumps(indent=2) в
+        # --json падал RecursionError. Теперь файл отсечён guard'ом.
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "usage-deep.json").write_text(
+                '{"route": ' + "[" * 996 + "1" + "]" * 996 + ', "api_calls": 1}',
+                encoding="utf-8",
+            )
+            output = self.render(directory, "--json")
+        report = strict_loads(output)
+        self.assertEqual(report["rows"], [])
+
+    def test_json_output_normalizes_non_finite_route_and_model(self) -> None:
+        # Ревью B1: NaN/Infinity в route/model печатались литералами NaN/
+        # Infinity — невалидный строгий JSON.
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "usage.json").write_text(
+                '{"route": NaN, "model": Infinity, "api_calls": 1}',
+                encoding="utf-8",
+            )
+            output = self.render(directory, "--json")
+        report = strict_loads(output)
+        row = report["rows"][0]
+        self.assertIsNone(row["route"])
+        self.assertIsNone(row["model"])
+        self.assertEqual(row["api_calls"], 1)
+        self.assertNotIn("NaN", output)
+        self.assertNotIn("Infinity", output)
+
+    def test_text_output_with_non_finite_route_does_not_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "usage.json").write_text(
+                '{"route": NaN, "api_calls": 2}', encoding="utf-8"
+            )
+            output = self.render(directory)
+        self.assertIn("TOTAL", output)
 
 
 if __name__ == "__main__":

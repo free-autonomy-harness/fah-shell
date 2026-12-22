@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -64,6 +65,11 @@ MAX_ERROR_CHARS = 300
 MAX_FILES = 50
 MAX_USAGE_ROWS = 20
 MAX_LESSONS = 2
+# Предел вложенности JSON-входа: парсер ещё может принять структуру глубже,
+# но рекурсивная пост-обработка (redact_obj/_finite_json/_strings/json.dumps)
+# на такой глубине падает RecursionError. Реальные meta/usage/draft/ответ
+# модели вложены на единицы уровней, 100 — с большим запасом.
+MAX_JSON_DEPTH = 100
 
 class ExtractError(RuntimeError):
     """Ошибка извлечения: урок не создан (fail-closed)."""
@@ -74,17 +80,105 @@ def _truncate(text: str, limit: int) -> str:
     return value if len(value) <= limit else value[:limit] + "…"
 
 
+def _safe_text(text: str) -> str:
+    """Текст, безопасный для печати/записи: lone surrogates → \\udXXX escape."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _has_lone_surrogate(value: Any) -> bool:
+    """True, если в любой строке структуры есть lone surrogate (U+D800..U+DFFF).
+
+    Такие строки легально приходят из JSON-escape (``\\ud800``) и проходят
+    схему, но ``structured_memory.content_key`` кодирует их в UTF-8 и падает
+    UnicodeEncodeError. Обход итеративный: проверка не должна рекурсировать.
+    """
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if any("\ud800" <= char <= "\udfff" for char in item):
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return False
+
+
+def _content_key(lesson: dict[str, Any]) -> str:
+    """content_key с UnicodeEncodeError → ExtractError (defense in depth).
+
+    Суррогаты отсекаются раньше (validate_lesson/_load_existing_draft), но
+    прямые вызовы batch/merge не должны выпускать трейсбек наружу.
+    """
+    try:
+        return structured_memory.content_key(lesson)
+    except UnicodeEncodeError as exc:
+        raise ExtractError(
+            "lesson contains characters that cannot be encoded as UTF-8"
+        ) from exc
+
+
+def _finite_json(value: Any) -> Any:
+    """Заменить non-finite float на None: facts.json обязан быть строгим JSON.
+
+    NaN/Infinity из враждебного meta.json (duration_s) иначе уезжают в
+    json.dumps как литералы NaN/Infinity, которые не парсит строгий JSON.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _finite_json(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite_json(item) for item in value]
+    return value
+
+
 # ----------------------------------------------------------------------- facts
+def _too_deep(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
+    """True, если структура вложена глубже limit.
+
+    Обход итеративный (явный стек): сама проверка не должна рекурсировать
+    на враждебной структуре. Парсер json может принять глубину, на которой
+    последующая рекурсивная обработка уже падает, поэтому вход ограничиваем
+    здесь, до redact_obj/_finite_json/валидации.
+    """
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if depth > limit:
+            return True
+        if isinstance(item, dict):
+            stack.extend((child, depth + 1) for child in item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend((child, depth + 1) for child in item)
+    return False
+
+
 def _read_json(path: Path) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        # ValueError покрывает JSONDecodeError и UnicodeDecodeError;
+        # RecursionError — патологически вложенный JSON артефакта. Любой из
+        # них обязан стать ExtractError, не трейсбеком.
         raise ExtractError(f"cannot read JSON {path}: {exc}") from exc
+    if _too_deep(value):
+        raise ExtractError(
+            f"JSON in {path} is nested deeper than {MAX_JSON_DEPTH}: refusing"
+        )
+    return value
+
+
+def _as_list(value: Any) -> list[Any]:
+    """Поле meta.json как список: неверный тип не должен ронять извлечение."""
+    return value if isinstance(value, list) else []
 
 
 def _verify_rows(meta: dict[str, Any]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for attempt in meta.get("attempts") or []:
+    for attempt in _as_list(meta.get("attempts")):
         if not isinstance(attempt, dict):
             continue
         checks = attempt.get("verify")
@@ -198,12 +292,15 @@ def build_facts(
     meta_path = artifact_dir / "meta.json"
     if not meta_path.exists():
         raise ExtractError(f"artifact has no meta.json: {artifact_dir}")
+    if run is not None and _too_deep(run):
+        # run приходит из GitHub API: тот же предел до рекурсивной редакции.
+        raise ExtractError(f"run metadata is nested deeper than {MAX_JSON_DEPTH}")
     meta = _read_json(meta_path)
     if not isinstance(meta, dict):
         raise ExtractError(f"meta.json must be an object: {meta_path}")
 
     attempts: list[dict[str, Any]] = []
-    for attempt in meta.get("attempts") or []:
+    for attempt in _as_list(meta.get("attempts")):
         if not isinstance(attempt, dict):
             continue
         attempts.append(
@@ -220,7 +317,7 @@ def build_facts(
             }
         )
 
-    files = [str(name) for name in (meta.get("files") or [])][:MAX_FILES]
+    files = [str(name) for name in _as_list(meta.get("files"))][:MAX_FILES]
     subagents = meta.get("subagents")
     if not isinstance(subagents, dict):
         subagents = {}
@@ -255,7 +352,8 @@ def build_facts(
     # error-поля, но поля вроде files/target/route/model/provider/run_name
     # приходят из meta.json/run как есть — секрет в любом из них не должен
     # попасть в facts.json (и дальше в prompt модели).
-    return redact_obj(facts)
+    # _finite_json убирает NaN/Infinity: facts.json остаётся строгим JSON.
+    return _finite_json(redact_obj(facts))
 
 
 # ----------------------------------------------------------------------- prompt
@@ -340,14 +438,20 @@ def post_json(
     )
     try:
         with HTTP_OPENER.open(req, timeout=timeout) as resp:
-            data = json.loads(resp.read(4_000_000))
+            raw = resp.read(4_000_000)
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:300]
         raise ExtractError(f"NVIDIA API {exc.code}: {detail}") from exc
     except urllib.error.URLError as exc:
         raise ExtractError(f"NVIDIA API unavailable: {exc.reason}") from exc
-    except json.JSONDecodeError as exc:
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        # ValueError покрывает JSONDecodeError и UnicodeDecodeError;
+        # RecursionError — патологически вложенный ответ API.
         raise ExtractError(f"NVIDIA API returned invalid JSON: {exc}") from exc
+    if _too_deep(data):
+        raise ExtractError(f"NVIDIA API returned JSON nested deeper than {MAX_JSON_DEPTH}")
     if not isinstance(data, dict):
         raise ExtractError("NVIDIA API returned a non-object payload")
     return data
@@ -412,8 +516,13 @@ def parse_lessons(raw: str) -> list[dict[str, Any]]:
         raise ExtractError("model response is empty")
     try:
         data = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
+        # ValueError покрывает и JSONDecodeError, и лимит длины int из
+        # json (гигантское число в ответе модели); RecursionError — глубокая
+        # вложенность. Fail-closed, не трейсбек.
         raise ExtractError(f"model response is not valid JSON: {exc}") from exc
+    if _too_deep(data):
+        raise ExtractError(f"model response is nested deeper than {MAX_JSON_DEPTH}")
     if isinstance(data, dict):
         lessons = data.get("lessons")
     elif isinstance(data, list):
@@ -474,6 +583,10 @@ def validate_lesson(
         lesson = structured_memory.validate_lesson(candidate, strict=True)
     except ValueError as exc:
         return None, str(exc)
+    if _has_lone_surrogate(lesson):
+        # Схема суррогаты не запрещает, но content_key (UTF-8 encode) на них
+        # падает: отклоняем до дедупа, урок уходит в карантин.
+        return None, "lesson contains lone surrogate characters (invalid UTF-8)"
     try:
         # T123: структурный провенанс обязателен на publish-пути; в схеме он
         # опционален, чтобы retrieval живого снапшота не ломался.
@@ -552,7 +665,9 @@ def quarantine_lesson(raw: dict[str, Any], error: str, directory: Path) -> str:
         "quarantined_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     target.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        errors="backslashreplace",
     )
     return str(target)
 
@@ -561,7 +676,9 @@ def write_json_atomic(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        errors="backslashreplace",
     )
     os.replace(tmp, path)
 
@@ -710,10 +827,15 @@ def _load_existing_draft(path: Path) -> list[dict[str, Any]]:
         return []
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ExtractError(
             f"existing draft {path} is unreadable ({exc}); use --force to overwrite"
         ) from exc
+    if _too_deep(raw):
+        raise ExtractError(
+            f"existing draft {path} is nested deeper than {MAX_JSON_DEPTH}; "
+            "use --force to overwrite"
+        )
     if isinstance(raw, dict):
         raw = raw.get("lessons")
     if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
@@ -721,6 +843,14 @@ def _load_existing_draft(path: Path) -> list[dict[str, Any]]:
             f"existing draft {path} must contain a lessons list; "
             "use --force to overwrite"
         )
+    for item in raw:
+        if _has_lone_surrogate(item):
+            # content_key существующего урока упал бы UnicodeEncodeError;
+            # курированный draft не переписываем молча — fail-closed.
+            raise ExtractError(
+                f"existing draft {path} contains lone surrogate characters; "
+                "use --force to overwrite"
+            )
     return raw
 
 
@@ -749,7 +879,7 @@ def _select_batch_lessons(
     duplicates = 0
     for lid in order:
         group = groups[lid]
-        if len({structured_memory.content_key(item) for item in group}) > 1:
+        if len({_content_key(item) for item in group}) > 1:
             conflicts.append(lid)
             continue
         chosen[lid] = group[-1]
@@ -780,16 +910,16 @@ def _merge_draft_by_id(
     # под разными id, и освобождение ключа одним из них не должно терять других.
     taken: dict[str, set[str]] = {}
     for lid, item in existing_by_id.items():
-        taken.setdefault(structured_memory.content_key(item), set()).add(lid)
+        taken.setdefault(_content_key(item), set()).add(lid)
 
     accepted: dict[str, dict[str, Any]] = {}
     duplicates = 0
     for lid in update_ids:
-        key = structured_memory.content_key(chosen[lid])
+        key = _content_key(chosen[lid])
         if taken.get(key, set()) - {lid}:
             duplicates += 1
             continue
-        old_key = structured_memory.content_key(existing_by_id[lid])
+        old_key = _content_key(existing_by_id[lid])
         old_owners = taken.get(old_key)
         if old_owners is not None:
             old_owners.discard(lid)
@@ -798,7 +928,7 @@ def _merge_draft_by_id(
         taken.setdefault(key, set()).add(lid)
         accepted[lid] = chosen[lid]
     for lid in add_ids:
-        key = structured_memory.content_key(chosen[lid])
+        key = _content_key(chosen[lid])
         if taken.get(key):
             duplicates += 1
             continue
@@ -982,9 +1112,9 @@ def main(argv: list[str] | None = None) -> int:
                 force=args.force,
             )
     except ExtractError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(_safe_text(f"error: {exc}"), file=sys.stderr)
         return 1
-    print(json.dumps(report, indent=2, ensure_ascii=False))
+    print(_safe_text(json.dumps(report, indent=2, ensure_ascii=False)))
     return 0
 
 

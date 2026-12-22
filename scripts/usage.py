@@ -9,13 +9,54 @@ import sys
 from pathlib import Path
 from typing import Any
 
+# Предел вложенности JSON-входа: парсер json принимает структуры глубже,
+# чем выдерживает рекурсивная обработка (str()/json.dumps с indent). Реальные
+# usage-файлы вложены на единицы уровней, 100 — с большим запасом.
+MAX_JSON_DEPTH = 100
+
+
+def _too_deep(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
+    """True, если структура вложена глубже limit (итеративно, без рекурсии)."""
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if depth > limit:
+            return True
+        if isinstance(item, dict):
+            stack.extend((child, depth + 1) for child in item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend((child, depth + 1) for child in item)
+    return False
+
+
+def _finite_json(value: Any) -> Any:
+    """Заменить non-finite float на None: --json обязан быть строгим JSON.
+
+    NaN/Infinity из враждебного usage-файла (route/model) иначе уезжают в
+    json.dumps литералами, которые не парсит строгий JSON.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _finite_json(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite_json(item) for item in value]
+    return value
+
 
 def load_usage(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
+        # ValueError покрывает json.JSONDecodeError и UnicodeDecodeError;
+        # RecursionError — патологически вложенный JSON: файл пропускается,
+        # отчёт не падает.
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict) or _too_deep(data):
+        # Глубина, которую парсер ещё принял, но последующая рекурсивная
+        # обработка (json.dumps в --json) уже нет: файл пропускается.
+        return {}
+    return data
 
 
 def _safe_float(value: Any) -> float | None:
@@ -26,7 +67,12 @@ def _safe_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        result = float(value)
+        try:
+            result = float(value)
+        except OverflowError:
+            # JSON-число вида 10**400 не приводится к float: это «неизвестно»,
+            # а не повод уронить агрегацию.
+            return None
     elif isinstance(value, str):
         try:
             result = float(value.strip())
@@ -81,8 +127,10 @@ def aggregate(directory: Path) -> dict[str, Any]:
         cost = _cost(data)
         row = {
             "file": str(path),
-            "route": data.get("route") or data.get("model") or path.stem,
-            "model": data.get("model"),
+            "route": _finite_json(
+                data.get("route") or data.get("model") or path.stem
+            ),
+            "model": _finite_json(data.get("model")),
             "api_calls": _int_field(data, "api_calls"),
             "input_tokens": _int_field(data, "input_tokens", "prompt_tokens"),
             "output_tokens": _int_field(data, "output_tokens", "completion_tokens"),
@@ -97,12 +145,23 @@ def aggregate(directory: Path) -> dict[str, Any]:
             totals["cost_unknown_count"] += 1
         else:
             totals["estimated_cost_usd"] += cost
+    if not math.isfinite(totals["estimated_cost_usd"]):
+        # Переполнение суммы (несколько огромных стоимостей): честнее
+        # «неизвестно», чем inf в отчёте и Infinity в --json.
+        totals["estimated_cost_usd"] = None
     return {"rows": rows, "totals": totals}
 
 
 def format_cost(value: float | None) -> str:
-    """Колонка стоимости: unknown вместо ложного нуля для None."""
-    return f"{value:10.4f}" if value is not None else f"{'unknown':>10}"
+    """Колонка стоимости: unknown вместо ложного нуля для None/inf/NaN."""
+    if value is None or not math.isfinite(value):
+        return f"{'unknown':>10}"
+    return f"{value:10.4f}"
+
+
+def _safe_text(text: str) -> str:
+    """Текст, безопасный для печати: lone surrogates → \\udXXX escape."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -115,23 +174,32 @@ def main(argv: list[str] | None = None) -> int:
     rows = report["rows"]
     totals = report["totals"]
     if args.json:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        try:
+            # allow_nan=False: любой пропущенный non-finite лучше поймать здесь
+            # чистым rc=1, чем напечатать невалидный для строгого парсера JSON.
+            payload = json.dumps(
+                report, indent=2, ensure_ascii=False, allow_nan=False
+            )
+        except (ValueError, RecursionError) as exc:
+            print(f"error: cannot serialize usage report: {exc}", file=sys.stderr)
+            return 1
+        print(_safe_text(payload))
         return 0
     print(f"{'route':28} {'model':40} {'calls':>6} {'in':>10} {'out':>10} {'usd':>10}")
     for row in rows:
-        print(
+        print(_safe_text(
             f"{str(row['route'])[:28]:28} {str(row['model'])[:40]:40} "
             f"{row['api_calls']:6d} {row['input_tokens']:10d} {row['output_tokens']:10d} "
             f"{format_cost(row['estimated_cost_usd'])}"
-        )
+        ))
     total_cost: float | None = totals["estimated_cost_usd"]
     if rows and totals["cost_unknown_count"] == len(rows):
         total_cost = None
-    print(
+    print(_safe_text(
         f"{'TOTAL':28} {'':40} {totals['api_calls']:6d} "
         f"{totals['input_tokens']:10d} {totals['output_tokens']:10d} "
         f"{format_cost(total_cost)}"
-    )
+    ))
     if totals["cost_unknown_count"]:
         print(
             f"({totals['cost_unknown_count']} artifact(s) with unknown cost "
