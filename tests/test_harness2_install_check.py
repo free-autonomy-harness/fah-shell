@@ -106,6 +106,68 @@ class Harness2InstallCheckTests(unittest.TestCase):
                 self.assertIn("Setup incomplete: 1 issue(s). See docs/BENCHMARKS.md.", out)
                 check.assert_not_called()
 
+    def test_broken_manifest_exceptions_return_1_without_traceback(self) -> None:
+        # Битый манифест upstream может бросить любой тип: preflight обязан
+        # напечатать FAIL и вернуть 1, а не трейсбек.
+        for exc_cls in (KeyError, TypeError, AttributeError, OverflowError):
+            with self.subTest(exc_cls=exc_cls.__name__):
+                make_adapter = mock.MagicMock(side_effect=exc_cls("manifest"))
+                check = mock.MagicMock()
+
+                rc, out, err = self._run_main(
+                    _fake_harness2_modules(make_adapter, check)
+                )
+
+                self.assertEqual(rc, 1)
+                self.assertEqual(err, "")
+                self.assertNotIn("Traceback", out)
+                self.assertIn("FAIL:", out)
+                self.assertIn("Setup incomplete: 1 issue(s).", out)
+                check.assert_not_called()
+
+    def test_non_list_preflight_result_is_failure_not_success(self) -> None:
+        for result in (None, "boom", {"k": "v"}):
+            with self.subTest(result=result):
+                adapter = _make_fake_adapter()
+                make_adapter = mock.MagicMock(return_value=adapter)
+                check = mock.MagicMock(return_value=result)
+
+                rc, out, err = self._run_main(
+                    _fake_harness2_modules(make_adapter, check)
+                )
+
+                self.assertEqual(rc, 1)
+                self.assertEqual(err, "")
+                self.assertNotIn("Traceback", out)
+                self.assertIn("FAIL:", out)
+                self.assertIn("expected list", out)
+
+    def test_tasks_failure_returns_1_without_traceback(self) -> None:
+        adapter = _make_fake_adapter()
+        adapter.tasks = mock.MagicMock(side_effect=RuntimeError("tasks broken"))
+        make_adapter = mock.MagicMock(return_value=adapter)
+        check = mock.MagicMock(return_value=[])
+
+        rc, out, err = self._run_main(_fake_harness2_modules(make_adapter, check))
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(err, "")
+        self.assertNotIn("Traceback", out)
+        self.assertIn("FAIL: tasks broken", out)
+
+    def test_lone_surrogate_in_error_is_escaped(self) -> None:
+        # Ошибка upstream с lone surrogate не должна ронять печать.
+        adapter = _make_fake_adapter()
+        make_adapter = mock.MagicMock(return_value=adapter)
+        check = mock.MagicMock(return_value=["\ud800"])
+
+        rc, out, err = self._run_main(_fake_harness2_modules(make_adapter, check))
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(err, "")
+        self.assertIn("\\ud800", out)
+        self.assertNotIn("\ud800", out)
+
     def test_adapter_none_returns_1_and_skips_check(self) -> None:
         make_adapter = mock.MagicMock(return_value=None)
         check = mock.MagicMock(return_value=[])
