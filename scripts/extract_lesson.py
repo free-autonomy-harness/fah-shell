@@ -540,6 +540,20 @@ def parse_lessons(raw: str) -> list[dict[str, Any]]:
 
 
 # ------------------------------------------------------------------ validation
+def _coerce_int(value: str) -> int | None:
+    """int() от внешней строки без исключений наружу.
+
+    int() ограничен лимитом цифр (по умолчанию 4300) и бросает ValueError на
+    более длинной numeric-строке; isdigit() не гарантирует приводимость
+    (например, "²"). None → значение остаётся строкой и отклоняется схемой
+    (fail-closed), а не трейсбеком.
+    """
+    try:
+        return int(value.strip())
+    except (ValueError, OverflowError):
+        return None
+
+
 def _coerce_ints(raw: dict[str, Any]) -> dict[str, Any]:
     """Привести числовые строки к int (source_issue/ttl_days/outcomes).
 
@@ -550,14 +564,18 @@ def _coerce_ints(raw: dict[str, Any]) -> dict[str, Any]:
     for field in ("source_issue", "ttl_days"):
         value = lesson.get(field)
         if isinstance(value, str) and value.strip().lstrip("-").isdigit():
-            lesson[field] = int(value.strip())
+            number = _coerce_int(value)
+            if number is not None:
+                lesson[field] = number
     outcomes = lesson.get("outcomes")
     if isinstance(outcomes, dict):
         fixed = dict(outcomes)
         for field in ("successes", "failures"):
             value = fixed.get(field)
             if isinstance(value, str) and value.strip().isdigit():
-                fixed[field] = int(value.strip())
+                number = _coerce_int(value)
+                if number is not None:
+                    fixed[field] = number
         lesson["outcomes"] = fixed
     provenance = lesson.get("provenance")
     if isinstance(provenance, dict):
@@ -565,7 +583,9 @@ def _coerce_ints(raw: dict[str, Any]) -> dict[str, Any]:
         for field in ("issue", "pr"):
             value = fixed_prov.get(field)
             if isinstance(value, str) and value.strip().isdigit():
-                fixed_prov[field] = int(value.strip())
+                number = _coerce_int(value)
+                if number is not None:
+                    fixed_prov[field] = number
         lesson["provenance"] = fixed_prov
     return lesson
 
@@ -607,15 +627,22 @@ def validate_lesson(
             return None, f"source_run must reference run {run_id}"
     if issue is not None and lesson.get("source_issue") is not None:
         try:
-            if int(lesson["source_issue"]) != int(issue):
-                return None, f"source_issue must be {issue}"
-        except (TypeError, ValueError):
+            same_issue = int(lesson["source_issue"]) == int(issue)
+        except (TypeError, ValueError, OverflowError):
+            # int() от строки ограничен лимитом цифр, int(inf) бросает
+            # OverflowError: это schema-ошибка, а не трейсбек.
             return None, "source_issue must be an int"
+        if not same_issue:
+            return None, f"source_issue must be {issue}"
     provenance = lesson.get("provenance") or {}
     if issue is not None and provenance.get("issue") is not None:
         # Схема сверяет provenance.issue с source_issue, но source_issue мог
         # отсутствовать: провенанс всё равно обязан указывать на issue прогона.
-        if int(provenance["issue"]) != int(issue):
+        try:
+            same_provenance = int(provenance["issue"]) == int(issue)
+        except (TypeError, ValueError, OverflowError):
+            return None, "provenance.issue must be an int"
+        if not same_provenance:
             return None, f"provenance.issue must be {issue}"
     if target and str(lesson.get("target") or "") != str(target):
         # Урок обязан относиться к тому же target, что и прогон: иначе модель
