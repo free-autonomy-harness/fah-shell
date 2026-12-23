@@ -1632,6 +1632,32 @@ class SnapshotGcTest(MemoryHarness):
             report["gc"]["kept_by_reason"]["last_lesson_floor"], ["old-id"]
         )
 
+    def test_floor_no_cli_flag_overrides_env(self) -> None:
+        # --no-last-lesson-floor приоритетнее env HARNESS_LAST_LESSON_FLOOR=1.
+        self.write_snapshot([days_ago(400, id="old-id")])
+        self.draft.write_text(json.dumps({"lessons": []}), encoding="utf-8")
+        stdout = io.StringIO()
+        with mock.patch.dict(os.environ, {"HARNESS_LAST_LESSON_FLOOR": "1"}):
+            with contextlib.redirect_stdout(stdout):
+                self.assertEqual(
+                    main(
+                        [
+                            "publish",
+                            "--no-last-lesson-floor",
+                            "--draft",
+                            str(self.draft),
+                            "--snapshot",
+                            str(self.snapshot),
+                            "--quarantine",
+                            str(self.quarantine),
+                        ]
+                    ),
+                    0,
+                )
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["gc"]["removed"], ["old-id"])
+        self.assertEqual(report["gc"]["kept_by_reason"]["last_lesson_floor"], [])
+
     def test_floor_cli_default_off(self) -> None:
         # CLI-дефолт floor-флага выключен: без env и без флага урок удаляется.
         self.write_snapshot([days_ago(400, id="old-id")])

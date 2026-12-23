@@ -366,8 +366,9 @@ def record_reason(keep_reason: dict[int, str], index: int, reason: str) -> None:
     """Записать причину индекса, сохранив более приоритетную (GC_PRIORITY).
 
     Одна запись может попасть под несколько правил в разных раундах fixpoint'а
-    (например superseded_by_removed, затем retention): в отчёт идёт одна
-    причина по приоритету, а не последняя записанная.
+    (например superseded_by_removed → last_lesson_floor, или слияние копий
+    одного id): в отчёт идёт одна причина по приоритету, а не последняя
+    записанная.
     """
     current = keep_reason.get(index)
     if current is None or GC_PRIORITY[reason] < GC_PRIORITY[current]:
@@ -1230,11 +1231,12 @@ def main(argv: list[str] | None = None) -> int:
     p_pub.add_argument("--report", type=Path, default=None)
     p_pub.add_argument(
         "--last-lesson-floor",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=os.environ.get("HARNESS_LAST_LESSON_FLOOR", "").strip() == "1",
         help=(
             "не удалять последний remaining valid урок (env "
-            "HARNESS_LAST_LESSON_FLOOR=1; по умолчанию выключено)"
+            "HARNESS_LAST_LESSON_FLOOR=1; --no-last-lesson-floor выключает "
+            "floor даже при env=1; по умолчанию выключено)"
         ),
     )
 

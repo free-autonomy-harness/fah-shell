@@ -405,7 +405,8 @@ python3 scripts/publish_lessons.py facts --run-id 12345 --work-repo owner/repo \
   сам удаляется, не уносит замещаемого). Если в снапшоте нет ни одного
   схемно-валидного урока, GC пропускается целиком (`no_valid_lessons`), а не
   «удаляет всё». Floor «последний урок» (`--last-lesson-floor` / env
-  `HARNESS_LAST_LESSON_FLOOR=1`) по умолчанию **выключен**: включать ли его
+  `HARNESS_LAST_LESSON_FLOOR=1`, выключается `--no-last-lesson-floor` даже
+  при env=1) по умолчанию **выключен**: включать ли его
   всегда — решает владелец. При включении GC не оставляет снапшот без
   единого valid урока: последний удалённый valid-урок возвращается с причиной
   `last_lesson_floor`. Это гарантия снапшота, а не выдачи retrieval:
