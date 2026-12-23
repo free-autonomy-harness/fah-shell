@@ -2066,10 +2066,14 @@ class EnvAssignmentRedactionTest(unittest.TestCase):
     """Fuzz-находка: _ENV_ASSIGNMENT не должен квадратично бэктрекаться."""
 
     # Дооптимизационный вид регекса - эталон семантики редактирования.
+    # Класс значения записан как `[^]...]`: литеральный `]` стоит первым после
+    # `^` (так его читает и Python re), поэтому единственный escape в нём -
+    # кавычка, а закрывающая скобка класса - последний символ. Набор исключений
+    # тот же, что в исходной записи `[^\s,;&}\])\"']`.
     LEGACY = re.compile(
         r"([A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PRIVATE_KEY)[A-Za-z0-9_.-]*"
         r"\s*[=:]\s*)"
-        r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;&}\])\"']+)",
+        r"(\"[^\"\n]*\"|'[^'\n]*'|[^]\s,;&})\"']+)",
         re.IGNORECASE,
     )
 
@@ -2102,6 +2106,14 @@ class EnvAssignmentRedactionTest(unittest.TestCase):
             "KEY= \n next",
             "TOKEN=\"\"",
             "SECRET=''x",
+            # Скобки/кавычки: класс значения не должен «закрываться» раньше
+            # времени ни в эталоне, ни в оптимизированном регексе.
+            "KEY=[abc]}",
+            "KEY='['",
+            'KEY=")"',
+            "TOKEN=}x)",
+            "KEY=]foo",
+            "KEY=\"(\" tail",
         ]
         rng = random.Random(20261222)
         alphabet = "ABKEYTOKENSRCPWD_-=: '\",;&}])x9\n"
@@ -2112,6 +2124,38 @@ class EnvAssignmentRedactionTest(unittest.TestCase):
                 )
             )
         return samples
+
+    def test_legacy_reference_is_wellformed(self) -> None:
+        # Ревью #997 утверждало, что LEGACY не компилируется (re.error на
+        # несбалансированной скобке). Это не воспроизводится, но инвариант
+        # эталона стоит пинить явно: он обязан компилироваться и иметь ровно
+        # две группы (ключ с разделителем + значение).
+        self.assertEqual(self.LEGACY.groups, 2)
+        self.assertTrue(self.LEGACY.flags & re.IGNORECASE)
+
+    def test_legacy_reference_pins_editing_semantics(self) -> None:
+        # Голден-кейсы фиксируют сам эталон, а не только его совпадение с
+        # новым регексом: «подогнать» LEGACY под реализацию нельзя незаметно.
+        cases = {
+            "NVIDIA_API_KEY=nvapi-123": "NVIDIA_API_KEY=***",
+            "pre MY TOKEN = 'quoted value' post": "pre MY TOKEN = *** post",
+            'KEY="unterminated': 'KEY="unterminated',
+            "KEY=a=b=c": "KEY=***",
+            "no marker=1": "no marker=1",
+            "A=KEY=x": "A=KEY=***",
+            "KEY=val;}": "KEY=***;}",
+            "KEY=[abc]}": "KEY=***]}",
+            "KEY='['": "KEY=***",
+            'KEY=")"': "KEY=***",
+            "TOKEN=}x)": "TOKEN=}x)",
+            "KEY=]foo": "KEY=]foo",
+        }
+        for sample, expected in cases.items():
+            self.assertEqual(
+                self.LEGACY.sub(lambda m: m.group(1) + "***", sample),
+                expected,
+                repr(sample),
+            )
 
     def test_linear_regex_matches_legacy_on_corpus(self) -> None:
         for sample in self.corpus():
