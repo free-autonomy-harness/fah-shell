@@ -14,7 +14,8 @@ Python/bash-оболочка рекурсии и анализа вокруг Fre
   baseline-проверки;
 - `scripts/ab_benchmark.py` + `benchmarks/ab_subset.json` — benchmark-контур
   для A/B (#195, slices 1–2: фиксированное подмножество, пины model/seed/base SHA,
-  per-task quality-отчёт и исполнение плана через `harness2_lab.sh run`);
+  per-task quality-отчёт, исполнение плана через `harness2_lab.sh run` и
+  честный `memory_injection`/`effect_comparable` в сравнении);
 - `scripts/probe_budget.py` — подсчёт экспериментальных probe-прогонов и их
   стоимости;
 - `scripts/structured_memory.py` — схема и retrieval опубликованных уроков
@@ -256,6 +257,20 @@ retry rate, verify success, реальный merge rate, размер патча
 (`known_cost_usd_total`/`cost_usd_unknown`); `retry_count > attempts`
 отвергается как несогласованные данные.
 
+Честность A/B. `comparison.comparable` по-прежнему значит только «пины
+совпали и у каждой задачи есть обе ноги»; возможность измерить эффект
+памяти он не подразумевает. Runner объявляет capability
+`memory_injection: bool | None` (инжектятся ли retrieved-уроки в solver), и
+отчёт несёт `comparison.memory_injection`, `comparison.effect_comparable`
+(= `comparable` и `memory_injection is True`) и `comparison.effect_reason`
+при `false`/`null`. `JobBenchLabRunner` объявляет `false`: lab только
+валидирует и пробрасывает `HARNESS2_MEMORY_MODE`, upstream solver уроков не
+получает. Fixture-runner по умолчанию `null` (unknown): записанные
+результаты инъекцию не доказывают; вызывающий может объявить `true`/`false`
+явно. Поэтому per-leg quality-метрики валидны всегда, а дельту
+baseline/retrieved нельзя атрибутировать памяти, пока `effect_comparable`
+не станет `true` после реальной инъекции.
+
 #### Исполнение lab (slice 2): режимы, парсинг, таймауты
 
 `JobBenchLabRunner.run_task(task, mode, subset)` находит в плане полного
@@ -278,9 +293,10 @@ retrieved = `enabled=true`). Lab значение строго валидиру�
 план публикует манифест режимов (`memory_modes`). Честное ограничение:
 pinned upstream harness2 уроков в solver через этот env не инжектит —
 инъекция памяти остаётся ответственностью вызывающего harness/upstream,
-а lab только фиксирует и пробрасывает режим. До появления такой инъекции
+а lab только фиксирует и пробрасывает режим. Поэтому `JobBenchLabRunner`
+объявляет `memory_injection=false`, а отчёт — `effect_comparable=false`:
 `baseline` и `retrieved` прогоны lab сами по себе не являются научным
-A/B-доказательством эффекта памяти.
+A/B-доказательством эффекта памяти (per-leg метрики при этом валидны).
 
 Ограничение выбора задач. Lab выбирает задачи только доменом и числом
 (`--only-domains`/`--max-tasks`), task_id-селектора у него нет. Runner
@@ -324,9 +340,15 @@ Per-task `base_sha` override сохранён: если задача задаё�
 канонизируется к lower-case везде (loader, нормализация, сверка).
 Глобальный пин в манифесте при этом остаётся пином по умолчанию.
 
-Осталось за slice 2 (#195): инъекция памяти в upstream/harness для
-настоящего A/B на lab-солвере и (при готовой инфраструктуре) замена
+Осталось за #195: инъекция памяти в upstream/harness для настоящего A/B на
+lab-солвере (после неё `effect_comparable` станет `true`), один реальный
+baseline/retrieved прогон владельцем и (при готовой инфраструктуре) замена
 fallback-подмножества на фиксированное подмножество SWE-bench Lite.
+Исполняемый dispatch-путь живого прогона — `fah-shell / harness2-lab`,
+mode `bench` + confirm `bench-ab`: он гоняет
+`ab_benchmark.py run-lab --strict` на `benchmarks/ab_subset.json`,
+грузит artifact `ab-benchmark-report` (JSON+Markdown) и держит
+`NVIDIA_API_KEY` только в model-step (`ref` только `main`).
 
 ### Бюджет probe-прогонов
 

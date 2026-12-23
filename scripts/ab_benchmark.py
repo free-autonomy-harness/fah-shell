@@ -29,7 +29,15 @@
   (merged/merge_sha/valid_pr/reverted), wall-time и логи (log_ref);
 - отчёт `fah-shell-ab-benchmark-report/v1` с quality-метриками
   (pass rate, retry rate, verify success, реальный merge, размер патча,
-  regression/improvement по парам задач), а не только wall time.
+  regression/improvement по парам задач), а не только wall time;
+- честность A/B: runner объявляет capability `memory_injection: bool | None`
+  (инжектит ли он уроки в solver). Отчёт несёт
+  `comparison.memory_injection`, `comparison.effect_comparable`
+  (= `comparable` и инъекция подтверждена) и `comparison.effect_reason`:
+  `comparable` по пинам/парам не подменяется, а дельта baseline/retrieved
+  не атрибутируется памяти без подтверждённой инъекции. `JobBenchLabRunner`
+  объявляет `False` (lab только пробрасывает маркер режима), fixture-runner
+  по умолчанию `None` (unknown: записанные результаты инъекцию не доказывают).
 
 Совместимость с `scripts/ab_report.py` — по полям: строки отчёта содержат
 все поля строки ab_report (`run/pair/mode/status/model/attempts/
@@ -130,6 +138,19 @@ def _field_bool(value: Any, field: str) -> bool | None:
     if parsed is None:
         raise BenchmarkError(f"{field}: ожидается bool/1/0, получено {value!r}")
     return parsed
+
+
+def _capability(value: Any, field: str = "memory_injection") -> bool | None:
+    """Runner-capability: строго bool или None (unknown), без приведения 1/0.
+
+    «Умеет инжектить» — факт о runner-е, а не числовой флаг: строка/число
+    здесь означали бы догадку, поэтому принимаются только явные true/false/null.
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    raise BenchmarkError(
+        f"{field}: ожидается bool или null (неизвестно), получено {value!r}"
+    )
 
 
 def _field_int(value: Any, field: str, *, minimum: int = 0) -> int | None:
@@ -657,7 +678,15 @@ def normalize_results(
 
 # --------------------------------------------------------------------------- runners
 class TaskRunner(Protocol):
-    """Интерфейс исполнения одной задачи в одном режиме (slice 1 — офлайн)."""
+    """Интерфейс исполнения одной задачи в одном режиме (slice 1 — офлайн).
+
+    ``memory_injection`` — capability runner-а: True, только если retrieved-нога
+    реально получает уроки памяти в solver; False, если режимы различаются лишь
+    маркером; None, если runner не может это подтвердить. Capability не влияет
+    на ``comparable`` (пины/полнота пар), но гейтит ``effect_comparable``.
+    """
+
+    memory_injection: bool | None
 
     def run_task(self, task: BenchmarkTask, mode: str, subset: BenchmarkSubset) -> dict[str, Any]:
         """Выполнить задачу и вернуть сырой per-task результат (см. normalize_*)."""
@@ -670,9 +699,20 @@ class FixtureRunner:
     Это fallback bench slice 1: сеть и модель не нужны, результат полностью
     определяется файлом фикстур. Отсутствующая пара (задача, режим) —
     ошибка входа, а не выдуманный fail.
+
+    ``memory_injection`` по умолчанию None (unknown): фикстуры — запись чужих
+    результатов, по ним нельзя доказать, получал ли retrieved-solver уроки.
+    Вызывающий может объявить True/False явно, если это известно про источник
+    записей; строка/число отвергаются (см. ``_capability``).
     """
 
-    def __init__(self, results: Iterable[dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        results: Iterable[dict[str, Any]],
+        *,
+        memory_injection: bool | None = None,
+    ) -> None:
+        self.memory_injection = _capability(memory_injection)
         self._by_key: dict[tuple[str, str], dict[str, Any]] = {}
         for index, raw in enumerate(results):
             checked = _validate_raw_result(raw, f"fixtures.results[{index}]")
@@ -682,8 +722,10 @@ class FixtureRunner:
             self._by_key[key] = checked
 
     @classmethod
-    def from_path(cls, path: Path) -> "FixtureRunner":
-        return cls(load_fixture_results(path))
+    def from_path(
+        cls, path: Path, *, memory_injection: bool | None = None
+    ) -> "FixtureRunner":
+        return cls(load_fixture_results(path), memory_injection=memory_injection)
 
     def run_task(self, task: BenchmarkTask, mode: str, subset: BenchmarkSubset) -> dict[str, Any]:
         try:
@@ -857,7 +899,15 @@ class JobBenchLabRunner:
     lab — данные прогона), а без отчёта — `BenchmarkError` (fail-closed).
     Расхождения пинов из lab-манифеста (model/seed) сохраняются в
     результате и ловятся отчётом (`pinning_ok`), как в slice 1.
+
+    Capability памяти: ``memory_injection = False``. Lab валидирует и
+    пробрасывает `HARNESS2_MEMORY_MODE`, но pinned upstream solver уроков
+    через него не получает (см. README) — поэтому baseline/retrieved
+    различаются только маркером, и отчёт не должен выдавать их дельту за
+    эффект памяти (`effect_comparable=false`).
     """
+
+    memory_injection: bool | None = False
 
     def __init__(
         self,
@@ -1338,13 +1388,21 @@ def build_benchmark_report(
     subset: BenchmarkSubset,
     raw_results: Iterable[dict[str, Any]],
     tasks: Iterable[BenchmarkTask] | None = None,
+    *,
+    memory_injection: bool | None = None,
 ) -> dict[str, Any]:
     """Собрать benchmark-отчёт из сырых per-task результатов.
 
     Порядок строк детерминирован (задача в порядке subset × baseline,
     retrieved), дубли и задачи вне выборки — ошибки входа. Сравнение
     baseline/retrieved считается по парам одной задачи на пинах манифеста.
+
+    ``memory_injection`` — capability runner-а (bool|None). Она не меняет
+    ``comparable`` (это только пины и полнота пар): ``effect_comparable``
+    истинно лишь при ``comparable`` И подтверждённой инъекции, иначе
+    ``effect_reason`` объясняет, почему дельту нельзя приписать памяти.
     """
+    memory_injection = _capability(memory_injection)
     selected = list(tasks) if tasks is not None else list(subset.tasks)
     rows = normalize_results(subset, raw_results, selected)
     manifest = subset.manifest()
@@ -1416,6 +1474,25 @@ def build_benchmark_report(
         delta = round(retrieved_rate - baseline_rate, 4)
     complete_pairs = not missing
     pinning_ok = not pin_violations
+    comparable = pinning_ok and complete_pairs
+    effect_comparable = comparable and memory_injection is True
+    effect_reason: str | None
+    if memory_injection is None:
+        effect_reason = (
+            "memory_injection_unknown: runner does not confirm memory injection "
+            "into the solver"
+        )
+    elif memory_injection is False:
+        effect_reason = (
+            "memory_injection_false: baseline/retrieved differ only by the "
+            "memory-mode marker; lessons are not injected into the solver"
+        )
+    elif not comparable:
+        effect_reason = (
+            "not_comparable: pinning or task pairs incomplete (see baseline_check)"
+        )
+    else:
+        effect_reason = None
     comparison = {
         "modes": list(subset.modes),
         "paired_tasks": sum(
@@ -1433,7 +1510,13 @@ def build_benchmark_report(
         "pin_mismatches": pin_violations,
         "missing_results": missing,
         "complete_pairs": complete_pairs,
-        "comparable": pinning_ok and complete_pairs,
+        "comparable": comparable,
+        # Честность A/B: comparable отвечает за пины/пары, effect_* — за то,
+        # можно ли приписать дельту именно памяти. Без инъекции (False/None)
+        # effect_comparable всегда false, каким бы ни был comparable.
+        "memory_injection": memory_injection,
+        "effect_comparable": effect_comparable,
+        "effect_reason": effect_reason,
     }
 
     report = {
@@ -1460,7 +1543,12 @@ def run_benchmark(
     for task in selected:
         for mode in subset.modes:
             raw_results.append(runner.run_task(task, mode, subset))
-    return build_benchmark_report(subset, raw_results, selected)
+    return build_benchmark_report(
+        subset,
+        raw_results,
+        selected,
+        memory_injection=getattr(runner, "memory_injection", None),
+    )
 
 
 # --------------------------------------------------------------------------- markdown
@@ -1540,6 +1628,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"({_join_items(comparison.get('improvements'))})",
         f"- pinning_ok: {_fmt_bool(comparison.get('pinning_ok'))}, "
         f"comparable: {_fmt_bool(comparison.get('comparable'))}",
+        f"- memory_injection: {_fmt_bool(comparison.get('memory_injection'))}, "
+        f"effect_comparable: {_fmt_bool(comparison.get('effect_comparable'))}",
+    ]
+    if comparison.get("effect_reason"):
+        lines.append(f"- effect_reason: {comparison.get('effect_reason')}")
+    lines += [
         "",
         "| задача | режим | passed | verify | merged | retry | pr iter | "
         "patch_size | patch_ref | merge_sha |",
@@ -1671,7 +1765,12 @@ def main(argv: list[str] | None = None) -> int:
                 use_cache=not args.no_cache,
             )
             raw_results = lab_runner.run_plan(subset, selected)
-            report = build_benchmark_report(subset, raw_results, selected)
+            report = build_benchmark_report(
+                subset,
+                raw_results,
+                selected,
+                memory_injection=lab_runner.memory_injection,
+            )
             return _emit_report(
                 report, args.report, args.markdown, strict=args.strict
             )
@@ -1682,7 +1781,12 @@ def main(argv: list[str] | None = None) -> int:
             for task in selected
             for mode in subset.modes
         ]
-        report = build_benchmark_report(subset, raw_results, selected)
+        report = build_benchmark_report(
+            subset,
+            raw_results,
+            selected,
+            memory_injection=runner.memory_injection,
+        )
         return _emit_report(
             report, args.report, args.markdown, strict=args.strict
         )

@@ -625,6 +625,99 @@ class ReportTest(unittest.TestCase):
         self.assertIn(T3, text)
 
 
+class MemoryInjectionCapabilityTest(unittest.TestCase):
+    """#195: comparable по пинам != измеримый эффект памяти без инъекции."""
+
+    def setUp(self) -> None:
+        self.subset = parse_subset(subset_data())
+
+    def _report(self, memory_injection=None, results=None):
+        return build_benchmark_report(
+            self.subset,
+            raw_results() if results is None else results,
+            memory_injection=memory_injection,
+        )
+
+    def test_unknown_capability_keeps_comparable_but_not_effect(self) -> None:
+        comparison = self._report(memory_injection=None)["comparison"]
+        self.assertTrue(comparison["comparable"])
+        self.assertIsNone(comparison["memory_injection"])
+        self.assertIs(comparison["effect_comparable"], False)
+        self.assertIn("memory_injection_unknown", comparison["effect_reason"])
+
+    def test_false_capability_is_not_an_effect_even_with_full_pairs(self) -> None:
+        comparison = self._report(memory_injection=False)["comparison"]
+        self.assertTrue(comparison["comparable"])
+        self.assertIs(comparison["memory_injection"], False)
+        self.assertIs(comparison["effect_comparable"], False)
+        self.assertIn("memory_injection_false", comparison["effect_reason"])
+
+    def test_true_capability_makes_effect_comparable(self) -> None:
+        comparison = self._report(memory_injection=True)["comparison"]
+        self.assertTrue(comparison["comparable"])
+        self.assertIs(comparison["memory_injection"], True)
+        self.assertIs(comparison["effect_comparable"], True)
+        self.assertIsNone(comparison["effect_reason"])
+
+    def test_true_capability_does_not_bypass_pin_or_pair_checks(self) -> None:
+        results = raw_results()[:-1]  # нет retrieved у T3
+        comparison = self._report(memory_injection=True, results=results)["comparison"]
+        self.assertFalse(comparison["comparable"])
+        self.assertIs(comparison["effect_comparable"], False)
+        self.assertIn("not_comparable", comparison["effect_reason"])
+
+    def test_effect_never_true_without_injection(self) -> None:
+        for capability in (None, False):
+            for results in (raw_results(), raw_results()[:-1]):
+                comparison = self._report(
+                    memory_injection=capability, results=results
+                )["comparison"]
+                self.assertIsNot(comparison["effect_comparable"], True)
+
+    def test_invalid_capability_is_rejected(self) -> None:
+        for bad in ("yes", 1, 0, [], {}):
+            with self.assertRaises(BenchmarkError):
+                build_benchmark_report(
+                    self.subset, raw_results(), memory_injection=bad
+                )
+
+    def test_jobbench_runner_capability_is_false(self) -> None:
+        # Lab пробрасывает только маркер режима; уроки в solver не инжектятся.
+        self.assertIs(JobBenchLabRunner.memory_injection, False)
+        self.assertIs(JobBenchLabRunner("scripts/harness2_lab.sh").memory_injection, False)
+
+    def test_fixture_runner_capability_default_unknown_and_explicit(self) -> None:
+        self.assertIsNone(FixtureRunner(raw_results()).memory_injection)
+        self.assertIs(
+            FixtureRunner(raw_results(), memory_injection=True).memory_injection, True
+        )
+        self.assertIs(
+            FixtureRunner(raw_results(), memory_injection=False).memory_injection, False
+        )
+        with self.assertRaises(BenchmarkError):
+            FixtureRunner(raw_results(), memory_injection="true")  # type: ignore[arg-type]
+
+    def test_run_benchmark_propagates_runner_capability(self) -> None:
+        report = run_benchmark(
+            self.subset, FixtureRunner(raw_results(), memory_injection=False)
+        )
+        self.assertIs(report["comparison"]["memory_injection"], False)
+        self.assertIs(report["comparison"]["effect_comparable"], False)
+        honest = run_benchmark(
+            self.subset, FixtureRunner(raw_results(), memory_injection=True)
+        )
+        self.assertIs(honest["comparison"]["effect_comparable"], True)
+
+    def test_markdown_shows_memory_injection_and_effect(self) -> None:
+        text = render_markdown(self._report(memory_injection=False))
+        self.assertIn("memory_injection: нет", text)
+        self.assertIn("effect_comparable: нет", text)
+        self.assertIn("effect_reason: memory_injection_false", text)
+        unknown = render_markdown(self._report())
+        self.assertIn("memory_injection: unknown", unknown)
+        self.assertIn("effect_reason: memory_injection_unknown", unknown)
+
+
 class JobBenchPlanTest(unittest.TestCase):
     def test_plan_offline_same_seed_chunked_by_three(self) -> None:
         data = subset_data()
