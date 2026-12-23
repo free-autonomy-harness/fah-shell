@@ -27,12 +27,12 @@ on:
         description: "OpenCode provider/model для solver"
         required: false
         type: string
-        default: nvidia/z-ai/glm-5.3-flash
+        default: nvidia/nemotron-3.5-super-vl-120b-a12b
       judge_model:
         description: "Модель судьи на NVIDIA endpoint"
         required: false
         type: string
-        default: z-ai/glm-5.3-flash
+        default: nvidia/nemotron-3.5-super-vl-120b-a12b
       domain:
         description: "JobBench domain (только для run)"
         required: false

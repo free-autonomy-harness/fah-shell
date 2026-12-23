@@ -6,21 +6,21 @@
       "id": "bookkeeping_accounting_and_auditing_clerks/task1",
       "issue_body": "Post the three invoices from inbox/2026-12-01.csv into the ledger and reconcile the accounts receivable balance. Acceptance: every invoice appears exactly once in data/ledger.csv with the correct amount and customer; the AR total matches the bank statement; no duplicate entries.",
       "base_sha": "60c0f5e55f74a907b1605bff9af27fdc47009bc6",
-      "model_pin": "nvidia/z-ai/glm-5.3-flash",
+      "model_pin": "nvidia/nemotron-3.5-super-vl-120b-a12b",
       "seed": 42
     },
     {
       "id": "bookkeeping_accounting_and_auditing_clerks/task2",
       "issue_body": "Prepare the monthly expense summary for November: group receipts by category, flag any receipt above the policy limit, and write the totals to reports/expenses-2026-11.md. Acceptance: totals equal the sum of the receipts to the cent; flagged items list receipt id and amount; the report is sorted by category.",
       "base_sha": "60c0f5e55f74a907b1605bff9af27fdc47009bc6",
-      "model_pin": "nvidia/z-ai/glm-5.3-flash",
+      "model_pin": "nvidia/nemotron-3.5-super-vl-120b-a12b",
       "seed": 43
     },
     {
       "id": "bookkeeping_accounting_and_auditing_clerks/task3",
       "issue_body": "Reconcile the payroll register against the bank transfers for pay period 2026-11-16..30. Acceptance: every transfer matches exactly one register line; unmatched register lines and unmatched transfers are listed separately in reports/payroll-recon-2026-11.md; the difference total is zero or explained line by line.",
       "base_sha": "60c0f5e55f74a907b1605bff9af27fdc47009bc6",
-      "model_pin": "nvidia/z-ai/glm-5.3-flash",
+      "model_pin": "nvidia/nemotron-3.5-super-vl-120b-a12b",
       "seed": 44
     }
   ]

@@ -25,7 +25,7 @@ on:
         description: "Модель для opt-in шага (только при use_model=true)"
         required: false
         type: string
-        default: minimaxai/minimax-m3.1-flash
+        default: nvidia/nemotron-3.5-super-vl-120b-a12b
 
 permissions:
   contents: read

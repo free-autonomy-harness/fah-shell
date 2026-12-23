@@ -49,7 +49,7 @@ from scripts.harness_bench import (  # noqa: E402
 
 BASE = "60c0f5e55f74a907b1605bff9af27fdc47009bc6"
 OTHER_SHA = "ca4a53f43c4d5fd57cca804778045d8d2dfce488"
-MODEL = "nvidia/z-ai/glm-5.3-flash"
+MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 SCRIPT = ROOT / "scripts" / "harness_bench.py"
 ROW_KEYS = {
     "task_id", "leg", "passed", "status", "verify_passed", "attempts",
