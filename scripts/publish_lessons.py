@@ -215,9 +215,19 @@ def write_atomic(path: Path, payload: dict[str, Any]) -> None:
 # PASSWORD/PRIVATE_KEY. redact_secrets() вырезает только значения, реально
 # лежащие в os.environ; секрет из черновика (напр. NVIDIA_API_KEY=hunter2) там
 # отсутствует, поэтому значение после =/: глушим отдельным правилом.
+#
+# Линейность (fuzz-находка): ключ матчится без вложенной неоднозначности.
+# `(?<![A-Za-z0-9_.-])` якорит попытку на начале run'а ключевых символов
+# (левее всё равно не бывает левее-первого матча: ведущий `*` старого регекса
+# мог поглотить любой префикс run'а), `(?=...)` требует маркер где-то в run'е,
+# а сам ключ — один greedy `*` без маркера внутри. Старый вид
+# `[key]*(?:KEY|...) [key]*` на длинном run'е без `=/:` перебирал все пары
+# «позиция маркера × хвост» → O(n²) бэктрекинга; здесь на run максимум один
+# проход lookahead O(n) и один проход ключа O(n).
 _ENV_ASSIGNMENT = re.compile(
-    r"([A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PRIVATE_KEY)[A-Za-z0-9_.-]*"
-    r"\s*[=:]\s*)"
+    r"(?<![A-Za-z0-9_.-])"
+    r"(?=[A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PRIVATE_KEY))"
+    r"([A-Za-z0-9_.-]*\s*[=:]\s*)"
     r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;&}\])\"']+)",
     re.IGNORECASE,
 )
@@ -329,13 +339,14 @@ def render_experience(lessons: list[dict[str, Any]]) -> str:
 RETENTION = timedelta(days=180)
 
 # Стабильная схема report.gc.kept_by_reason: все причины присутствуют всегда.
-# Порядок — приоритет при разборе: gc_error > no_valid_lessons > duplicate_id >
+# Порядок = приоритет, когда у одного id сработало несколько keep-правил:
+# gc_error > no_valid_lessons > last_lesson_floor > duplicate_id >
 # outcome_blocked > invalid_created_at > future_created_at > retention >
-# superseded_by_removed. Спекой пинованы: outcome над retention/superseded,
-# retention над superseded.
+# superseded_by_removed. В список причин попадает только одна причина на id.
 GC_REASONS = (
     "gc_error",
     "no_valid_lessons",
+    "last_lesson_floor",
     "duplicate_id",
     "outcome_blocked",
     "invalid_created_at",
@@ -343,11 +354,62 @@ GC_REASONS = (
     "retention",
     "superseded_by_removed",
 )
+GC_PRIORITY = {reason: index for index, reason in enumerate(GC_REASONS)}
 
 
 def display_lesson_id(item: Any) -> str:
     """id для report: пустой/отсутствующий → `<no-id>` (запись всё равно видна)."""
     return lesson_id(item) or "<no-id>"
+
+
+def record_reason(keep_reason: dict[int, str], index: int, reason: str) -> None:
+    """Записать причину индекса, сохранив более приоритетную (GC_PRIORITY).
+
+    Одна запись может попасть под несколько правил в разных раундах fixpoint'а
+    (например superseded_by_removed → last_lesson_floor, или слияние копий
+    одного id): в отчёт идёт одна причина по приоритету, а не последняя
+    записанная.
+    """
+    current = keep_reason.get(index)
+    if current is None or GC_PRIORITY[reason] < GC_PRIORITY[current]:
+        keep_reason[index] = reason
+
+
+def _unique_ordered(items: Any) -> list[str]:
+    """Уникальные значения в порядке первого появления (детерминированный report)."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item in seen:
+            continue
+        seen.add(item)
+        out.append(item)
+    return out
+
+
+def assemble_kept_by_reason(
+    decisions: list[tuple[int, str, str]],
+) -> dict[str, list[str]]:
+    """Собрать финальный `kept_by_reason` из решений `(index, display_id, reason)`.
+
+    Один id может получить несколько причин (разные копии записи в снапшоте
+    или разные раунды fixpoint'а): остаётся ровно одна причина по приоритету
+    `GC_REASONS`. `<no-id>` — не id (запись без id/не-dict), это общий
+    плейсхолдер. Порядок внутри причины — порядок снапшота, повторы одного
+    значения схлопываются в первое вхождение: список причины — множество id,
+    а не список записей (fuzz-находка: duplicate_id: ['d-1', 'd-1']).
+    """
+    out: dict[str, list[str]] = {reason: [] for reason in GC_REASONS}
+    best: dict[str, str] = {}
+    for _, display, reason in decisions:
+        current = best.get(display)
+        if current is None or GC_PRIORITY[reason] < GC_PRIORITY[current]:
+            best[display] = reason
+    for _, display, reason in decisions:
+        if best[display] != reason:
+            continue
+        out[reason].append(display)
+    return {reason: _unique_ordered(ids) for reason, ids in out.items()}
 
 
 def outcome_blocked(lesson: Any) -> bool:
@@ -385,7 +447,12 @@ def static_keep_reason(
     Порядок причин фиксирован (см. GC_REASONS); любая причина означает keep,
     поэтому комбинации безопасны.
     """
-    lid = lesson_id(lesson)
+    try:
+        # duplicate_ids собраны по нормализованным id (как их видит retrieval):
+        # сырой id "  spaced  " обязан считаться дублем "spaced".
+        lid = lesson_id(memory.validate_lesson(lesson))
+    except Exception:  # noqa: BLE001 - схемно-битая запись: остаётся сырой id
+        lid = lesson_id(lesson)
     if lid and lid in duplicate_ids:
         return "duplicate_id"
     if outcome_blocked(lesson):
@@ -444,6 +511,7 @@ def collect_garbage(
     *,
     memory: Any,
     now: datetime,
+    last_lesson_floor: bool = False,
 ) -> tuple[list[Any], dict[str, Any]]:
     """GC снапшота с retention и fixpoint (§5).
 
@@ -453,6 +521,31 @@ def collect_garbage(
     (цепочки supersedes). Работа идёт по индексам, а не по равенству dict:
     уроки-близнецы с одним id иначе удалились бы вместе. Возвращает
     (оставшиеся записи в исходном порядке, report gc).
+
+    Fixpoint инкрементальный, но семантически это тот же полный пересчёт:
+    eligible-множество раунда = по-записная базовая пригодность
+    (`eligible_lessons([record])` — validate/TTL/outcomes/дата не зависят от
+    соседей) минус инкрементально поддержанное superseded-множество. Оно
+    зеркалит supersedes-блок `eligible_lessons`: id замещён, если минимальная
+    дата живых копий этого id меньше максимальной даты живых заместителей.
+    Защита кандидатов считается тем же зеркалом `superseded_by_candidate`
+    (минимальная дата живых копий по lesson_id меньше максимальной даты
+    кандидатов-заместителей). Удаление записей только уменьшает оба
+    множества, поэтому указатели в отсортированных по дате списках двигаются
+    монотонно: O(n log n) на подготовку и O(n) на раунд вместо O(n²)
+    повторного `eligible_lessons` (худшая цепочка была O(n³)).
+
+    `last_lesson_floor` (opt-in, по умолчанию off): если после fixpoint'а не
+    осталось ни одного схемно-валидного урока, последний удалённый valid-урок
+    возвращается в снапшот с причиной `last_lesson_floor`. Пустой `valid`
+    сюда не доходит: `no_valid_lessons` возвращает всё как есть.
+
+    Floor гарантирует непустой снапшот, а НЕ непустой retrieval: восстановленный
+    урок остаётся обычной записью и может быть отфильтрован retrieval по TTL
+    (`expired`) или по `supersedes` (заместитель, в т.ч. legacy-запись без
+    валидной схемы: supersedes-блок `eligible_lessons` смотрит на все записи).
+    Floor не правит содержимое урока и не удаляет другие записи, поэтому
+    «память никогда не пуста для retrieval» он не обещает.
     """
     kept_by_reason: dict[str, list[str]] = {reason: [] for reason in GC_REASONS}
     report: dict[str, Any] = {"removed": [], "kept_by_reason": kept_by_reason}
@@ -462,24 +555,211 @@ def collect_garbage(
     entries = list(enumerate(lessons))
     records = dict(entries)
     valid_idx: set[int] = set()
+    # id в нормализации retrieval: validate_lesson применяет strip к id, и
+    # eligible_lessons возвращает уже нормализованные id. Сырой id записи
+    # ("  spaced  ") нельзя сравнивать с этим множеством (fuzz-находка:
+    # retrieval-eligible урок удалялся как «чужой»).
+    normalized_ids: dict[int, str] = {}
     for i, record in entries:
         try:
-            memory.validate_lesson(record)
+            validated = memory.validate_lesson(record)
         except Exception:  # noqa: BLE001 - схемно-битая запись не кандидат
             continue
         valid_idx.add(i)
+        normalized_ids[i] = lesson_id(validated)
     if not valid_idx:
         # Снапшот не разобрали: ничего не удаляем (guard от «удалить всё»).
-        kept_by_reason["no_valid_lessons"] = [
+        kept_by_reason["no_valid_lessons"] = _unique_ordered(
             display_lesson_id(record) for _, record in entries
-        ]
+        )
         return list(lessons), report
 
-    id_counts = Counter(
-        lesson_id(record) for _, record in entries if lesson_id(record)
-    )
+    def normalized_id(index: int) -> str:
+        """id записи в нормализации retrieval (validate_lesson: strip)."""
+        return normalized_ids.get(index, lesson_id(records[index]))
+
+    id_counts = Counter(normalized_id(i) for i, _ in entries if normalized_id(i))
     duplicate_ids = {lid for lid, count in id_counts.items() if count > 1}
     keep_reason: dict[int, str] = {}
+
+    def gc_error_report(
+        remaining: list[tuple[int, Any]],
+    ) -> tuple[list[Any], dict[str, Any]]:
+        """Отбор сломался: keep всё, valid-записи под gc_error (fail-closed)."""
+        traceback.print_exc()
+        report["kept_by_reason"] = assemble_kept_by_reason(
+            [
+                (i, normalized_id(i) or "<no-id>", "gc_error")
+                for i, _ in remaining
+                if i in valid_idx
+            ]
+        )
+        return [record for _, record in remaining], report
+
+    raw_ids = {
+        i: (record.get("id") if isinstance(record, dict) else None)
+        for i, record in entries
+    }
+    display_ids = {i: lesson_id(record) for i, record in entries}
+    # Сравнения с eligible-множеством идут по нормализованному id; supersedes-
+    # зеркала ниже намеренно остаются на сырых id: eligible_lessons сравнивает
+    # там target с other["id"] без нормализации, и GC обязан зеркалить это
+    # ровно, иначе разойдётся с retrieval в сторону удаления.
+    compare_ids = {i: normalized_id(i) for i, _ in entries}
+    supersede_targets = {
+        i: (
+            record.get("supersedes")
+            if isinstance(record, dict) and isinstance(record.get("supersedes"), str)
+            else None
+        )
+        for i, record in entries
+    }
+    alive: set[int] = set(range(len(lessons)))
+    dates: dict[int, datetime | None] = {}
+
+    def date_of(index: int) -> datetime | None:
+        """created_at записи (None для не-dict/битой даты).
+
+        (ValueError, TypeError, OverflowError) — «даты нет», как в
+        eligible_lessons; прочие исключения пробрасываются наружу и уводят GC
+        в fail-closed gc_error (keep всё), как упавший eligible_lessons.
+        """
+        if index not in dates:
+            record = records[index]
+            try:
+                dates[index] = (
+                    memory.parse_created_at(record.get("created_at"))
+                    if isinstance(record, dict)
+                    else None
+                )
+            except (ValueError, TypeError, OverflowError):
+                dates[index] = None
+        return dates[index]
+
+    try:
+        # Базовая пригодность записи без учёта supersedes: validate/TTL/
+        # outcomes/дата зависят только от самой записи. Исключение здесь =
+        # eligible_lessons упал бы и на полном списке (main-цикл).
+        base_eid: dict[int, str | None] = {}
+        for i, record in entries:
+            usable = memory.eligible_lessons([record], now=now)
+            base_eid[i] = lesson_id(usable[0]) if usable else None
+
+        # --- зеркало supersedes-блока eligible_lessons ---------------------
+        # id замещён, если есть живая копия (dict, other.get("id") == target)
+        # с датой старше живой записи-заместителя (supersedes == target).
+        copies: dict[str, list[int]] = {}
+        for i, record in entries:
+            if isinstance(record, dict) and isinstance(record.get("id"), str):
+                if date_of(i) is not None:
+                    copies.setdefault(record["id"], []).append(i)
+        superseders: dict[str, list[int]] = {}
+        for i, _ in entries:
+            target = supersede_targets[i]
+            if target is None:
+                continue
+            if date_of(i) is not None:
+                superseders.setdefault(target, []).append(i)
+        for group in list(copies.values()) + list(superseders.values()):
+            group.sort(key=lambda i: (dates[i], i))
+        copy_lo = {target: 0 for target in copies}
+        sup_hi = {target: len(group) - 1 for target, group in superseders.items()}
+        superseded_ids: set[str] = set()
+
+        def refresh_superseded(target: str) -> None:
+            if target in copies:
+                group = copies[target]
+                while (
+                    copy_lo[target] < len(group)
+                    and group[copy_lo[target]] not in alive
+                ):
+                    copy_lo[target] += 1
+            if target in superseders:
+                group = superseders[target]
+                while sup_hi[target] >= 0 and group[sup_hi[target]] not in alive:
+                    sup_hi[target] -= 1
+            if (
+                target in copies
+                and target in superseders
+                and copy_lo[target] < len(copies[target])
+                and sup_hi[target] >= 0
+                and dates[copies[target][copy_lo[target]]]
+                < dates[superseders[target][sup_hi[target]]]
+            ):
+                superseded_ids.add(target)
+            else:
+                superseded_ids.discard(target)
+
+        for target in copies.keys() & superseders.keys():
+            refresh_superseded(target)
+
+        # --- зеркало superseded_by_candidate ------------------------------
+        # Копии ищутся по lesson_id(other) (в т.ч. ""), даты — с широким
+        # catch, как в оригинале: битый заместитель просто не защищает.
+        protect_copies: dict[str, list[int]] = {}
+        protect_lo: dict[str, int] = {}
+        protect_ready = False
+
+        def ensure_protect_copies() -> None:
+            nonlocal protect_ready
+            if protect_ready:
+                return
+            for i, _ in entries:
+                try:
+                    date = date_of(i)
+                except Exception:  # noqa: BLE001 - как superseded_by_candidate
+                    continue
+                if date is not None:
+                    protect_copies.setdefault(display_ids[i], []).append(i)
+            for group in protect_copies.values():
+                group.sort(key=lambda i: (dates[i], i))
+            protect_ready = True
+
+        def protected_now(candidates: list[tuple[int, Any]]) -> set[str]:
+            ensure_protect_copies()
+            newest: dict[str, datetime] = {}
+            for i, _ in candidates:
+                target = supersede_targets[i]
+                if target is None:
+                    continue
+                try:
+                    newer = date_of(i)
+                except Exception:  # noqa: BLE001 - как superseded_by_candidate
+                    continue
+                if newer is None:
+                    continue
+                if target not in newest or newer > newest[target]:
+                    newest[target] = newer
+            protected: set[str] = set()
+            for target, newer in newest.items():
+                group = protect_copies.get(target)
+                if not group:
+                    continue
+                lo = protect_lo.get(target, 0)
+                while lo < len(group) and group[lo] not in alive:
+                    lo += 1
+                protect_lo[target] = lo
+                if lo < len(group) and dates[group[lo]] < newer:
+                    protected.add(target)
+            return protected
+    except Exception:  # noqa: BLE001 - отбор сломался: не удалять ничего
+        return gc_error_report(entries)
+
+    static_cache: dict[int, str | None] = {}
+
+    def cached_static_reason(i: int) -> str | None:
+        """static_keep_reason один раз на запись: входы в раундах не меняются."""
+        if i not in static_cache:
+            try:
+                static_cache[i] = static_keep_reason(
+                    records[i], memory, now, duplicate_ids
+                )
+            except Exception:  # noqa: BLE001 - один битый урок не роняет publish
+                traceback.print_exc()
+                static_cache[i] = "gc_error"
+        return static_cache[i]
+
+    removed_entries: list[tuple[int, Any]] = []
     remaining = entries
     final_eligible: set[str] = set()
     rounds = 0
@@ -487,56 +767,84 @@ def collect_garbage(
         rounds += 1
         if rounds > len(lessons) + 1:  # защита от не-терминации (недостижима)
             break
-        try:
-            eligible = memory.eligible_lessons(
-                [record for _, record in remaining], now=now
-            )
-        except Exception:  # noqa: BLE001 - отбор сломался: не удалять ничего
-            traceback.print_exc()
-            keep_reason.clear()
-            for i, _ in remaining:
-                if i in valid_idx:
-                    kept_by_reason["gc_error"].append(display_lesson_id(records[i]))
-            return [record for _, record in remaining], report
-        final_eligible = {lesson_id(lesson) for lesson in eligible}
+        final_eligible = {
+            base_eid[i]
+            for i, _ in remaining
+            if base_eid[i] is not None and base_eid[i] not in superseded_ids
+        }
         candidates: list[tuple[int, Any]] = []
         for i, record in remaining:
-            if i not in valid_idx or lesson_id(record) in final_eligible:
+            if i not in valid_idx or compare_ids[i] in final_eligible:
                 continue
-            try:
-                reason = static_keep_reason(record, memory, now, duplicate_ids)
-            except Exception:  # noqa: BLE001 - один битый урок не роняет publish
-                traceback.print_exc()
-                reason = "gc_error"
+            reason = cached_static_reason(i)
             if reason is not None:
-                keep_reason[i] = reason
+                record_reason(keep_reason, i, reason)
                 continue
             candidates.append((i, record))
         if not candidates:
             break
-        protected = superseded_by_candidate(remaining, candidates, memory)
+        protected = protected_now(candidates)
         remove = [
-            (i, record) for i, record in candidates
-            if lesson_id(record) not in protected
+            (i, record)
+            for i, record in candidates
+            if display_ids[i] not in protected
         ]
         for i, _ in candidates:
-            if lesson_id(records[i]) in protected:
-                keep_reason[i] = "superseded_by_removed"
+            if display_ids[i] in protected:
+                record_reason(keep_reason, i, "superseded_by_removed")
         if not remove:
             break
         removed_idx = {i for i, _ in remove}
-        report["removed"].extend(lesson_id(record) for _, record in remove)
+        removed_entries.extend(remove)
         remaining = [
             (i, record) for i, record in remaining if i not in removed_idx
         ]
+        for i in removed_idx:
+            alive.discard(i)
+        for i in removed_idx:
+            affected: set[str] = set()
+            if dates.get(i) is not None:
+                raw = raw_ids[i]
+                if isinstance(raw, str) and raw in copies:
+                    affected.add(raw)
+                target = supersede_targets[i]
+                if target is not None and target in superseders:
+                    affected.add(target)
+            for target in affected:
+                refresh_superseded(target)
 
-    remaining_idx = {i for i, _ in remaining}
-    for i, reason in keep_reason.items():
-        if i not in remaining_idx:
-            continue  # позже удалён: финального keep-решения нет
-        if lesson_id(records[i]) in final_eligible:
+    floor_idx: set[int] = set()
+    if (
+        last_lesson_floor
+        and valid_idx
+        and not any(i in valid_idx for i, _ in remaining)
+    ):
+        # Консервативный floor: не оставляем снапшот без единого valid-урока.
+        # Возвращаем последний по порядку снапшота удалённый valid-урок.
+        restorable = [
+            (i, record) for i, record in removed_entries if i in valid_idx
+        ]
+        if restorable:
+            index, record = max(restorable, key=lambda pair: pair[0])
+            removed_entries = [
+                (i, item) for i, item in removed_entries if i != index
+            ]
+            remaining = sorted(
+                remaining + [(index, record)], key=lambda pair: pair[0]
+            )
+            record_reason(keep_reason, index, "last_lesson_floor")
+            floor_idx.add(index)
+
+    report["removed"] = [normalized_id(i) for i, _ in removed_entries]
+    decisions: list[tuple[int, str, str]] = []
+    for i, _ in remaining:
+        reason = keep_reason.get(i)
+        if reason is None:
+            continue
+        if i not in floor_idx and compare_ids[i] in final_eligible:
             continue  # стал eligible в следующих раундах
-        kept_by_reason[reason].append(display_lesson_id(records[i]))
+        decisions.append((i, compare_ids[i] or "<no-id>", reason))
+    report["kept_by_reason"] = assemble_kept_by_reason(decisions)
     return [record for _, record in remaining], report
 
 
@@ -547,8 +855,8 @@ def supersedes_hint(lid: str, kind: str) -> str:
             f"id '{lid}' уже есть в снапшоте с другим содержимым. Если это "
             f"замена, опубликуйте урок с НОВЫМ id и полем supersedes: {lid}. "
             f"Старый {lid} останется в снапшоте и уйдёт из retrieval только "
-            f"после публикации нового урока; GC удалит его после retention "
-            f"(>180 дней)."
+            f"после публикации нового урока; GC может удалить его после "
+            f"retention (>180 дней), если keep-правила не защитят."
         )
     return (
         f"несколько черновиков с id '{lid}' различаются по содержимому: "
@@ -580,8 +888,11 @@ def classify_draft(
     `bad` — (raw, error) для карантина; `content_duplicates` — сколько
     повторов отсечено именно по content-key (T123, другой id).
 
-    Сравнение с снапшотом идёт по сырым id (`lesson_id`, включая битые
-    записи): второй id не создаётся даже при невалидном legacy-уроке.
+    Сравнение с снапшотом идёт по id в нормализации retrieval
+    (`validate_lesson`: strip), поэтому draft `spaced` и снапшот
+    `"  spaced  "` считаются одной записью (duplicate/conflict, без
+    двойного retrieval). Битая legacy-запись сравнивается сырым
+    `lesson_id`: второй id не создаётся даже при невалидном уроке.
     `content_owner_lessons` ограничивает пул владельцев content-key
     (по умолчанию весь снапшот): publish передаёт сюда только уроки,
     которые останутся доступными после GC, чтобы неэлигибельный урок
@@ -625,7 +936,18 @@ def classify_draft(
             existing_lesson = memory.validate_lesson(item, strict=False)
         except ValueError:
             continue
-        content_owner.setdefault(content_key(existing_lesson), lesson_id(item))
+        content_owner.setdefault(content_key(existing_lesson), existing_lesson["id"])
+
+    # id снапшота для сравнения — в нормализации retrieval (validate_lesson:
+    # strip), как в GC/retrieve. Битая legacy-запись падает обратно на сырой
+    # lesson_id: консервативное сравнение не создаёт второй id.
+    def snapshot_record_id(item: Any) -> str:
+        try:
+            return memory.validate_lesson(item, strict=False)["id"]
+        except (ValueError, TypeError):
+            return lesson_id(item)
+
+    snapshot_ids = [snapshot_record_id(item) for item in snapshot_lessons]
 
     groups: dict[str, list[dict[str, Any]]] = {}
     for lesson in accepted:
@@ -641,7 +963,9 @@ def classify_draft(
             canons = [canonical_lesson(memory, lesson) for lesson in group]
         except Exception:  # noqa: BLE001 - сравнить не смогли → консервативно конфликт
             canons = None
-        records = [item for item in snapshot_lessons if lesson_id(item) == lid]
+        records = [
+            item for item, sid in zip(snapshot_lessons, snapshot_ids) if sid == lid
+        ]
         conflict = False
         if len(records) > 1:
             # Дубль id в снапшоте: конфликт даже при совпадении canonical.
@@ -685,6 +1009,7 @@ def publish(
     work_scripts: Path,
     report_path: Path | None = None,
     now: datetime | None = None,
+    last_lesson_floor: bool = False,
 ) -> dict[str, Any]:
     """Валидация → карантин → дедуп/конфликты → GC → versioned snapshot.
 
@@ -692,6 +1017,13 @@ def publish(
     исходному снапшоту → GC исходного снапшота → add валидных неконфликтных
     draft → cap → write snapshot → version → EXPERIENCE. `now` инжектируется
     тестами: retention GC и версия снапшота считаются от одного момента.
+    `last_lesson_floor` (opt-in, дефолт off) передаётся в GC: не удалять
+    последний remaining valid урок.
+
+    Снапшот больше MAX_LESSONS отклоняется ещё ДО GC (см. ранний кап ниже):
+    GC на таком снапшоте может идти минутами, а публиковать его без
+    сокращения всё равно нельзя. Для снапшотов в пределе точный кап
+    (remaining + valid) по-прежнему считается после GC.
     """
     memory = load_validator(work_scripts)
     now = now or datetime.now(timezone.utc)
@@ -719,9 +1051,24 @@ def publish(
     )
     quarantined = quarantine(bad, quarantine_dir)
 
+    # Ранний кап до GC (perf-наблюдение фаззинга): GC на снапшоте больше
+    # MAX_LESSONS может идти минутами (10k supersedes-цепочка = 134.9s), а
+    # сверх-капный снапшот всё равно нельзя опубликовать без сокращения.
+    # Отказываем сразу, не запуская GC. Точный кап после GC (remaining +
+    # valid) ниже сохраняется для снапшотов в пределе: GC может освободить
+    # место, и снапшот ровно на MAX_LESSONS по-прежнему проходит.
+    if len(snapshot["lessons"]) > MAX_LESSONS:
+        raise HarnessError(
+            f"snapshot would exceed {MAX_LESSONS} lessons "
+            f"({len(snapshot['lessons'])} in snapshot); refusing before GC"
+        )
+
     # F6: GC только исходного снапшота; draft-уроки в нём не участвуют.
     remaining, gc_report = collect_garbage(
-        snapshot["lessons"], memory=memory, now=now
+        snapshot["lessons"],
+        memory=memory,
+        now=now,
+        last_lesson_floor=last_lesson_floor,
     )
     lessons = list(remaining) + valid
     if len(lessons) > MAX_LESSONS:  # cap после GC: GC может освободить место
@@ -899,6 +1246,16 @@ def main(argv: list[str] | None = None) -> int:
         help="каталог с structured_memory.py (по умолчанию: scripts/ этого репозитория)",
     )
     p_pub.add_argument("--report", type=Path, default=None)
+    p_pub.add_argument(
+        "--last-lesson-floor",
+        action=argparse.BooleanOptionalAction,
+        default=os.environ.get("HARNESS_LAST_LESSON_FLOOR", "").strip() == "1",
+        help=(
+            "не удалять последний remaining valid урок (env "
+            "HARNESS_LAST_LESSON_FLOOR=1; --no-last-lesson-floor выключает "
+            "floor даже при env=1; по умолчанию выключено)"
+        ),
+    )
 
     p_fact = sub.add_parser("facts", help="выжимка артефакта верифицированного прогона")
     p_fact.add_argument("--run-id", required=True, type=int)
@@ -913,6 +1270,7 @@ def main(argv: list[str] | None = None) -> int:
             quarantine_dir=args.quarantine,
             work_scripts=args.work_scripts,
             report_path=args.report,
+            last_lesson_floor=args.last_lesson_floor,
         )
     else:
         token = os.environ.get("GH_TOKEN", "").strip()

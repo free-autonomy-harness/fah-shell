@@ -5,9 +5,13 @@ import hashlib
 import io
 import json
 import os
+import random
+import re
 import sys
 import tempfile
+import time
 import unittest
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -18,13 +22,23 @@ if str(ROOT) not in sys.path:
 
 from scripts.shell_support import HarnessError  # noqa: E402
 from scripts.publish_lessons import (  # noqa: E402
+    GC_REASONS,
+    _ENV_ASSIGNMENT,
+    assemble_kept_by_reason,
     collect_garbage,
+    display_lesson_id,
     facts,
+    lesson_id,
     load_validator,
+    main,
     outcome_blocked,
     publish,
+    record_reason,
+    redact_quarantine_text,
     render_experience,
     snapshot_version,
+    static_keep_reason,
+    superseded_by_candidate,
 )
 
 # Схема урока (structured_memory.py) живёт в этом же репозитории.
@@ -434,6 +448,30 @@ class PublishTest(unittest.TestCase):
         with self.assertRaisesRegex(HarnessError, "exceed 1000"):
             self.publish()
 
+    def test_snapshot_over_cap_fails_before_gc(self) -> None:
+        # Perf-наблюдение фаззинга: GC гонялся ДО проверки капа MAX_LESSONS,
+        # поэтому рукописный снапшот на 10k тратил 134.9s до HarnessError.
+        # Теперь сверх-капный снапшот отклоняется сразу, GC не вызывается.
+        self.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot.write_text(
+            json.dumps(
+                {
+                    "version": "filled",
+                    "lessons": [
+                        valid_lesson(id=f"filler-{i}", symptom=f"filler symptom {i}")
+                        for i in range(5)
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch("scripts.publish_lessons.MAX_LESSONS", 4), mock.patch(
+            "scripts.publish_lessons.collect_garbage"
+        ) as gc:
+            with self.assertRaisesRegex(HarnessError, "exceed 4"):
+                self.publish()
+        gc.assert_not_called()
+
     def test_validator_falls_back_to_bundled_module(self) -> None:
         # В fah-shell structured_memory.py лежит в scripts/ этого же репо:
         # несуществующий work_scripts не мешает загрузке (fail-open к соседу).
@@ -605,7 +643,13 @@ class MemoryHarness(unittest.TestCase):
     def read_snapshot(self) -> dict:
         return json.loads(self.snapshot.read_text(encoding="utf-8"))
 
-    def publish(self, lessons: list[dict], *, now: datetime = NOW) -> dict:
+    def publish(
+        self,
+        lessons: list[dict],
+        *,
+        now: datetime = NOW,
+        last_lesson_floor: bool = False,
+    ) -> dict:
         self.draft.write_text(json.dumps({"lessons": lessons}), encoding="utf-8")
         return publish(
             draft_path=self.draft,
@@ -614,12 +658,172 @@ class MemoryHarness(unittest.TestCase):
             work_scripts=WORK_SCRIPTS,
             report_path=self.report,
             now=now,
+            last_lesson_floor=last_lesson_floor,
         )
 
 
 def days_ago(days: int, **updates) -> dict:
     """Урок с created_at = NOW - days (даты считаются от фиксированного NOW)."""
     return valid_lesson(created_at=(NOW - timedelta(days=days)).isoformat(), **updates)
+
+
+def reference_gc(
+    lessons: list,
+    memory,
+    now: datetime,
+    *,
+    last_lesson_floor: bool = False,
+) -> tuple[list, dict]:
+    """Дооптимизационный fixpoint (полный пересчёт eligible за раунд).
+
+    Эталон семантики для дифференциальных тестов: оптимизированный
+    collect_garbage обязан давать ровно тот же kept/removed/kept_by_reason.
+    """
+    kept_by_reason: dict[str, list[str]] = {reason: [] for reason in GC_REASONS}
+    report: dict = {"removed": [], "kept_by_reason": kept_by_reason}
+    if not lessons:
+        return list(lessons), report
+    entries = list(enumerate(lessons))
+    records = dict(entries)
+    valid_idx = set()
+    normalized: dict[int, str] = {}
+    for i, record in entries:
+        try:
+            normalized[i] = lesson_id(memory.validate_lesson(record))
+        except Exception:  # noqa: BLE001
+            continue
+        valid_idx.add(i)
+    if not valid_idx:
+        kept_by_reason["no_valid_lessons"] = list(
+            dict.fromkeys(display_lesson_id(record) for _, record in entries)
+        )
+        return list(lessons), report
+
+    def norm(index: int) -> str:
+        """id в нормализации retrieval (validate_lesson: strip)."""
+        return normalized.get(index, lesson_id(records[index]))
+
+    id_counts = Counter(norm(i) for i, _ in entries if norm(i))
+    duplicate_ids = {lid for lid, count in id_counts.items() if count > 1}
+    keep_reason: dict[int, str] = {}
+    removed_entries: list = []
+    remaining = entries
+    final_eligible: set[str] = set()
+    rounds = 0
+    while True:
+        rounds += 1
+        if rounds > len(lessons) + 1:
+            break
+        eligible = memory.eligible_lessons(
+            [record for _, record in remaining], now=now
+        )
+        final_eligible = {lesson_id(item) for item in eligible}
+        candidates = []
+        for i, record in remaining:
+            if i not in valid_idx or norm(i) in final_eligible:
+                continue
+            reason = static_keep_reason(record, memory, now, duplicate_ids)
+            if reason is not None:
+                record_reason(keep_reason, i, reason)
+                continue
+            candidates.append((i, record))
+        if not candidates:
+            break
+        protected = superseded_by_candidate(remaining, candidates, memory)
+        remove = [
+            (i, record)
+            for i, record in candidates
+            if lesson_id(record) not in protected
+        ]
+        for i, _ in candidates:
+            if lesson_id(records[i]) in protected:
+                record_reason(keep_reason, i, "superseded_by_removed")
+        if not remove:
+            break
+        removed_idx = {i for i, _ in remove}
+        removed_entries.extend(remove)
+        remaining = [
+            (i, record) for i, record in remaining if i not in removed_idx
+        ]
+    floor_idx: set[int] = set()
+    if (
+        last_lesson_floor
+        and valid_idx
+        and not any(i in valid_idx for i, _ in remaining)
+    ):
+        restorable = [
+            (i, record) for i, record in removed_entries if i in valid_idx
+        ]
+        if restorable:
+            index, record = max(restorable, key=lambda pair: pair[0])
+            removed_entries = [
+                (i, item) for i, item in removed_entries if i != index
+            ]
+            remaining = sorted(
+                remaining + [(index, record)], key=lambda pair: pair[0]
+            )
+            record_reason(keep_reason, index, "last_lesson_floor")
+            floor_idx.add(index)
+    report["removed"] = [norm(i) for i, _ in removed_entries]
+    decisions = []
+    for i, _ in remaining:
+        reason = keep_reason.get(i)
+        if reason is None:
+            continue
+        if i not in floor_idx and norm(i) in final_eligible:
+            continue
+        decisions.append((i, norm(i) or "<no-id>", reason))
+    report["kept_by_reason"] = assemble_kept_by_reason(decisions)
+    return [record for _, record in remaining], report
+
+
+def supersede_chain(n: int) -> list:
+    """Цепочка просроченных supersedes: chain-i замещает chain-(i-1), дата новее."""
+    chain = []
+    for i in range(n):
+        item = days_ago(600 - i, id=f"chain-{i:04d}")
+        if i:
+            item["supersedes"] = f"chain-{i - 1:04d}"
+        chain.append(item)
+    return chain
+
+
+def random_snapshot(rng: random.Random, count: int) -> list:
+    """Случайный снапшот: дубли id, битые записи, даты/ttl/outcomes/supersedes."""
+    ids = [f"id-{k}" for k in range(max(1, count // 2))]
+    lessons: list = []
+    for _ in range(count):
+        if rng.random() < 0.08:
+            lessons.append(rng.choice(["garbage", {"x": 1}, {"id": "broken"}]))
+            continue
+        data = valid_lesson(id=rng.choice(ids))
+        days = rng.choice([rng.randrange(0, 500), 179, 180, 181, 400])
+        created = NOW - timedelta(days=days)
+        shape = rng.random()
+        if shape < 0.1:
+            data["created_at"] = "garbage"
+        elif shape < 0.2:
+            data["created_at"] = created.replace(tzinfo=None).isoformat()
+        elif shape < 0.3:
+            data["created_at"] = (NOW + timedelta(days=rng.randrange(1, 30))).isoformat()
+        else:
+            data["created_at"] = created.isoformat()
+        if rng.random() < 0.5:
+            data["ttl_days"] = rng.choice([7, 30, 100, 1000])
+        if rng.random() < 0.4:
+            data["outcomes"] = rng.choice(
+                [
+                    {"successes": 0},
+                    {"successes": 1},
+                    {"successes": 2, "reverted": True},
+                    {"successes": 1, "negative": True},
+                    {},
+                ]
+            )
+        if rng.random() < 0.6:
+            data["supersedes"] = rng.choice(ids + ["ghost-id"])
+        lessons.append(data)
+    return lessons
 
 
 class PublishConflictTest(MemoryHarness):
@@ -655,6 +859,51 @@ class PublishConflictTest(MemoryHarness):
         )
         self.assertEqual(report["duplicates"], 1)
         self.assertEqual(report["conflicts"], [])
+
+    def test_spaced_snapshot_id_same_content_duplicate_not_second_entry(self) -> None:
+        # Fuzz: retrieval нормализует "  spaced  " в "spaced"; draft spaced с
+        # тем же контентом не должен добавляться рядом (двойной retrieval).
+        self.write_snapshot([valid_lesson(id="  spaced  ")])
+        report = self.publish([valid_lesson(id="spaced")])
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["duplicates"], 1)
+        self.assertEqual(report["conflicts"], [])
+        lessons = self.read_snapshot()["lessons"]
+        self.assertEqual([item["id"] for item in lessons], ["  spaced  "])
+        found = MEMORY.retrieve(
+            lessons,
+            target="sandbox",
+            title="Production отдаёт исходный index вместо dist",
+            body="Deploy-workflow отсутствовал",
+            task_type="frontend",
+            language="typescript",
+            exclude_issue=999,
+            now=NOW,
+        )
+        self.assertEqual([lesson["id"] for lesson in found], ["spaced"])
+
+    def test_spaced_snapshot_id_different_content_conflicts(self) -> None:
+        # Тот же нормализованный id с другим контентом — конфликт (kind
+        # snapshot), а не вторая запись в снапшоте.
+        self.write_snapshot([valid_lesson(id="  spaced  ", symptom="old")])
+        report = self.publish([valid_lesson(id="spaced", symptom="new")])
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["conflicts"], ["spaced"])
+        hint = report["supersedes_hints"][0]
+        self.assertEqual(hint["id"], "spaced")
+        self.assertIn("снапшоте", hint["hint"])
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]], ["  spaced  "]
+        )
+
+    def test_spaced_snapshot_duplicate_copies_conflict(self) -> None:
+        # "  spaced  " и spaced после нормализации — дубль id в снапшоте.
+        self.write_snapshot(
+            [valid_lesson(id="  spaced  "), valid_lesson(id="spaced")]
+        )
+        report = self.publish([valid_lesson(id="spaced")])
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["conflicts"], ["spaced"])
 
     def test_canonical_broken_created_at_falls_back_to_raw_string(self) -> None:
         self.write_snapshot([valid_lesson(id="broken-date", created_at="garbage")])
@@ -730,6 +979,9 @@ class PublishConflictTest(MemoryHarness):
         self.assertIn("supersedes: replace-me", hint)
         self.assertIn("останется", hint)
         self.assertIn("уйдёт из retrieval", hint)
+        # Подсказка не обещает удаление: keep-правила могут держать урок вечно.
+        self.assertIn("может удалить", hint)
+        self.assertIn("keep-правила не защитят", hint)
         self.assertIn(">180", hint)
 
     def test_conflict_only_run_keeps_noop_true(self) -> None:
@@ -1057,21 +1309,58 @@ class SnapshotGcTest(MemoryHarness):
         kept, report = collect_garbage(["garbage", {"x": 1}], memory=MEMORY, now=NOW)
         self.assertEqual(kept, ["garbage", {"x": 1}])
         self.assertEqual(report["removed"], [])
+        # <no-id> — общий плейсхолдер: записи без id не размножают список.
         self.assertEqual(
-            report["kept_by_reason"]["no_valid_lessons"], ["<no-id>", "<no-id>"]
+            report["kept_by_reason"]["no_valid_lessons"], ["<no-id>"]
         )
 
     def test_gc_duplicate_id_keeps_all_copies(self) -> None:
         self.write_snapshot([days_ago(400, id="twin-id"), days_ago(400, id="twin-id")])
         report = self.publish([])
         self.assertEqual(report["gc"]["removed"], [])
-        self.assertEqual(
-            self.kept(report, "duplicate_id"), ["twin-id", "twin-id"]
-        )
+        # Причина перечисляет id один раз, хотя копий в снапшоте две.
+        self.assertEqual(self.kept(report, "duplicate_id"), ["twin-id"])
         self.assertEqual(
             [item["id"] for item in self.read_snapshot()["lessons"]],
             ["twin-id", "twin-id"],
         )
+
+    def test_gc_three_duplicate_copies_listed_once(self) -> None:
+        self.write_snapshot([days_ago(400, id="twin-id")] * 3)
+        report = self.publish([])
+        self.assertEqual(self.kept(report, "duplicate_id"), ["twin-id"])
+        self.assertEqual(len(self.read_snapshot()["lessons"]), 3)
+
+    # --- fuzz-находка: id с пробелами нормализуется и в GC -----------------
+
+    def test_gc_spaced_id_eligible_is_not_removed(self) -> None:
+        # "  spaced  " retrieval нормализует в "spaced" и считает eligible;
+        # GC не должен удалять запись как «чужой» id (fuzz-находка).
+        self.write_snapshot([days_ago(400, id="  spaced  ", ttl_days=1000)])
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]],
+            ["  spaced  "],
+        )
+
+    def test_gc_spaced_id_duplicate_counts_as_duplicate(self) -> None:
+        # "  spaced  " и "spaced" — один id после нормализации: обе копии
+        # защищены правилом duplicate_id, а причина перечисляет id один раз.
+        self.write_snapshot(
+            [days_ago(400, id="  spaced  "), days_ago(400, id="spaced")]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "duplicate_id"), ["spaced"])
+
+    def test_gc_spaced_id_removed_and_kept_ids_normalized(self) -> None:
+        self.write_snapshot(
+            [days_ago(400, id="  gone  "), days_ago(100, id="  old  ")]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], ["gone"])
+        self.assertEqual(self.kept(report, "retention"), ["old"])
 
     def test_gc_only_touches_original_snapshot_ids(self) -> None:
         # Draft-урок этого прогона в GC не участвует, даже если он давно просрочен.
@@ -1149,6 +1438,7 @@ class SnapshotGcTest(MemoryHarness):
             {
                 "gc_error",
                 "no_valid_lessons",
+                "last_lesson_floor",
                 "duplicate_id",
                 "outcome_blocked",
                 "invalid_created_at",
@@ -1227,6 +1517,222 @@ class SnapshotGcTest(MemoryHarness):
         for ids in report["gc"]["kept_by_reason"].values():
             self.assertEqual(ids, [])
         self.assertFalse(self.snapshot.exists())
+
+    # --- T67: kept_by_reason без report-only дублей ---------------------
+
+    def test_gc_duplicate_id_wins_over_outcome_blocked(self) -> None:
+        # Один id одновременно под duplicate_id и outcome_blocked: в отчёте
+        # остаётся только duplicate_id (приоритет по GC_REASONS).
+        self.write_snapshot(
+            [
+                days_ago(400, id="twin-id", outcomes={"successes": 0}),
+                days_ago(400, id="twin-id", outcomes={"successes": 0}),
+            ]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "duplicate_id"), ["twin-id"])
+        self.assertEqual(self.kept(report, "outcome_blocked"), [])
+
+    def test_merge_kept_by_reason_keeps_one_reason_per_id(self) -> None:
+        # Комбинации из разных копий/раундов разрешаются по приоритету:
+        # duplicate_id > outcome_blocked, retention > superseded_by_removed.
+        merged = assemble_kept_by_reason(
+            [
+                (0, "x", "outcome_blocked"),
+                (1, "x", "duplicate_id"),
+                (2, "y", "superseded_by_removed"),
+                (3, "y", "retention"),
+            ]
+        )
+        self.assertEqual(merged["duplicate_id"], ["x"])
+        self.assertEqual(merged["outcome_blocked"], [])
+        self.assertEqual(merged["retention"], ["y"])
+        self.assertEqual(merged["superseded_by_removed"], [])
+
+    def test_removed_in_later_round_absent_from_all_reasons(self) -> None:
+        # A <- B <- C, все кандидаты: раунд 1 защищает A, раунд 2 удаляет его.
+        # Удалённый в раунде 2 id не должен остаться ни в одной причине.
+        self.write_snapshot(
+            [
+                days_ago(500, id="chain-a"),
+                days_ago(400, id="chain-b", ttl_days=1000, supersedes="chain-a"),
+                days_ago(300, id="chain-c", supersedes="chain-b"),
+            ]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], ["chain-c", "chain-a"])
+        for reason, ids in report["gc"]["kept_by_reason"].items():
+            self.assertNotIn("chain-a", ids, reason)
+
+    # --- T67: snapshot-hint честен относительно GC ---------------------
+
+    def test_superseded_hint_truthful_old_lesson_removed(self) -> None:
+        # База подсказки: обычный superseded-урок старше 180 дней удаляется.
+        self.write_snapshot(
+            [
+                days_ago(400, id="target-id", ttl_days=1000),
+                days_ago(10, id="newer-id", supersedes="target-id"),
+            ]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], ["target-id"])
+
+    def test_superseded_hint_does_not_promise_removal_when_blocked(self) -> None:
+        # outcomes.successes=0 держит урок вечно: подсказка не обещает удаление.
+        self.write_snapshot(
+            [
+                days_ago(
+                    400, id="target-id", ttl_days=1000, outcomes={"successes": 0}
+                ),
+                days_ago(10, id="newer-id", supersedes="target-id"),
+            ]
+        )
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "outcome_blocked"), ["target-id"])
+
+    # --- T67: last_lesson_floor (opt-in, дефолт off) ---------------------
+
+    def test_floor_off_by_default_removes_old_lesson(self) -> None:
+        self.write_snapshot([days_ago(400, id="old-id")])
+        report = self.publish([])
+        self.assertEqual(report["gc"]["removed"], ["old-id"])
+        self.assertEqual(self.kept(report, "last_lesson_floor"), [])
+
+    def test_floor_on_keeps_single_old_lesson_with_reason(self) -> None:
+        self.write_snapshot([days_ago(400, id="old-id")])
+        report = self.publish([], last_lesson_floor=True)
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "last_lesson_floor"), ["old-id"])
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]], ["old-id"]
+        )
+        self.assertTrue(report["noop"])
+
+    def test_floor_on_two_old_keeps_last_removes_other(self) -> None:
+        self.write_snapshot([days_ago(400, id="old-1"), days_ago(400, id="old-2")])
+        report = self.publish([], last_lesson_floor=True)
+        # Последний по порядку снапшота защищён floor'ом, второй удалён.
+        self.assertEqual(report["gc"]["removed"], ["old-1"])
+        self.assertEqual(self.kept(report, "last_lesson_floor"), ["old-2"])
+        self.assertEqual(
+            [item["id"] for item in self.read_snapshot()["lessons"]], ["old-2"]
+        )
+
+    def test_floor_does_not_mask_no_valid_lessons(self) -> None:
+        self.write_snapshot([{"id": "broken-one", "x": 1}, {"id": "broken-two"}])
+        report = self.publish([], last_lesson_floor=True)
+        self.assertEqual(
+            self.kept(report, "no_valid_lessons"), ["broken-one", "broken-two"]
+        )
+        self.assertEqual(self.kept(report, "last_lesson_floor"), [])
+        self.assertEqual(report["gc"]["removed"], [])
+
+    def test_floor_flag_via_cli_env(self) -> None:
+        # env HARNESS_LAST_LESSON_FLOOR=1 включает floor без флага CLI.
+        self.write_snapshot([days_ago(400, id="old-id")])
+        self.draft.write_text(json.dumps({"lessons": []}), encoding="utf-8")
+        stdout = io.StringIO()
+        with mock.patch.dict(os.environ, {"HARNESS_LAST_LESSON_FLOOR": "1"}):
+            with contextlib.redirect_stdout(stdout):
+                self.assertEqual(
+                    main(
+                        [
+                            "publish",
+                            "--draft",
+                            str(self.draft),
+                            "--snapshot",
+                            str(self.snapshot),
+                            "--quarantine",
+                            str(self.quarantine),
+                        ]
+                    ),
+                    0,
+                )
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(
+            report["gc"]["kept_by_reason"]["last_lesson_floor"], ["old-id"]
+        )
+
+    def test_floor_no_cli_flag_overrides_env(self) -> None:
+        # --no-last-lesson-floor приоритетнее env HARNESS_LAST_LESSON_FLOOR=1.
+        self.write_snapshot([days_ago(400, id="old-id")])
+        self.draft.write_text(json.dumps({"lessons": []}), encoding="utf-8")
+        stdout = io.StringIO()
+        with mock.patch.dict(os.environ, {"HARNESS_LAST_LESSON_FLOOR": "1"}):
+            with contextlib.redirect_stdout(stdout):
+                self.assertEqual(
+                    main(
+                        [
+                            "publish",
+                            "--no-last-lesson-floor",
+                            "--draft",
+                            str(self.draft),
+                            "--snapshot",
+                            str(self.snapshot),
+                            "--quarantine",
+                            str(self.quarantine),
+                        ]
+                    ),
+                    0,
+                )
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["gc"]["removed"], ["old-id"])
+        self.assertEqual(report["gc"]["kept_by_reason"]["last_lesson_floor"], [])
+
+    def test_floor_cli_default_off(self) -> None:
+        # CLI-дефолт floor-флага выключен: без env и без флага урок удаляется.
+        self.write_snapshot([days_ago(400, id="old-id")])
+        self.draft.write_text(json.dumps({"lessons": []}), encoding="utf-8")
+        stdout = io.StringIO()
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key != "HARNESS_LAST_LESSON_FLOOR"
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            with contextlib.redirect_stdout(stdout):
+                rc = main(
+                    [
+                        "publish",
+                        "--draft",
+                        str(self.draft),
+                        "--snapshot",
+                        str(self.snapshot),
+                        "--quarantine",
+                        str(self.quarantine),
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["gc"]["removed"], ["old-id"])
+        self.assertEqual(report["gc"]["kept_by_reason"]["last_lesson_floor"], [])
+
+    def test_floor_guarantees_snapshot_not_retrieval(self) -> None:
+        # LOW ревью: floor возвращает урок в снапшот, но retrieval может его
+        # не отдать. Здесь legacy-запись (схемно невалидна, поэтому не
+        # кандидат GC) с валидной датой и supersedes держит old-id вне
+        # выдачи. Задокументированное ограничение, а не гарантия retrieval.
+        self.write_snapshot(
+            [
+                days_ago(400, id="old-id", ttl_days=1000),
+                {
+                    "id": "legacy",
+                    "supersedes": "old-id",
+                    "created_at": (NOW - timedelta(days=10)).isoformat(),
+                },
+            ]
+        )
+        report = self.publish([], last_lesson_floor=True)
+        self.assertEqual(report["gc"]["removed"], [])
+        self.assertEqual(self.kept(report, "last_lesson_floor"), ["old-id"])
+        snapshot = self.read_snapshot()["lessons"]
+        self.assertEqual(
+            [item.get("id") for item in snapshot], ["old-id", "legacy"]
+        )
+        self.assertEqual(MEMORY.eligible_lessons(snapshot, now=NOW), [])
 
 
 class SchemaParityTest(unittest.TestCase):
@@ -1425,6 +1931,281 @@ class FactsCommandTest(unittest.TestCase):
         self.assertEqual(
             report["verify_checks"], [{"name": "unit-tests", "ok": True}]
         )
+
+
+class KeptByReasonUniqueTest(unittest.TestCase):
+    """Fuzz-находка: причина перечисляет id один раз, порядок детерминирован."""
+
+    def test_assemble_dedupes_repeated_ids(self) -> None:
+        merged = assemble_kept_by_reason(
+            [
+                (0, "d-1", "duplicate_id"),
+                (1, "d-1", "duplicate_id"),
+                (2, "d-2", "retention"),
+                (3, "d-1", "duplicate_id"),
+                (4, "d-2", "retention"),
+            ]
+        )
+        self.assertEqual(merged["duplicate_id"], ["d-1"])
+        self.assertEqual(merged["retention"], ["d-2"])
+
+    def test_assemble_dedupes_no_id_placeholder(self) -> None:
+        merged = assemble_kept_by_reason(
+            [
+                (0, "<no-id>", "no_valid_lessons"),
+                (1, "<no-id>", "no_valid_lessons"),
+            ]
+        )
+        self.assertEqual(merged["no_valid_lessons"], ["<no-id>"])
+
+    def test_assemble_no_id_lands_in_one_reason_only(self) -> None:
+        # `<no-id>` — общий плейсхолдер, а не id: как и настоящий id, он
+        # попадает ровно в одну причину по приоритету, а не во все сразу.
+        merged = assemble_kept_by_reason(
+            [
+                (0, "<no-id>", "retention"),
+                (1, "<no-id>", "gc_error"),
+                (2, "<no-id>", "duplicate_id"),
+            ]
+        )
+        self.assertEqual(merged["gc_error"], ["<no-id>"])
+        self.assertEqual(merged["retention"], [])
+        self.assertEqual(merged["duplicate_id"], [])
+        reasons_with_no_id = [
+            reason for reason, ids in merged.items() if "<no-id>" in ids
+        ]
+        self.assertEqual(reasons_with_no_id, ["gc_error"])
+
+    def test_assemble_keeps_first_occurrence_order(self) -> None:
+        merged = assemble_kept_by_reason(
+            [
+                (0, "z", "retention"),
+                (1, "a", "retention"),
+                (2, "z", "retention"),
+            ]
+        )
+        self.assertEqual(merged["retention"], ["z", "a"])
+
+    def test_record_reason_keeps_highest_priority(self) -> None:
+        reasons: dict[int, str] = {}
+        record_reason(reasons, 0, "superseded_by_removed")
+        record_reason(reasons, 0, "retention")
+        self.assertEqual(reasons[0], "retention")
+        record_reason(reasons, 0, "duplicate_id")
+        self.assertEqual(reasons[0], "duplicate_id")
+        record_reason(reasons, 0, "outcome_blocked")  # lower priority: no change
+        self.assertEqual(reasons[0], "duplicate_id")
+
+
+class GcDifferentialTest(unittest.TestCase):
+    """Оптимизированный fixpoint обязан совпадать с наивным эталоном."""
+
+    def assert_same_gc(self, lessons: list, *, last_lesson_floor: bool = False) -> None:
+        expected_kept, expected = reference_gc(
+            lessons, MEMORY, NOW, last_lesson_floor=last_lesson_floor
+        )
+        kept, report = collect_garbage(
+            lessons, memory=MEMORY, now=NOW, last_lesson_floor=last_lesson_floor
+        )
+        context = f"lessons={lessons!r} floor={last_lesson_floor}"
+        self.assertEqual(kept, expected_kept, context)
+        self.assertEqual(report["removed"], expected["removed"], context)
+        self.assertEqual(
+            report["kept_by_reason"], expected["kept_by_reason"], context
+        )
+
+    def test_random_snapshots_match_reference(self) -> None:
+        rng = random.Random(20261222)
+        for _ in range(300):
+            self.assert_same_gc(
+                random_snapshot(rng, rng.randrange(0, 9)),
+                last_lesson_floor=rng.random() < 0.3,
+            )
+
+    def test_supersede_chains_match_reference(self) -> None:
+        rng = random.Random(77)
+        for n in (5, 10, 20):
+            for _ in range(3):
+                chain = supersede_chain(n)
+                for item in chain:
+                    if rng.random() < 0.2:
+                        item["ttl_days"] = 1000
+                    if rng.random() < 0.1:
+                        item["outcomes"] = {"successes": 0}
+                self.assert_same_gc(chain)
+
+    def test_mutual_supersedes_equal_dates_match_reference(self) -> None:
+        created = (NOW - timedelta(days=400)).isoformat()
+        self.assert_same_gc(
+            [
+                valid_lesson(id="mutual-a", created_at=created, supersedes="mutual-b"),
+                valid_lesson(id="mutual-b", created_at=created, supersedes="mutual-a"),
+            ]
+        )
+
+    def test_spaced_ids_match_reference(self) -> None:
+        # id с пробелами: нормализация в eligible/duplicate/removed/kept
+        # обязана совпадать с эталоном.
+        self.assert_same_gc([days_ago(400, id="  spaced  ", ttl_days=1000)])
+        self.assert_same_gc(
+            [days_ago(400, id="  spaced  "), days_ago(400, id="spaced")]
+        )
+        self.assert_same_gc(
+            [
+                days_ago(400, id="  spaced  ", ttl_days=1000),
+                days_ago(10, id="newer-id", supersedes="spaced"),
+            ]
+        )
+
+
+class CountingMemory:
+    """Обёртка: сколько записей всего ушло в eligible_lessons."""
+
+    def __init__(self, base) -> None:
+        self.base = base
+        self.records_scanned = 0
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def eligible_lessons(self, lessons, *, now=None, report=None):
+        self.records_scanned += len(lessons)
+        return self.base.eligible_lessons(lessons, now=now, report=report)
+
+
+class GcFixpointPerformanceTest(unittest.TestCase):
+    """Fuzz-находка: цепочка просроченных supersedes не должна быть O(n³)."""
+
+    def test_supersede_chain_does_not_rescan_whole_snapshot(self) -> None:
+        n = 400
+        counter = CountingMemory(MEMORY)
+        kept, report = collect_garbage(supersede_chain(n), memory=counter, now=NOW)
+        # Наивный fixpoint звал eligible_lessons на весь remaining каждый раунд
+        # (≈ n²/2 записей); инкрементальный — одну базовую проверку на запись.
+        self.assertLessEqual(counter.records_scanned, 4 * n)
+        self.assertEqual(len(kept) + len(report["removed"]), n)
+
+
+class EnvAssignmentRedactionTest(unittest.TestCase):
+    """Fuzz-находка: _ENV_ASSIGNMENT не должен квадратично бэктрекаться."""
+
+    # Дооптимизационный вид регекса - эталон семантики редактирования.
+    # Класс значения записан как `[^]...]`: литеральный `]` стоит первым после
+    # `^` (так его читает и Python re), поэтому единственный escape в нём -
+    # кавычка, а закрывающая скобка класса - последний символ. Набор исключений
+    # тот же, что в исходной записи `[^\s,;&}\])\"']`.
+    LEGACY = re.compile(
+        r"([A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PRIVATE_KEY)[A-Za-z0-9_.-]*"
+        r"\s*[=:]\s*)"
+        r"(\"[^\"\n]*\"|'[^'\n]*'|[^]\s,;&})\"']+)",
+        re.IGNORECASE,
+    )
+
+    def corpus(self) -> list[str]:
+        samples = [
+            "NVIDIA_API_KEY=nvapi-123",
+            "MYTOKENX=abc",
+            "xKEY=y",
+            "KEY=",
+            "KEY=, TOKEN=x",
+            "A=KEY=x",
+            "KEY: value",
+            "pre MY TOKEN = 'quoted value' post",
+            'KEY="unterminated',
+            'KEY="ok" tail',
+            "KEY=a=b=c",
+            "KEY=val;}",
+            "foo-key=bar",
+            "private_key=sekrit",
+            "PRIVATE-KEY: xyz",
+            "key=1 key=2",
+            "KEY\n=1",
+            "KEY =  spaced",
+            "KEY= spaced",
+            "no marker=1",
+            "KEYY=1",
+            "KKEY=1",
+            "-KEY=1",
+            "KEY-=1",
+            "KEY= \n next",
+            "TOKEN=\"\"",
+            "SECRET=''x",
+            # Скобки/кавычки: класс значения не должен «закрываться» раньше
+            # времени ни в эталоне, ни в оптимизированном регексе.
+            "KEY=[abc]}",
+            "KEY='['",
+            'KEY=")"',
+            "TOKEN=}x)",
+            "KEY=]foo",
+            "KEY=\"(\" tail",
+        ]
+        rng = random.Random(20261222)
+        alphabet = "ABKEYTOKENSRCPWD_-=: '\",;&}])x9\n"
+        for _ in range(3000):
+            samples.append(
+                "".join(
+                    rng.choice(alphabet) for _ in range(rng.randrange(0, 40))
+                )
+            )
+        return samples
+
+    def test_legacy_reference_is_wellformed(self) -> None:
+        # Ревью #997 утверждало, что LEGACY не компилируется (re.error на
+        # несбалансированной скобке). Это не воспроизводится, но инвариант
+        # эталона стоит пинить явно: он обязан компилироваться и иметь ровно
+        # две группы (ключ с разделителем + значение).
+        self.assertEqual(self.LEGACY.groups, 2)
+        self.assertTrue(self.LEGACY.flags & re.IGNORECASE)
+
+    def test_legacy_reference_pins_editing_semantics(self) -> None:
+        # Голден-кейсы фиксируют сам эталон, а не только его совпадение с
+        # новым регексом: «подогнать» LEGACY под реализацию нельзя незаметно.
+        cases = {
+            "NVIDIA_API_KEY=nvapi-123": "NVIDIA_API_KEY=***",
+            "pre MY TOKEN = 'quoted value' post": "pre MY TOKEN = *** post",
+            'KEY="unterminated': 'KEY="unterminated',
+            "KEY=a=b=c": "KEY=***",
+            "no marker=1": "no marker=1",
+            "A=KEY=x": "A=KEY=***",
+            "KEY=val;}": "KEY=***;}",
+            "KEY=[abc]}": "KEY=***]}",
+            "KEY='['": "KEY=***",
+            'KEY=")"': "KEY=***",
+            "TOKEN=}x)": "TOKEN=}x)",
+            "KEY=]foo": "KEY=]foo",
+        }
+        for sample, expected in cases.items():
+            self.assertEqual(
+                self.LEGACY.sub(lambda m: m.group(1) + "***", sample),
+                expected,
+                repr(sample),
+            )
+
+    def test_linear_regex_matches_legacy_on_corpus(self) -> None:
+        for sample in self.corpus():
+            self.assertEqual(
+                _ENV_ASSIGNMENT.sub("***", sample),
+                self.LEGACY.sub("***", sample),
+                repr(sample),
+            )
+
+    def test_long_invalid_text_does_not_backtrack_quadratically(self) -> None:
+        text = "A" * 100_000
+        start = time.perf_counter()
+        out = redact_quarantine_text(text)
+        elapsed = time.perf_counter() - start
+        self.assertEqual(out, text)
+        # До фикса: ~189с на 100k. После: миллисекунды; порог с большим запасом.
+        self.assertLess(elapsed, 5.0)
+
+    def test_long_text_with_secret_still_redacted(self) -> None:
+        text = "A" * 50_000 + " NVIDIA_API_KEY=hunter2 " + "B" * 50_000
+        start = time.perf_counter()
+        out = redact_quarantine_text(text)
+        elapsed = time.perf_counter() - start
+        self.assertNotIn("hunter2", out)
+        self.assertIn("NVIDIA_API_KEY=***", out)
+        self.assertLess(elapsed, 5.0)
 
 
 if __name__ == "__main__":
