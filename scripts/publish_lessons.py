@@ -1019,6 +1019,11 @@ def publish(
     тестами: retention GC и версия снапшота считаются от одного момента.
     `last_lesson_floor` (opt-in, дефолт off) передаётся в GC: не удалять
     последний remaining valid урок.
+
+    Снапшот больше MAX_LESSONS отклоняется ещё ДО GC (см. ранний кап ниже):
+    GC на таком снапшоте может идти минутами, а публиковать его без
+    сокращения всё равно нельзя. Для снапшотов в пределе точный кап
+    (remaining + valid) по-прежнему считается после GC.
     """
     memory = load_validator(work_scripts)
     now = now or datetime.now(timezone.utc)
@@ -1045,6 +1050,18 @@ def publish(
         content_owner_lessons=content_owner_lessons,
     )
     quarantined = quarantine(bad, quarantine_dir)
+
+    # Ранний кап до GC (perf-наблюдение фаззинга): GC на снапшоте больше
+    # MAX_LESSONS может идти минутами (10k supersedes-цепочка = 134.9s), а
+    # сверх-капный снапшот всё равно нельзя опубликовать без сокращения.
+    # Отказываем сразу, не запуская GC. Точный кап после GC (remaining +
+    # valid) ниже сохраняется для снапшотов в пределе: GC может освободить
+    # место, и снапшот ровно на MAX_LESSONS по-прежнему проходит.
+    if len(snapshot["lessons"]) > MAX_LESSONS:
+        raise HarnessError(
+            f"snapshot would exceed {MAX_LESSONS} lessons "
+            f"({len(snapshot['lessons'])} in snapshot); refusing before GC"
+        )
 
     # F6: GC только исходного снапшота; draft-уроки в нём не участвуют.
     remaining, gc_report = collect_garbage(

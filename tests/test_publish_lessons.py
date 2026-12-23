@@ -448,6 +448,30 @@ class PublishTest(unittest.TestCase):
         with self.assertRaisesRegex(HarnessError, "exceed 1000"):
             self.publish()
 
+    def test_snapshot_over_cap_fails_before_gc(self) -> None:
+        # Perf-наблюдение фаззинга: GC гонялся ДО проверки капа MAX_LESSONS,
+        # поэтому рукописный снапшот на 10k тратил 134.9s до HarnessError.
+        # Теперь сверх-капный снапшот отклоняется сразу, GC не вызывается.
+        self.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot.write_text(
+            json.dumps(
+                {
+                    "version": "filled",
+                    "lessons": [
+                        valid_lesson(id=f"filler-{i}", symptom=f"filler symptom {i}")
+                        for i in range(5)
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch("scripts.publish_lessons.MAX_LESSONS", 4), mock.patch(
+            "scripts.publish_lessons.collect_garbage"
+        ) as gc:
+            with self.assertRaisesRegex(HarnessError, "exceed 4"):
+                self.publish()
+        gc.assert_not_called()
+
     def test_validator_falls_back_to_bundled_module(self) -> None:
         # В fah-shell structured_memory.py лежит в scripts/ этого же репо:
         # несуществующий work_scripts не мешает загрузке (fail-open к соседу).
