@@ -44,29 +44,66 @@ class Harness2LabWorkflowTest(unittest.TestCase):
         self.assertIn("inputs.mode == 'run' && inputs.confirm != 'run-harness2'", self.text)
         self.assertIn("run-harness2", self.text)
 
+    def test_bench_mode_requires_confirm(self) -> None:
+        options = self.on["workflow_dispatch"]["inputs"]["mode"]["options"]
+        self.assertIn("bench", options)
+        self.assertIn("inputs.mode == 'bench' && inputs.confirm != 'bench-ab'", self.text)
+        self.assertIn("bench-ab", self.text)
+
     def test_inputs_not_interpolated_into_run_script(self) -> None:
         # Вызов скрипта только через $MODE, не через inputs напрямую (CV103).
         self.assertIn('bash scripts/harness2_lab.sh "$MODE"', self.text)
         self.assertNotIn('bash scripts/harness2_lab.sh "${{ inputs.mode }}"', self.text)
 
-    def test_nvidia_secret_only_in_model_run_step(self) -> None:
+    def test_nvidia_secret_only_in_model_steps(self) -> None:
         secret_steps = [
             step
             for step in self.steps
             if "NVIDIA_API_KEY" in (step.get("env") or {})
         ]
-        self.assertEqual(len(secret_steps), 1)
-        run_step = secret_steps[0]
-        self.assertIn("inputs.mode == 'run'", run_step.get("if", ""))
+        self.assertEqual(len(secret_steps), 2)
+        for step in secret_steps:
+            self.assertEqual(
+                step["env"]["NVIDIA_API_KEY"], "${{ secrets.NVIDIA_API_KEY }}"
+            )
+            self.assertIn("inputs.mode ==", step.get("if", ""))
+        guarded = {step.get("if") for step in secret_steps}
         self.assertEqual(
-            run_step["env"]["NVIDIA_API_KEY"],
-            "${{ secrets.NVIDIA_API_KEY }}",
+            guarded,
+            {"${{ inputs.mode == 'run' }}", "${{ inputs.mode == 'bench' }}"},
         )
 
         setup_check = self._step("Harness² lab setup/check")
         self.assertNotIn("NVIDIA_API_KEY", setup_check.get("env") or {})
-        self.assertIn("inputs.mode != 'run'", setup_check.get("if", ""))
+        self.assertIn("inputs.mode != 'run' && inputs.mode != 'bench'", setup_check.get("if", ""))
         self.assertNotIn("HARNESS2_JUDGE_API_KEY", setup_check.get("env") or {})
+
+    def test_bench_runs_pinned_subset_and_uploads_report(self) -> None:
+        step = self._step("A/B benchmark model run")
+        self.assertIn("inputs.mode == 'bench'", step["if"])
+        self.assertNotIn("${{ inputs.", step["run"])
+        self.assertIn("python3 scripts/ab_benchmark.py run-lab", step["run"])
+        self.assertIn("--subset benchmarks/ab_subset.json", step["run"])
+        self.assertIn("--strict", step["run"])
+        self.assertIn("ab-benchmark-report.json", step["run"])
+        self.assertIn("ab-benchmark-report.md", step["run"])
+
+        upload = self._step("Upload A/B benchmark report")
+        self.assertEqual(upload["uses"], "actions/upload-artifact@v4")
+        self.assertTrue(upload["with"]["name"].startswith("ab-benchmark-report"))
+        paths = [p.strip() for p in upload["with"]["path"].splitlines() if p.strip()]
+        self.assertEqual(
+            paths,
+            [
+                ".harness-state/ab-benchmark/ab-benchmark-report.json",
+                ".harness-state/ab-benchmark/ab-benchmark-report.md",
+            ],
+        )
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+        self.assertIn("inputs.mode == 'bench'", upload["if"])
+
+    def test_bench_job_runs_only_on_main_ref(self) -> None:
+        self.assertEqual(self.doc["jobs"]["lab"]["if"], "github.ref == 'refs/heads/main'")
 
     def test_judge_base_url_and_no_separate_judge_secret(self) -> None:
         self.assertIn("HARNESS2_JUDGE_BASE_URL: https://integrate.api.nvidia.com/v1", self.text)

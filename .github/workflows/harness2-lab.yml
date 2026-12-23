@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "setup (зависимости), check (без модели), demo (без модели), run (k=1 + judge)"
+        description: "setup (зависимости), check (без модели), demo (без модели), run (k=1 + judge), bench (A/B benchmark)"
         required: true
         type: choice
-        options: [check, setup, demo, run]
+        options: [check, setup, demo, run, bench]
         default: check
       offline:
         description: "1 = offline: без clone/fetch/install, только проверка снапшота"
@@ -44,7 +44,7 @@ on:
         type: string
         default: "1"
       confirm:
-        description: "Для run обязательно `run-harness2`; setup/check можно пусто"
+        description: "Для run обязательно `run-harness2`, для bench — `bench-ab`; setup/check можно пусто"
         required: false
         type: string
         default: ""
@@ -74,6 +74,12 @@ jobs:
           echo "::error::для mode=run нужен confirm=run-harness2"
           exit 1
 
+      - name: Confirm gate (bench)
+        if: ${{ inputs.mode == 'bench' && inputs.confirm != 'bench-ab' }}
+        run: |
+          echo "::error::для mode=bench нужен confirm=bench-ab"
+          exit 1
+
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -97,7 +103,7 @@ jobs:
 
       # setup/check/demo выполняются отдельным step без model credentials.
       - name: Harness² lab setup/check
-        if: ${{ inputs.mode != 'run' }}
+        if: ${{ inputs.mode != 'run' && inputs.mode != 'bench' }}
         env:
           MODE: ${{ inputs.mode }}
           HARNESS2_OFFLINE: ${{ inputs.offline }}
@@ -129,6 +135,29 @@ jobs:
           HARNESS2_LAB_DIR: .harness-state/harness2-lab
         run: bash scripts/harness2_lab.sh "$MODE"
 
+      # A/B benchmark (#195): один и тот же subset-пин (model/seed/base SHA)
+      # для baseline и retrieved, отчёт JSON+MD и строгая проверка пинов.
+      # Это платный model-run: dispatch только вручную с confirm=bench-ab.
+      - name: A/B benchmark model run
+        if: ${{ inputs.mode == 'bench' }}
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          OFFLINE: ${{ inputs.offline }}
+          HARNESS2_JUDGE_MODEL: ${{ inputs.judge_model }}
+          HARNESS2_JUDGE_BASE_URL: https://integrate.api.nvidia.com/v1
+          HARNESS2_LAB_DIR: .harness-state/harness2-lab
+        run: |
+          args=(
+            --subset benchmarks/ab_subset.json
+            --report .harness-state/ab-benchmark/ab-benchmark-report.json
+            --markdown .harness-state/ab-benchmark/ab-benchmark-report.md
+            --strict
+          )
+          if [ "$OFFLINE" = "0" ]; then
+            args+=(--online)
+          fi
+          python3 scripts/ab_benchmark.py run-lab "${args[@]}"
+
       # Загружаются только явно sanitized-файлы текущего run. Raw directory
       # (.raw) и всё дерево runs/ намеренно не публикуются. Манифест
       # генерируется metadata-only и проходит ту же fail-closed redaction.
@@ -143,6 +172,18 @@ jobs:
             .harness-state/harness2-lab/runs/${{ github.run_id }}-${{ github.run_attempt }}/jb/sanitized/report.txt
             .harness-state/harness2-lab/runs/${{ github.run_id }}-${{ github.run_attempt }}/jb/sanitized/harness2-report.json
             .harness-state/harness2-lab/runs/${{ github.run_id }}-${{ github.run_attempt }}/lab-manifest.json
+          if-no-files-found: error
+
+      # Benchmark-отчёт публикуется даже при падении прогона (always), но
+      # только для bench: JSON+MD из фиксированного пути, без raw lab-дерева.
+      - name: Upload A/B benchmark report
+        if: ${{ always() && inputs.mode == 'bench' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ab-benchmark-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .harness-state/ab-benchmark/ab-benchmark-report.json
+            .harness-state/ab-benchmark/ab-benchmark-report.md
           if-no-files-found: error
 
       # Demo не вызывает моделей: публикуются только sanitized demo-файлы.
@@ -198,5 +239,11 @@ jobs:
               echo '```json'
               cat "$MANIFEST"
               echo '```'
+            fi
+            BENCH_MD=".harness-state/ab-benchmark/ab-benchmark-report.md"
+            if [ -f "$BENCH_MD" ]; then
+              echo ""
+              echo "### A/B benchmark report (ab-benchmark-report.md)"
+              cat "$BENCH_MD"
             fi
           } >> "$GITHUB_STEP_SUMMARY"

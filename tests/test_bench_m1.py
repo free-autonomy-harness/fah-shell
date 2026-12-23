@@ -673,15 +673,20 @@ class WorkflowM1Test(unittest.TestCase):
                 self.assertEqual(env["HARNESS2_OFFLINE"], "${{ inputs.offline }}")
                 self.assertEqual(env["HARNESS2_SEED"], "${{ inputs.seed }}")
 
-    def test_nvidia_secret_only_in_run_step(self):
+    def test_nvidia_secret_only_in_model_steps(self):
         secret_steps = [
             step for step in self.steps if "NVIDIA_API_KEY" in (step.get("env") or {})
         ]
-        self.assertEqual(len(secret_steps), 1)
-        self.assertIn("inputs.mode == 'run'", secret_steps[0].get("if", ""))
-        non_run = self._step("Harness² lab setup/check")
-        self.assertIn("inputs.mode != 'run'", non_run.get("if", ""))
-        self.assertNotIn("NVIDIA_API_KEY", non_run.get("env") or {})
+        # Два платных режима: run (одна задача+judge) и bench (A/B benchmark).
+        self.assertEqual(len(secret_steps), 2)
+        self.assertEqual(
+            sorted(step.get("if", "") for step in secret_steps),
+            ["${{ inputs.mode == 'bench' }}", "${{ inputs.mode == 'run' }}"],
+        )
+        non_model = self._step("Harness² lab setup/check")
+        self.assertIn("inputs.mode != 'run'", non_model.get("if", ""))
+        self.assertIn("inputs.mode != 'bench'", non_model.get("if", ""))
+        self.assertNotIn("NVIDIA_API_KEY", non_model.get("env") or {})
 
     def test_demo_upload_contains_only_sanitized_files(self):
         upload = self._step("Upload sanitized demo artifacts")
