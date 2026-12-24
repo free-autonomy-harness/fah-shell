@@ -83,6 +83,27 @@ class RedactTest(unittest.TestCase):
         self.assertTrue(shell_support.is_secret_key("AWS_SECRET_ACCESS_KEY"))
         self.assertFalse(shell_support.is_secret_key("successes"))
 
+    def test_redact_text_masks_indexed_secret_env_vars(self) -> None:
+        env = {
+            "NVIDIA_API_KEY_2": "nvidia-indexed-secret-2",
+            "SUBQ_API_KEY_2": "subq-indexed-secret-2",
+            "CUSTOM_TOKEN_10": "custom-indexed-token-10",
+            "FOO_BAR_1": "non-secret-foo-bar-1",
+        }
+        text = (
+            "n=nvidia-indexed-secret-2 "
+            "s=subq-indexed-secret-2 "
+            "c=custom-indexed-token-10 "
+            "f=non-secret-foo-bar-1"
+        )
+        with mock.patch.dict("os.environ", env, clear=True):
+            out = redact_text(text)
+        self.assertNotIn("nvidia-indexed-secret-2", out)
+        self.assertNotIn("subq-indexed-secret-2", out)
+        self.assertNotIn("custom-indexed-token-10", out)
+        self.assertIn("non-secret-foo-bar-1", out)
+        self.assertEqual(out, "n=*** s=*** c=*** f=non-secret-foo-bar-1")
+
 
 class ReadLimitedTest(unittest.TestCase):
     """Raw-ответ читается с лимитом, а не целиком в память."""
