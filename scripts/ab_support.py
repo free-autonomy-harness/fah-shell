@@ -46,6 +46,7 @@ QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret)=)"
     r"[^&\s\"'`<>]+"
 )
+_INDEXED_ENV_SUFFIX_RE = re.compile(r"_[0-9]+$")
 
 
 def redact_text(value: Any) -> str:
@@ -53,7 +54,7 @@ def redact_text(value: Any) -> str:
     text = str(value or "")
     seen: set[str] = set()
     for name, secret in os.environ.items():
-        upper = name.upper()
+        upper = _INDEXED_ENV_SUFFIX_RE.sub("", name.upper())
         if not (
             upper.endswith(("_TOKEN", "_KEY", "_SECRET", "_PRIVATE_KEY"))
             or upper in {"GH_TOKEN", "GITHUB_TOKEN", "APP_PRIVATE_KEY"}
