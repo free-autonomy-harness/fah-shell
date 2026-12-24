@@ -5,8 +5,9 @@
 - inputs не интерполируются в run-скрипты, а идут через env;
 - GH_TOKEN — только read-only App token существующего pattern
   (core/lessons facts-путь): permission-actions: read и ничего больше;
-- NVIDIA_API_KEY виден ровно одному отдельному opt-in шагу, который
-  без ключа падает до вызова CLI;
+- Q2-ключи NVIDIA (allowlist чётных NVIDIA_API_KEY_2..16, без toJSON(secrets)
+  и без Q1 NVIDIA_API_KEY) видны ровно одному отдельному opt-in шагу, который
+  без живого Q2-ключа падает через scripts/key_select.py до вызова CLI;
 - facts-шаг не передаёт --model; публикация/запись в репо отсутствует;
 - upload содержит только redacted facts/report из memory-stage-out/.
 
@@ -178,29 +179,92 @@ class MemoryFactsWorkflowTest(unittest.TestCase):
         )
 
     def test_nvidia_secret_only_in_separate_model_step(self) -> None:
+        self.assertNotIn("tojson(secrets)", self.text.lower())
         secret_steps = [
             step
             for step in self.steps
-            if "NVIDIA_API_KEY" in (step.get("env") or {})
+            if any(k.startswith("NVIDIA_API_KEY") for k in (step.get("env") or {}))
         ]
         self.assertEqual(len(secret_steps), 1)
         model_step = secret_steps[0]
         self.assertEqual(model_step["name"], "Extract lesson draft (model opt-in)")
-        self.assertEqual(
-            model_step["env"]["NVIDIA_API_KEY"], "${{ secrets.NVIDIA_API_KEY }}"
-        )
+        env = model_step["env"]
+        expected_q2 = [f"NVIDIA_API_KEY_{n}" for n in range(2, 17, 2)]
+        actual_nvidia = [k for k in env if k.startswith("NVIDIA_API_KEY")]
+        self.assertEqual(actual_nvidia, expected_q2)
+        for key in expected_q2:
+            self.assertEqual(env[key], f"${{{{ secrets.{key} }}}}")
+        self.assertNotIn("NVIDIA_API_KEY", env)
         self.assertIn("inputs.use_model", model_step.get("if", ""))
         facts = self._step("Facts from run (no model)")
-        self.assertNotIn("NVIDIA_API_KEY", facts.get("env") or {})
-        self.assertNotIn("NVIDIA_API_KEY", self.job.get("env") or {})
+        self.assertFalse(
+            any(k.startswith("NVIDIA_API_KEY") for k in (facts.get("env") or {}))
+        )
+        self.assertFalse(
+            any(k.startswith("NVIDIA_API_KEY") for k in (self.job.get("env") or {}))
+        )
         self.assertNotIn("if", facts)
 
     def test_model_step_fails_closed_before_cli(self) -> None:
         run = self._step("Extract lesson draft (model opt-in)")["run"]
-        guard = run.index('[ -z "${NVIDIA_API_KEY:-}" ]')
+        guard = run.index("scripts/key_select.py select")
         cli = run.index("scripts/extract_lesson.py")
         self.assertLess(guard, cli)
+        self.assertIn("--provider nvidia", run)
+        self.assertIn("--queue service", run)
+        self.assertIn("--config fah.config.yml", run)
         self.assertIn("--model \"$MODEL_NAME\"", run)
+
+    def test_q2_key_selector_rejects_q1_and_accepts_q2_without_leaking_value(self) -> None:
+        base_env = clean_env()
+        q1_only = {
+            **base_env,
+            "NVIDIA_API_KEY": FAKE_SECRET,
+            "NVIDIA_API_KEY_3": FAKE_SECRET,
+        }
+        fail_proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "key_select.py"),
+                "select",
+                "--provider",
+                "nvidia",
+                "--queue",
+                "service",
+                "--discriminator",
+                RUN_ID,
+                "--config",
+                str(ROOT / "fah.config.yml"),
+            ],
+            capture_output=True,
+            text=True,
+            env=q1_only,
+        )
+        self.assertNotEqual(fail_proc.returncode, 0)
+        self.assertNotIn(FAKE_SECRET, fail_proc.stdout + fail_proc.stderr)
+
+        q2_env = {**base_env, "NVIDIA_API_KEY_4": FAKE_SECRET}
+        ok_proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "key_select.py"),
+                "select",
+                "--provider",
+                "nvidia",
+                "--queue",
+                "service",
+                "--discriminator",
+                RUN_ID,
+                "--config",
+                str(ROOT / "fah.config.yml"),
+            ],
+            capture_output=True,
+            text=True,
+            env=q2_env,
+        )
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+        self.assertEqual(ok_proc.stdout.strip(), "NVIDIA_API_KEY_4")
+        self.assertNotIn(FAKE_SECRET, ok_proc.stdout + ok_proc.stderr)
 
     def test_facts_step_is_facts_only(self) -> None:
         run = self._step("Facts from run (no model)")["run"]
@@ -365,7 +429,9 @@ class MemoryFactsCliTest(unittest.TestCase):
                 "call_nvidia",
                 side_effect=AssertionError("model must not be called"),
             ), mock.patch.dict(
-                os.environ, {"NVIDIA_API_KEY": FAKE_SECRET}, clear=False
+                os.environ,
+                {"NVIDIA_API_KEY": FAKE_SECRET, "NVIDIA_API_KEY_2": FAKE_SECRET},
+                clear=False,
             ):
                 code = extractor.main(
                     ["--artifact-dir", str(artifact), "--facts-out", str(facts_out)]
