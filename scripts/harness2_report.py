@@ -73,6 +73,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -116,7 +117,13 @@ _MIN_EXPLICIT_SECRET_LEN = 4
 _SHAPE_RES = [
     re.compile(r"nvapi-[A-Za-z0-9_\-]{8,}"),
     re.compile(r"sk-[A-Za-z0-9_\-]{8,}"),
-    re.compile(r"Bearer\s+[A-Za-z0-9._\-]{8,}"),
+    re.compile(r"ghp_[A-Za-z0-9_]{8,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{8,}"),
+    re.compile(r"xox[baprs]-[A-Za-z0-9\-]{8,}"),
+    re.compile(r"AKIA[0-9A-Z]{8,}"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"PRIVATE KEY"),
+    re.compile(r"Bearer\s+[A-Za-z0-9._\-]{8,}", re.IGNORECASE),
     re.compile(r"AIza[A-Za-z0-9_\-]{8,}"),
 ]
 
@@ -669,7 +676,12 @@ def scan(root: Path) -> dict:
         data, err = _read_json(path)
         if err or not isinstance(data, dict):
             continue
-        if wall_s is None and isinstance(data.get("wall_s"), (int, float)):
+        if (
+            wall_s is None
+            and isinstance(data.get("wall_s"), (int, float))
+            and not isinstance(data.get("wall_s"), bool)
+            and math.isfinite(data["wall_s"])
+        ):
             wall_s = float(data["wall_s"])
 
     # --- error strings --------------------------------------------------------
@@ -736,16 +748,21 @@ def scan(root: Path) -> dict:
 
 
 def _is_score_number(value) -> bool:
-    """Число, но не bool: True/False не являются счётом критериев."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """Число, но не bool: True/False, NaN и Infinity не являются счётом критериев."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _is_graded(row: dict) -> bool:
-    """Строка даёт дробь только при 0 <= n_passed <= n_criteria."""
+    """Строка даёт дробь только при конечных 0 <= n_passed <= n_criteria."""
     n_passed, n_criteria = row.get("n_passed"), row.get("n_criteria")
     if not (_is_score_number(n_passed) and _is_score_number(n_criteria)):
         return False
-    return n_criteria > 0 and 0 <= n_passed <= n_criteria
+    return math.isfinite(n_passed) and math.isfinite(n_criteria) and n_criteria > 0 and 0 <= n_passed <= n_criteria
 
 
 def _invalid_score_row(row: dict) -> bool:
@@ -756,7 +773,14 @@ def _invalid_score_row(row: dict) -> bool:
 
 
 def _frac(row: dict) -> float:
-    return float(row["n_passed"]) / float(row["n_criteria"])
+    n_passed = float(row["n_passed"])
+    n_criteria = float(row["n_criteria"])
+    if not (math.isfinite(n_passed) and math.isfinite(n_criteria)) or n_criteria <= 0:
+        raise ValueError("score components must be finite with positive n_criteria")
+    frac = n_passed / n_criteria
+    if not math.isfinite(frac):
+        raise ValueError("score fraction must be finite")
+    return frac
 
 
 def _task_rows(rows: list[dict]) -> list[dict]:
@@ -843,13 +867,20 @@ def _wall_seconds(root: Path, artifacts: dict) -> float | None:
                         ts = json.loads(line).get("timestamp")
                     except json.JSONDecodeError:
                         continue
-                    if isinstance(ts, (int, float)) and ts > 0:
+                    if (
+                        isinstance(ts, (int, float))
+                        and not isinstance(ts, bool)
+                        and math.isfinite(ts)
+                        and ts > 0
+                    ):
                         lo = ts if lo is None else min(lo, ts)
                         hi = ts if hi is None else max(hi, ts)
         except OSError:
             continue
     if lo is not None and hi is not None:
-        return round((hi - lo) / 1000.0, 1)
+        wall = round((hi - lo) / 1000.0, 1)
+        if math.isfinite(wall):
+            return wall
     # 2) mtime span of everything under root
     mtimes = []
     for path in _iter_files(root):
@@ -917,7 +948,7 @@ def default_runs_root(env: dict[str, str] | None = None) -> Path:
 
 
 def render_report(report: dict) -> str:
-    return redact_text(json.dumps(report, indent=2, ensure_ascii=False))
+    return redact_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
 
 
 def _exit_code(value: str) -> int:
@@ -954,16 +985,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.read is not None:
         data, err = _read_json(args.read)
         if err or not isinstance(data, dict):
-            print(f"read failed: {err or 'not a JSON object'}", file=sys.stderr)
+            print(redact_text(f"read failed: {err or 'not a JSON object'}"), file=sys.stderr)
             return 2
-        print(render_report(normalize_report(data)))
+        try:
+            print(render_report(normalize_report(data)))
+        except (TypeError, ValueError) as exc:
+            print(redact_text(f"read failed: {exc}"), file=sys.stderr)
+            return 2
         return 0
 
     if args.redact_file is not None:
         try:
             redact_file(args.redact_file)
         except (OSError, ValueError) as exc:
-            print(f"redact-file failed: {exc}", file=sys.stderr)
+            print(redact_text(f"redact-file failed: {exc}"), file=sys.stderr)
             return 2
         return 0
 
@@ -1026,13 +1061,17 @@ def main(argv: list[str] | None = None) -> int:
         judge_rc=args.judge_rc,
         report_rc=args.report_rc,
     )
-    rendered = render_report(report)
+    try:
+        rendered = render_report(report)
+    except (TypeError, ValueError) as exc:
+        print(redact_text(f"cannot render report: {exc}"), file=sys.stderr)
+        return 2
     if args.out:
         try:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(rendered + "\n", encoding="utf-8")
         except OSError as exc:
-            print(f"cannot write --out {args.out}: {exc}", file=sys.stderr)
+            print(redact_text(f"cannot write --out {args.out}: {exc}"), file=sys.stderr)
             return 2
     print(rendered)
     if args.strict and report.get("status") != "success":
