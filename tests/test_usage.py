@@ -4,9 +4,10 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from scripts import usage
 
@@ -366,6 +367,46 @@ class RenderTests(unittest.TestCase):
             )
             output = self.render(directory)
         self.assertIn("TOTAL", output)
+
+    def test_redacts_secrets_in_file_route_and_model(self) -> None:
+        file_secret = "nvapi-" + "B" * 24
+        route_secret = "nvapi-" + "C" * 24
+        model_secret = "ghp_" + "D" * 36
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            write_usage(
+                directory,
+                f"usage-{file_secret}.json",
+                {"route": route_secret, "model": model_secret, "api_calls": 1},
+            )
+            report = usage.aggregate(directory)
+            text_out = self.render(directory)
+            json_out = self.render(directory, "--json")
+
+        row = report["rows"][0]
+        for secret in (file_secret, route_secret, model_secret):
+            self.assertNotIn(secret, row["file"])
+            self.assertNotIn(secret, row["route"])
+            self.assertNotIn(secret, row["model"])
+            self.assertNotIn(secret, text_out)
+            self.assertNotIn(secret, json_out)
+        self.assertIn("***", row["file"])
+        self.assertIn("***", row["route"])
+        self.assertIn("***", row["model"])
+
+    def test_redacts_secret_in_stderr_on_serialization_error(self) -> None:
+        secret = "nvapi-" + "E" * 24
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            write_usage(directory, "usage.json", {"route": "r", "api_calls": 1})
+            err = io.StringIO()
+            with mock.patch.object(
+                usage.json, "dumps", side_effect=ValueError(f"bad {secret}")
+            ), redirect_stderr(err):
+                rc = usage.main(["--dir", str(directory), "--json"])
+        self.assertEqual(rc, 1)
+        self.assertNotIn(secret, err.getvalue())
+        self.assertIn("***", err.getvalue())
 
 
 if __name__ == "__main__":

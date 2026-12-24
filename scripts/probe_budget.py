@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -53,9 +54,22 @@ BUDGET_VARIABLE = "HARNESS_PROBE_BUDGET"
 #: Где по умолчанию лежит переменная (repo variables живут в core).
 DEFAULT_REPO = "free-autonomy-harness/fah-core"
 
+#: Допустимый формат GitHub-репозитория `owner/repo` (без path traversal `..`).
+REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
 
 class BudgetError(Exception):
     """Конфигурационная ошибка бюджета: fail-closed, exit 2."""
+
+
+def validate_repo(repo: str) -> str:
+    """Проверить формат `owner/repo` и отсутствие `..` (fail-closed)."""
+    if not isinstance(repo, str) or not REPO_RE.fullmatch(repo) or ".." in repo:
+        raise BudgetError(
+            f"invalid --repo {repo!r}: expected 'owner/repo' matching "
+            f"{REPO_RE.pattern} without '..'"
+        )
+    return repo
 
 
 def parse_budget(raw: str, source: str) -> int:
@@ -73,6 +87,7 @@ def parse_budget(raw: str, source: str) -> int:
 
 def budget_from_variable(repo: str, token: str | None = None) -> tuple[int, str]:
     """Бюджет из repo variable; любая неудача — BudgetError (fail-closed)."""
+    repo = validate_repo(repo)
     gh = GitHub(token)
     if not gh.token:
         raise BudgetError(
@@ -111,11 +126,16 @@ def scan_runs(artifact_dir: Path) -> tuple[list[dict[str, Any]], dict[str, int]]
         if mode not in EXPERIMENT_MODES:
             stats["non_probe_runs"] += 1
             continue
+        total_cost = aggregate(run_dir)["totals"]["estimated_cost_usd"]
+        if total_cost is None:
+            raise BudgetError(
+                f"cost overflow or unknown total cost in run {run_dir.name!r}"
+            )
         probes.append(
             {
                 "run": run_dir.name,
                 "mode": mode,
-                "cost_usd": round(aggregate(run_dir)["totals"]["estimated_cost_usd"], 4),
+                "cost_usd": round(total_cost, 4),
             }
         )
     return probes, stats
@@ -185,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
     try:
+        validate_repo(args.repo)
         if args.budget is not None:
             budget, source = parse_budget(args.budget, "--budget"), "--budget"
         else:
@@ -195,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         report = build_report(args.artifacts)
-    except (OSError, HarnessError, ValueError) as exc:
+    except (BudgetError, OSError, HarnessError, ValueError) as exc:
         # Ошибка чтения артефактов/окружения — fail-closed (2), не «over budget».
         print(f"error: cannot read artifacts in {redact_text(args.artifacts)}: "
               f"{redact_text(exc)}", file=sys.stderr)

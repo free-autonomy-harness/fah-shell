@@ -355,6 +355,50 @@ class ProbeBudgetTest(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("is not a directory", err)
 
+    def test_invalid_repo_rejected_fail_closed(self) -> None:
+        bad_repos = [
+            "",
+            "owner",
+            "owner/repo/extra",
+            "../evil",
+            "owner/..",
+            "owner/a..b",
+            "owner/bad repo",
+        ]
+        for bad in bad_repos:
+            with self.subTest(repo=bad):
+                with mock.patch.object(probe_budget, "GitHub") as gh_cls:
+                    with self.assertRaises(probe_budget.BudgetError):
+                        probe_budget.budget_from_variable(bad, token="t")
+                    gh_cls.assert_not_called()
+
+                rc, out, err = self.run_main(
+                    "--artifacts", str(self.dir), "--repo", bad, "--budget", "5"
+                )
+                self.assertEqual(rc, 2)
+                self.assertEqual(out, "")
+                self.assertIn("invalid --repo", err)
+
+        self.assertEqual(
+            probe_budget.validate_repo("org.1/repo_name-2"),
+            "org.1/repo_name-2",
+        )
+
+    def test_cost_overflow_none_exits_2_fail_closed(self) -> None:
+        # Если usage.aggregate возвращает estimated_cost_usd=None (overflow),
+        # probe_budget не должен падать с TypeError на round(None, 4).
+        run = make_run(self.dir, "run-retrieved", memory={"enabled": True}, cost=None)
+        (run / "usage-a.json").write_text(
+            json.dumps({"estimated_cost": 1e308}), encoding="utf-8"
+        )
+        (run / "usage-b.json").write_text(
+            json.dumps({"estimated_cost": 1e308}), encoding="utf-8"
+        )
+        rc, out, err = self.run_main("--artifacts", str(self.dir), "--budget", "5")
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("cost overflow", err)
+
 
 if __name__ == "__main__":
     unittest.main()
