@@ -56,16 +56,24 @@ class Harness2LabWorkflowTest(unittest.TestCase):
         self.assertNotIn('bash scripts/harness2_lab.sh "${{ inputs.mode }}"', self.text)
 
     def test_nvidia_secret_only_in_model_steps(self) -> None:
+        q2_allowlist = [f"NVIDIA_API_KEY_{idx}" for idx in range(2, 17, 2)]
+        q1_keys = {"NVIDIA_API_KEY"} | {
+            f"NVIDIA_API_KEY_{idx}" for idx in range(1, 17, 2)
+        }
+        self.assertNotIn("toJSON(secrets)", self.text)
         secret_steps = [
             step
             for step in self.steps
-            if "NVIDIA_API_KEY" in (step.get("env") or {})
+            if any(k.startswith("NVIDIA_API_KEY") for k in (step.get("env") or {}))
         ]
         self.assertEqual(len(secret_steps), 2)
         for step in secret_steps:
-            self.assertEqual(
-                step["env"]["NVIDIA_API_KEY"], "${{ secrets.NVIDIA_API_KEY }}"
-            )
+            env = step["env"]
+            for q1_key in q1_keys:
+                self.assertNotIn(q1_key, env)
+            for q2_key in q2_allowlist:
+                self.assertEqual(env[q2_key], f"${{{{ secrets.{q2_key} }}}}")
+            self.assertEqual(env.get("FAH_KEY_DISCRIMINATOR"), "${{ github.run_id }}")
             self.assertIn("inputs.mode ==", step.get("if", ""))
         guarded = {step.get("if") for step in secret_steps}
         self.assertEqual(
@@ -74,7 +82,9 @@ class Harness2LabWorkflowTest(unittest.TestCase):
         )
 
         setup_check = self._step("Harness² lab setup/check")
-        self.assertNotIn("NVIDIA_API_KEY", setup_check.get("env") or {})
+        self.assertFalse(
+            any(k.startswith("NVIDIA_API_KEY") for k in (setup_check.get("env") or {}))
+        )
         self.assertIn("inputs.mode != 'run' && inputs.mode != 'bench'", setup_check.get("if", ""))
         self.assertNotIn("HARNESS2_JUDGE_API_KEY", setup_check.get("env") or {})
 

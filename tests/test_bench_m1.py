@@ -674,8 +674,14 @@ class WorkflowM1Test(unittest.TestCase):
                 self.assertEqual(env["HARNESS2_SEED"], "${{ inputs.seed }}")
 
     def test_nvidia_secret_only_in_model_steps(self):
+        q2_allowlist = [f"NVIDIA_API_KEY_{idx}" for idx in range(2, 17, 2)]
+        q1_keys = {"NVIDIA_API_KEY"} | {
+            f"NVIDIA_API_KEY_{idx}" for idx in range(1, 17, 2)
+        }
         secret_steps = [
-            step for step in self.steps if "NVIDIA_API_KEY" in (step.get("env") or {})
+            step
+            for step in self.steps
+            if any(k.startswith("NVIDIA_API_KEY") for k in (step.get("env") or {}))
         ]
         # Два платных режима: run (одна задача+judge) и bench (A/B benchmark).
         self.assertEqual(len(secret_steps), 2)
@@ -683,10 +689,19 @@ class WorkflowM1Test(unittest.TestCase):
             sorted(step.get("if", "") for step in secret_steps),
             ["${{ inputs.mode == 'bench' }}", "${{ inputs.mode == 'run' }}"],
         )
+        for step in secret_steps:
+            env = step["env"]
+            for q1_key in q1_keys:
+                self.assertNotIn(q1_key, env)
+            for q2_key in q2_allowlist:
+                self.assertEqual(env[q2_key], f"${{{{ secrets.{q2_key} }}}}")
+            self.assertEqual(env.get("FAH_KEY_DISCRIMINATOR"), "${{ github.run_id }}")
         non_model = self._step("Harness² lab setup/check")
         self.assertIn("inputs.mode != 'run'", non_model.get("if", ""))
         self.assertIn("inputs.mode != 'bench'", non_model.get("if", ""))
-        self.assertNotIn("NVIDIA_API_KEY", non_model.get("env") or {})
+        self.assertFalse(
+            any(k.startswith("NVIDIA_API_KEY") for k in (non_model.get("env") or {}))
+        )
 
     def test_demo_upload_contains_only_sanitized_files(self):
         upload = self._step("Upload sanitized demo artifacts")
