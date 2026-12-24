@@ -120,6 +120,11 @@ def _content_key(lesson: dict[str, Any]) -> str:
         ) from exc
 
 
+def _reject_json_constant(token: str) -> Any:
+    """Отклонить NaN/Infinity/-Infinity при строгом разборе JSON."""
+    raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
+
+
 def _finite_json(value: Any) -> Any:
     """Заменить non-finite float на None: facts.json обязан быть строгим JSON.
 
@@ -440,12 +445,13 @@ def post_json(
         with HTTP_OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read(4_000_000)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:300]
+        detail = redact_text(exc.read().decode("utf-8", "replace")[:300])
         raise ExtractError(f"NVIDIA API {exc.code}: {detail}") from exc
     except urllib.error.URLError as exc:
-        raise ExtractError(f"NVIDIA API unavailable: {exc.reason}") from exc
+        reason = redact_text(str(exc.reason))
+        raise ExtractError(f"NVIDIA API unavailable: {reason}") from exc
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, parse_constant=_reject_json_constant)
     except (ValueError, RecursionError) as exc:
         # ValueError покрывает JSONDecodeError и UnicodeDecodeError;
         # RecursionError — патологически вложенный ответ API.
@@ -515,7 +521,7 @@ def parse_lessons(raw: str) -> list[dict[str, Any]]:
     if not text:
         raise ExtractError("model response is empty")
     try:
-        data = json.loads(text)
+        data = json.loads(text, parse_constant=_reject_json_constant)
     except (ValueError, RecursionError) as exc:
         # ValueError покрывает и JSONDecodeError, и лимит длины int из
         # json (гигантское число в ответе модели); RecursionError — глубокая
@@ -692,7 +698,7 @@ def quarantine_lesson(raw: dict[str, Any], error: str, directory: Path) -> str:
         "quarantined_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     target.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
         errors="backslashreplace",
     )
@@ -703,11 +709,26 @@ def write_json_atomic(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
         errors="backslashreplace",
     )
     os.replace(tmp, path)
+
+
+_WORK_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+def _validate_work_repo(work_repo: str) -> str:
+    """Проверить формат owner/repo без '.'/'..' сегментов и traversal."""
+    if not isinstance(work_repo, str) or not _WORK_REPO_RE.fullmatch(work_repo):
+        raise ExtractError(f"work_repo must match owner/repo: {work_repo!r}")
+    owner, repo = work_repo.split("/", 1)
+    if owner in {".", ".."} or repo in {".", ".."} or ".." in work_repo:
+        raise ExtractError(
+            f"work_repo must not contain '.' or '..' segments: {work_repo!r}"
+        )
+    return work_repo
 
 
 # ------------------------------------------------------------------ extraction
@@ -723,6 +744,7 @@ def _load_facts(
 
     Возвращает (facts, temp_dir) — caller обязан закрыть temp_dir.
     """
+    _validate_work_repo(work_repo)
     if not run_id and not artifact_dir:
         raise ExtractError("either --run-id or --artifact-dir is required")
 
@@ -853,7 +875,10 @@ def _load_existing_draft(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_constant,
+        )
     except (OSError, ValueError, RecursionError) as exc:
         raise ExtractError(
             f"existing draft {path} is unreadable ({exc}); use --force to overwrite"
