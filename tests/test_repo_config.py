@@ -67,6 +67,23 @@ class RepoAnchorPinTest(unittest.TestCase):
         with self.assertRaises(RepoConfigError):
             key_select.canonical_repo("core", {})
 
+    def test_normalize_repo_aliases(self) -> None:
+        cfg = {
+            "owner": key_select.REPO_ANCHOR["owner"],
+            "repos": dict(key_select.REPO_ANCHOR["repos"]),
+            "repo_aliases": {
+                "free-autonomy-harness/fah-manage-settings-old": "manage",
+                "harness-core": "core",
+            },
+        }
+        self.assertEqual(
+            key_select.normalize_repo("free-autonomy-harness/fah-manage-settings-old", cfg),
+            "free-autonomy-harness/fah-manage-settings",
+        )
+        self.assertEqual(key_select.normalize_repo("harness-core", cfg), "free-autonomy-harness/fah-core")
+        self.assertEqual(key_select.normalize_repo("owner/fain", cfg), "owner/fain")
+        self.assertTrue(key_select.same_repo("harness-core", "free-autonomy-harness/fah-core", cfg))
+
 
 if __name__ == "__main__":
     unittest.main()
