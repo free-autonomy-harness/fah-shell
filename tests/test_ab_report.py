@@ -1218,6 +1218,77 @@ class AttemptVerdictTest(unittest.TestCase):
         self.assertEqual(passed["review_verdict"], "missing")
 
 
+class JsonHardeningTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name) / "artifacts"
+        self.dir.mkdir()
+
+    def test_load_json_handles_bad_utf8_deep_json_and_giant_int(self) -> None:
+        from scripts.ab_report import load_json
+
+        bad_utf8 = self.dir / "bad_utf8.json"
+        bad_utf8.write_bytes(b"\xff\xfe\xfd")
+        self.assertEqual(load_json(bad_utf8), {})
+
+        deep_json = self.dir / "deep.json"
+        deep_json.write_text("{}", encoding="utf-8")
+        with mock.patch("scripts.ab_report.json.loads", side_effect=RecursionError("depth")):
+            self.assertEqual(load_json(deep_json), {})
+
+        giant_int = self.dir / "giant.json"
+        giant_int.write_text('{"n": ' + ("9" * 4301) + "}", encoding="utf-8")
+        self.assertEqual(load_json(giant_int), {})
+
+    def test_sidecar_and_aggregates_ignore_nan_infinity_and_allow_nan_false(self) -> None:
+        from scripts.ab_report import main as report_main, sidecar_quality
+
+        make_run(
+            self.dir,
+            "run-a",
+            status="success",
+            memory={},
+            files={"judge.json": '{"verdict": "pass", "score": NaN}'},
+            extra_meta={"retries": float("nan"), "patch_size": float("inf")},
+        )
+        make_run(
+            self.dir,
+            "run-b",
+            status="success",
+            memory={},
+            files={"judge.json": '{"verdict": "pass", "score": Infinity}'},
+        )
+        # judge_score с NaN/Infinity не попадает в sidecar_quality.
+        self.assertNotIn("judge_score", sidecar_quality(self.dir / "run-a"))
+        self.assertNotIn("judge_score", sidecar_quality(self.dir / "run-b"))
+
+        # Искусственный NaN в cost_usd через outcomes/usage не ломает отчёт и allow_nan=False.
+        import io
+        from contextlib import redirect_stdout
+
+        report_file = Path(self.tmp.name) / "report.json"
+        with mock.patch("scripts.ab_report.aggregate", return_value={
+            "rows": [{"cost": 1}],
+            "totals": {"api_calls": 1, "input_tokens": 1, "output_tokens": 1, "estimated_cost_usd": float("nan")},
+        }), redirect_stdout(io.StringIO()):
+            code = report_main(["--artifacts", str(self.dir), "--report", str(report_file)])
+        self.assertEqual(code, 0)
+        written = json.loads(
+            report_file.read_text(encoding="utf-8"),
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)),
+        )
+        self.assertEqual(written["by_mode"]["baseline"]["cost_usd_known"], 0)
+        self.assertIsNone(written["by_features"]["bare"]["total_cost_usd"])
+
+        with mock.patch("scripts.ab_report.build_report", return_value={
+            "rows": [{"cost_usd": float("nan")}],
+            "by_mode": {},
+        }):
+            with self.assertRaises(ValueError):
+                report_main(["--artifacts", str(self.dir), "--report", str(report_file)])
+
+
 def by_hash(report: dict, run: str) -> str:
     return next(r["issue_sha256"] for r in report["rows"] if r["run"] == run)
 

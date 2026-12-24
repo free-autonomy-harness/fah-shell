@@ -826,5 +826,32 @@ class CompareQualityTest(unittest.TestCase):
         self.assertIn("valid PR rate", markdown)
         self.assertIn("n/a", markdown)
 
+
+class LoadJsonAnyHardeningTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_bad_utf8_deep_json_and_giant_int_return_none(self) -> None:
+        from unittest import mock
+
+        from scripts.ab_quality import load_json_any
+
+        bad_utf8 = self.root / "bad_utf8.json"
+        bad_utf8.write_bytes(b"\xff\xfe\xfd")
+        self.assertIsNone(load_json_any(bad_utf8))
+
+        deep_json = self.root / "deep.json"
+        deep_json.write_text("{}", encoding="utf-8")
+        with mock.patch("scripts.ab_quality.json.loads", side_effect=RecursionError("depth")):
+            self.assertIsNone(load_json_any(deep_json))
+
+        giant_int = self.root / "giant.json"
+        giant_int.write_text('{"n": ' + ("9" * 4301) + "}", encoding="utf-8")
+        self.assertIsNone(load_json_any(giant_int))
+
+        self.assertIsNone(load_json_any(self.root / "missing.json"))
+
 if __name__ == "__main__":
     unittest.main()
