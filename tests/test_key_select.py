@@ -207,7 +207,24 @@ class RepoConfigTest(unittest.TestCase):
         # Единое имя лимита: providers.<provider>.limit (источник истины).
         self.assertEqual(providers["nvidia"]["limit"], 5)
         self.assertEqual(providers["subq"]["limit"], 5)
-        self.assertEqual(set(raw), {"providers"})
+        # A-39: identity-карта рядом с providers (owner + роли → bare-имена).
+        self.assertEqual(set(raw), {"providers", "owner", "repos"})
+        self.assertEqual(raw["owner"], "free-autonomy-harness")
+        self.assertEqual(
+            set(raw["repos"]),
+            {
+                "core",
+                "manage",
+                "verify",
+                "work",
+                "shell",
+                "docs",
+                "connection",
+                "console",
+            },
+        )
+        for repo_name in raw["repos"].values():
+            self.assertRegex(repo_name, r"^fah-[a-z-]+$")
         text = path.read_text(encoding="utf-8")
         for marker in ("nvapi-", "ghp_", "sk-", "Bearer"):
             self.assertNotIn(marker, text)

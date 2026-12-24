@@ -58,7 +58,7 @@ NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 MAX_TOKENS = 8192
 ARTIFACT_NAME = "harness-output"
-DEFAULT_WORK_REPO = "free-autonomy-harness/fah-work"
+DEFAULT_WORK_REPO = key_select.canonical_repo("work")
 
 MAX_SUMMARY_CHARS = 4000
 MAX_ERROR_CHARS = 300

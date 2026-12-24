@@ -124,12 +124,13 @@ class MemoryFactsWorkflowTest(unittest.TestCase):
         inputs = self.on["workflow_dispatch"]["inputs"]
         self.assertTrue(inputs["run_id"]["required"])
         self.assertEqual(inputs["run_id"]["type"], "string")
-        self.assertTrue(inputs["work_repo"]["required"])
+        self.assertFalse(inputs["work_repo"]["required"])
         self.assertEqual(
             extractor.DEFAULT_WORK_REPO,
             "free-autonomy-harness/fah-work",
         )
-        self.assertEqual(inputs["work_repo"]["default"], extractor.DEFAULT_WORK_REPO)
+        # A-39: workflow-дефолт пуст, work собирается из owner репо в env.
+        self.assertEqual(inputs["work_repo"]["default"], "")
         self.assertEqual(inputs["use_model"]["type"], "boolean")
         self.assertEqual(inputs["use_model"]["default"], False)
         self.assertEqual(inputs["model"]["type"], "string")

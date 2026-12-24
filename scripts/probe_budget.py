@@ -41,6 +41,7 @@ from scripts.ab_support import (  # noqa: E402
     redact_obj,
     redact_text,
 )
+from scripts import key_select  # noqa: E402
 from scripts.usage import aggregate, number  # noqa: E402
 
 #: Режимы, прогон в которых — проба (экспериментальная часть пакета A/B).
@@ -51,7 +52,7 @@ EXPERIMENT_MODES = ("playbook", "retrieved", "full")
 BUDGET_VARIABLE = "HARNESS_PROBE_BUDGET"
 
 #: Где по умолчанию лежит переменная (repo variables живут в core).
-DEFAULT_REPO = "free-autonomy-harness/fah-core"
+DEFAULT_REPO = key_select.canonical_repo("core")
 
 
 class BudgetError(Exception):

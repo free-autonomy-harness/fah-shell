@@ -10,10 +10,10 @@ on:
   workflow_dispatch:
     inputs:
       work_repo:
-        description: "owner/repo, куда публикуется snapshot"
-        required: true
+        description: "owner/repo, куда публикуется snapshot (пусто = work владельца репо)"
+        required: false
         type: string
-        default: free-autonomy-harness/fah-work
+        default: ""
 
 permissions:
   contents: read
@@ -43,7 +43,7 @@ jobs:
 
       - name: Validate inputs
         env:
-          WORK_REPO: ${{ inputs.work_repo }}
+          WORK_REPO: ${{ inputs.work_repo || format('{0}/fah-work', github.repository_owner) }}
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
@@ -66,7 +66,7 @@ jobs:
       - name: Resolve work repo name
         id: work
         env:
-          WORK_REPO: ${{ inputs.work_repo }}
+          WORK_REPO: ${{ inputs.work_repo || format('{0}/fah-work', github.repository_owner) }}
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
