@@ -205,7 +205,7 @@ class RepoConfigTest(unittest.TestCase):
         self.assertEqual(providers["nvidia"]["queue"], "service")
         self.assertEqual(providers["subq"]["queue"], "subq")
         # Единое имя лимита: providers.<provider>.limit (источник истины).
-        self.assertEqual(providers["nvidia"]["limit"], 1)
+        self.assertEqual(providers["nvidia"]["limit"], 5)
         self.assertEqual(providers["subq"]["limit"], 5)
         self.assertEqual(set(raw), {"providers"})
         text = path.read_text(encoding="utf-8")
