@@ -75,7 +75,7 @@ def subset_data(**overrides) -> dict:
         "name": "test-subset",
         "backend": "jobbench-fallback",
         "pinned": {
-            "model": "nvidia/z-ai/glm-5.3-flash",
+            "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
             "seed": 42,
             "base_sha": BASE_SHA,
         },
@@ -193,7 +193,7 @@ def write_stub_lab(path: Path) -> Path:
             "domain": os.environ.get("HARNESS2_DOMAIN", "unknown"),
             "task": ",".join(task_ids),
             "solver_model": solver,
-            "judge_model": "z-ai/glm-5.3-flash",
+            "judge_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
             "k": k,
             "rows": len(task_ids),
             "graded": graded * len(task_ids),
@@ -255,7 +255,7 @@ class SubsetLoaderTest(unittest.TestCase):
         subset = parse_subset(subset_data())
         manifest = subset.manifest()
         self.assertEqual(manifest["schema"], "fah-shell-ab-benchmark-manifest/v1")
-        self.assertEqual(manifest["model"], "nvidia/z-ai/glm-5.3-flash")
+        self.assertEqual(manifest["model"], "nvidia/nemotron-3.5-super-vl-120b-a12b")
         self.assertEqual(manifest["seed"], 42)
         self.assertEqual(manifest["base_sha"], BASE_SHA)
         self.assertEqual(manifest["modes"], ["baseline", "retrieved"])
@@ -271,7 +271,7 @@ class SubsetLoaderTest(unittest.TestCase):
                 {"domain": DOMAIN, "task_id": T3},
             ],
             "pinned": {"base_sha": BASE_SHA, "seed": 42,
-                       "model": "nvidia/z-ai/glm-5.3-flash"},
+                       "model": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
             "backend": "jobbench-fallback",
             "name": "test-subset",
             "schema": "fah-shell-ab-benchmark-subset/v1",
@@ -740,7 +740,7 @@ class JobBenchPlanTest(unittest.TestCase):
             self.assertEqual(invocation["env"]["HARNESS2_OFFLINE"], "1")
             self.assertEqual(invocation["env"]["HARNESS2_SEED"], "42")
             self.assertEqual(invocation["env"]["HARNESS2_SOLVER_MODEL"],
-                             "nvidia/z-ai/glm-5.3-flash")
+                             "nvidia/nemotron-3.5-super-vl-120b-a12b")
             self.assertEqual(invocation["env"]["HARNESS2_IMPROVER_MODEL"],
                              invocation["env"]["HARNESS2_SOLVER_MODEL"])
             self.assertLessEqual(invocation["max_tasks"], 3)

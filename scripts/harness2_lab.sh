@@ -279,10 +279,10 @@ apply_model_defaults() {
   # Те же defaults, что использует online-ветка. Нужны ДО любого upstream
   # preflight: pinned preflight вызывает config.validate_models даже с
   # judge=False, а тот требует HARNESS2_SOLVER_MODEL.
-  : "${HARNESS2_SOLVER_MODEL:=nvidia/z-ai/glm-5.3-flash}"
+  : "${HARNESS2_SOLVER_MODEL:=nvidia/nemotron-3.5-super-vl-120b-a12b}"
   : "${HARNESS2_IMPROVER_MODEL:=$HARNESS2_SOLVER_MODEL}"
   : "${HARNESS2_JUDGE_BASE_URL:=https://integrate.api.nvidia.com/v1}"
-  : "${HARNESS2_JUDGE_MODEL:=z-ai/glm-5.3-flash}"
+  : "${HARNESS2_JUDGE_MODEL:=nvidia/nemotron-3.5-super-vl-120b-a12b}"
   export HARNESS2_SOLVER_MODEL HARNESS2_IMPROVER_MODEL
   export HARNESS2_JUDGE_BASE_URL HARNESS2_JUDGE_MODEL
 }

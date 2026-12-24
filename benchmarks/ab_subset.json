@@ -4,7 +4,7 @@
   "backend": "jobbench-fallback",
   "description": "Slice 1 (#195): фиксированное fallback-подмножество поверх существующего Harness2 JobBench lab. Task id следуют доменной конвенции lab (scripts/harness2_lab.sh, домен по умолчанию). Живые SWE-bench Lite / JobBench task discovery и baseline/retrieved исполнение на модели — шаг 2; subset-файл при этом остаётся единственным пином выбора задач.",
   "pinned": {
-    "model": "nvidia/z-ai/glm-5.3-flash",
+    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "seed": 42,
     "base_sha": "ca4a53f43c4d5fd57cca804778045d8d2dfce488"
   },

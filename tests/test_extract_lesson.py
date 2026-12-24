@@ -1419,7 +1419,7 @@ class NvidiaPayloadTest(unittest.TestCase):
         finally:
             extractor.post_json = original
         payload = stub.payloads[0]
-        self.assertEqual(payload["model"], "minimaxai/minimax-m3.1-flash")
+        self.assertEqual(payload["model"], "nvidia/nemotron-3.5-super-vl-120b-a12b")
         self.assertGreaterEqual(payload["max_tokens"], 8192)
         self.assertEqual(payload["messages"][0]["role"], "system")
         self.assertIn("СТРОГО JSON", payload["messages"][0]["content"])

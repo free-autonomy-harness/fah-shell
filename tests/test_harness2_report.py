@@ -101,7 +101,7 @@ def _populate_graded(root: Path, score_rows=((3, 4),)):
     ns = _ns(root)
     rows = [_judged_row(n_passed=p, n_criteria=c) for p, c in score_rows]
     _write(ns / "judged.json", json.dumps(rows))
-    _write(ns / "config.json", json.dumps({"executor": "nvidia/z-ai/glm-5.3-flash", "judge": "z-ai/glm-5.3-flash"}))
+    _write(ns / "config.json", json.dumps({"executor": "nvidia/nemotron-3.5-super-vl-120b-a12b", "judge": "nvidia/nemotron-3.5-super-vl-120b-a12b"}))
     task_dir = ns / "bookkeeping" / "task1"
     _write(task_dir / "summary.json", json.dumps(_summary()))
     return ns
@@ -131,8 +131,8 @@ class Harness2ReportTest(unittest.TestCase):
         self.assertEqual(rep["graded"], 1)
         self.assertEqual(rep["domain"], "bookkeeping")
         self.assertEqual(rep["task"], "bookkeeping/task1")
-        self.assertEqual(rep["solver_model"], "nvidia/z-ai/glm-5.3-flash")
-        self.assertEqual(rep["judge_model"], "z-ai/glm-5.3-flash")
+        self.assertEqual(rep["solver_model"], "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        self.assertEqual(rep["judge_model"], "nvidia/nemotron-3.5-super-vl-120b-a12b")
         self.assertEqual(rep["k"], 1)
 
     def test_score_mean_over_rows(self):

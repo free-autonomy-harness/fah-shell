@@ -321,7 +321,7 @@ class OfflineModeTest(LabFixture):
             "        errors.append('models must use provider/model syntax')\n"
             "    if errors:\n"
             "        return errors\n"
-            "    if solver != 'nvidia/z-ai/glm-5.3-flash' or improver != solver:\n"
+            "    if solver != 'nvidia/nemotron-3.5-super-vl-120b-a12b' or improver != solver:\n"
             "        return ['unexpected model defaults']\n"
             "    return []\n",
             encoding="utf-8",
@@ -414,9 +414,9 @@ class SeedAndManifestTest(LabFixture):
         self.assertIs(data["offline"], True)
         self.assertEqual(data["upstream_commit"], UPSTREAM_COMMIT)
         self.assertEqual(data["dataset_revision"], "rev-abc")
-        self.assertEqual(data["solver_model"], "nvidia/z-ai/glm-5.3-flash")
-        self.assertEqual(data["improver_model"], "nvidia/z-ai/glm-5.3-flash")
-        self.assertEqual(data["judge_model"], "z-ai/glm-5.3-flash")
+        self.assertEqual(data["solver_model"], "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        self.assertEqual(data["improver_model"], "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        self.assertEqual(data["judge_model"], "nvidia/nemotron-3.5-super-vl-120b-a12b")
         self.assertEqual(data["judge_base_url_host"], "integrate.api.nvidia.com")
         self.assertEqual(data["lab_dir"], str(self.lab))
         self.assertNotIn(FAKE_SECRET, text)

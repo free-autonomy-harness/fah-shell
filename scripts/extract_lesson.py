@@ -55,7 +55,7 @@ from scripts.shell_support import (  # noqa: E402
 _USER_AGENT = "fah-shell-extract-lesson"
 
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
-DEFAULT_MODEL = "minimaxai/minimax-m3.1-flash"
+DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 MAX_TOKENS = 8192
 ARTIFACT_NAME = "harness-output"
 DEFAULT_WORK_REPO = "free-autonomy-harness/fah-work"
