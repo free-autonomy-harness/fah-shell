@@ -14,6 +14,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 from pathlib import Path
 
@@ -1486,6 +1487,101 @@ class NvidiaPayloadTest(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(stub.payloads[0]["model"], "nvidia/test-model")
             self.assertTrue(out.exists())
+
+
+class HardeningTest(unittest.TestCase):
+    def test_post_json_redacts_http_error_body_and_url_error_reason(self) -> None:
+        secret = "nvapi-abcdefghijklmnopqrstuvwxyz012345"
+        http_err = urllib.error.HTTPError(
+            "https://example.invalid",
+            401,
+            "Unauthorized",
+            hdrs={},  # type: ignore[arg-type]
+            fp=io.BytesIO(f"bad key {secret} in response".encode("utf-8")),
+        )
+
+        class _ErrOpener:
+            def __init__(self, err: Exception) -> None:
+                self.err = err
+
+            def open(self, req, timeout: int = 0):
+                raise self.err
+
+        with mock.patch.object(extractor, "HTTP_OPENER", _ErrOpener(http_err)):
+            with self.assertRaises(extractor.ExtractError) as ctx:
+                extractor.post_json("https://example.invalid", {}, {}, 1)
+        self.assertNotIn(secret, str(ctx.exception))
+        self.assertIn("401", str(ctx.exception))
+
+        url_err = urllib.error.URLError(f"proxy failed with {secret}")
+        with mock.patch.object(extractor, "HTTP_OPENER", _ErrOpener(url_err)):
+            with self.assertRaises(extractor.ExtractError) as ctx:
+                extractor.post_json("https://example.invalid", {}, {}, 1)
+        self.assertNotIn(secret, str(ctx.exception))
+
+    def test_work_repo_validation_rejects_invalid_and_allows_valid(self) -> None:
+        for valid in ("free-autonomy-harness/fah-work", "org.name/repo_1-2.js"):
+            self.assertEqual(extractor._validate_work_repo(valid), valid)
+
+        for invalid in (
+            "",
+            "noslash",
+            "owner/repo/extra",
+            "./repo",
+            "../repo",
+            "owner/.",
+            "owner/..",
+            "owner/foo..bar",
+            "owner/repo?x=1",
+            "owner /repo",
+        ):
+            with self.subTest(work_repo=invalid):
+                with self.assertRaises(extractor.ExtractError):
+                    extractor._validate_work_repo(invalid)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = write_artifact(Path(tmp))
+            with mock.patch.object(
+                extractor, "GitHub", side_effect=AssertionError("GitHub must not be called")
+            ):
+                code = extractor.main([
+                    "--artifact-dir", str(artifact),
+                    "--work-repo", "../evil",
+                ])
+            self.assertEqual(code, 1)
+
+    def test_non_finite_json_constants_rejected_on_loads(self) -> None:
+        for raw in (
+            '{"lessons": [{"id": "x", "ttl_days": NaN}]}',
+            '{"lessons": [{"id": "x", "ttl_days": Infinity}]}',
+            '{"lessons": [{"id": "x", "ttl_days": -Infinity}]}',
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(extractor.ExtractError):
+                    extractor.parse_lessons(raw)
+                with mock.patch.object(
+                    extractor, "HTTP_OPENER", FakeHTTPOpener(raw.encode("utf-8"))
+                ):
+                    with self.assertRaises(extractor.ExtractError):
+                        extractor.post_json("https://example.invalid", {}, {}, 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            draft = Path(tmp) / "draft.json"
+            draft.write_text('{"lessons": [{"id": "x", "ttl_days": NaN}]}', encoding="utf-8")
+            with self.assertRaises(extractor.ExtractError):
+                extractor._load_existing_draft(draft)
+
+    def test_json_dumps_disallows_nan_and_infinity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        extractor.quarantine_lesson(
+                            {"id": "x", "score": bad}, "err", root / "q"
+                        )
+                    with self.assertRaises(ValueError):
+                        extractor.write_json_atomic(root / "out.json", {"score": bad})
 
 
 if __name__ == "__main__":
