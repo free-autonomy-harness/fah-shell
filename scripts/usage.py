@@ -9,6 +9,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.ab_support import redact_obj, redact_text  # noqa: E402
+
 # Предел вложенности JSON-входа: парсер json принимает структуры глубже,
 # чем выдерживает рекурсивная обработка (str()/json.dumps с indent). Реальные
 # usage-файлы вложены на единицы уровней, 100 — с большим запасом.
@@ -126,11 +132,11 @@ def aggregate(directory: Path) -> dict[str, Any]:
             continue
         cost = _cost(data)
         row = {
-            "file": str(path),
-            "route": _finite_json(
+            "file": redact_text(str(path)),
+            "route": redact_obj(_finite_json(
                 data.get("route") or data.get("model") or path.stem
-            ),
-            "model": _finite_json(data.get("model")),
+            )),
+            "model": redact_obj(_finite_json(data.get("model"))),
             "api_calls": _int_field(data, "api_calls"),
             "input_tokens": _int_field(data, "input_tokens", "prompt_tokens"),
             "output_tokens": _int_field(data, "output_tokens", "completion_tokens"),
@@ -181,7 +187,8 @@ def main(argv: list[str] | None = None) -> int:
                 report, indent=2, ensure_ascii=False, allow_nan=False
             )
         except (ValueError, RecursionError) as exc:
-            print(f"error: cannot serialize usage report: {exc}", file=sys.stderr)
+            print(f"error: cannot serialize usage report: {redact_text(exc)}",
+                  file=sys.stderr)
             return 1
         print(_safe_text(payload))
         return 0
