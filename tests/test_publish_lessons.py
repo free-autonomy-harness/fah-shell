@@ -1745,12 +1745,13 @@ class SchemaParityTest(unittest.TestCase):
     ref в workflow — exact commit из fah-work main (замерженный канон), а не
     head открытого PR; отдельный CI-шаг проверяет, что он предок origin/main."""
 
-    # Текущий пин: fah-work main 9feb1f3. WORK_PARITY_REF должен совпадать с
+    # Текущий пин: fah-work main 8ce5ac3. WORK_PARITY_REF должен совпадать с
     # ref в .github/workflows/test.yml (это проверяет
     # test_workflow_pin_matches_parity_contract).
-    WORK_PARITY_REF = "9feb1f35a78be9530823dffb46f21fcb10e50405"
+    WORK_PARITY_REF = "8ce5ac3a8cea87fbf2416bde57f132c7bb030001"
     # sha256 fah-work scripts/structured_memory.py на этом коммите. Меняется
-    # только вместе с реальным изменением work-копии, не при бампе ref.
+    # только вместе с реальным изменением work-копии, не при бампе ref:
+    # на 8ce5ac3 контент тот же, что на 9feb1f3 (ref — только локатор).
     WORK_PARITY_SHA256 = (
         "7140d40aced9977770b460930c8e10bd819b1bd6269d3c5de0afa6ec27fb1c83"
     )
@@ -1800,6 +1801,13 @@ class SchemaParityTest(unittest.TestCase):
             ("url-forbidden", valid_lesson(symptom="https://attacker.invalid")),
             ("extra-field", valid_lesson(extra_field="nope")),
             ("strict-secret", valid_lesson(id="strict-secret", symptom="log shows nvapi-ABCDEFGHIJKLMNOPQRSTUVWXYZ12345 at end")),
+            # T123 provenance: ровно тот класс расхождения, что поймал run
+            # 50539757004 (ALLOWED shell ⊃ ALLOWED work). Сравниваем исходы,
+            # а не только наборы полей: форма/кросс-чек ссылок тоже контракт.
+            ("provenance-pr", valid_lesson(provenance={"run": "run-1", "pr": 5})),
+            ("provenance-unknown-field", valid_lesson(provenance={"run": "run-1", "branch": "x"})),
+            ("provenance-run-mismatch", valid_lesson(provenance={"run": "run-2"})),
+            ("provenance-issue-mismatch", valid_lesson(provenance={"run": "run-1", "issue": 2})),
         ]
         for label, lesson in cases:
             for strict in (False, True):
