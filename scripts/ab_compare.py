@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import statistics
 import sys
@@ -108,7 +109,7 @@ def load_report(path: Path) -> dict[str, Any] | None:
     """Прочитать отчёт; None — если это не JSON-объект с массивом pairs."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("pairs"), list):
         return None
@@ -204,9 +205,10 @@ def num(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def normalize_status(result: dict[str, Any] | None, entry_status: Any, report_status: Any) -> str:
@@ -571,20 +573,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = compare(args.paths, min_pairs=args.min_pairs)
     except OSError as exc:
-        print(f"ошибка: {exc}", file=sys.stderr)
+        print(redact_text(f"ошибка: {exc}"), file=sys.stderr)
         return 2
 
     if args.format == "md":
         text = format_md(result)
     else:
-        text = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+        text = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     if args.out:
         try:
             Path(args.out).write_text(text, encoding="utf-8")
         except OSError as exc:
-            print(f"ошибка: не удалось записать {args.out}: {exc}", file=sys.stderr)
+            print(redact_text(f"ошибка: не удалось записать {args.out}: {exc}"), file=sys.stderr)
             return 2
-        print(json.dumps({"written": args.out, "winner": result["winner"]}, ensure_ascii=False))
+        print(json.dumps({"written": args.out, "winner": result["winner"]}, ensure_ascii=False, allow_nan=False))
     else:
         print(text, end="")
     return 0

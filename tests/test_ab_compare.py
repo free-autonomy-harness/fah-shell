@@ -432,6 +432,54 @@ class CompareTest(unittest.TestCase):
                 code = ab_compare.main([str(path)])
         self.assertEqual(code, 0)
 
+    def test_num_rejects_non_finite_and_overflow(self) -> None:
+        for bad in (float("nan"), float("inf"), float("-inf"), "nan", "inf", "-inf", 10**400, True):
+            self.assertIsNone(ab_compare.num(bad), f"expected None for {bad!r}")
+        self.assertEqual(ab_compare.num(1.5), 1.5)
+
+    def test_load_report_handles_bad_utf8_deep_json_and_giant_int(self) -> None:
+        bad_utf8 = self.root / "bad_utf8_ab_batch_report.json"
+        bad_utf8.write_bytes(b"\xff\xfe\xfd")
+        self.assertIsNone(ab_compare.load_report(bad_utf8))
+
+        deep_json = self.root / "deep_ab_batch_report.json"
+        deep_json.write_text('{"pairs": []}', encoding="utf-8")
+        with mock.patch("scripts.ab_compare.json.loads", side_effect=RecursionError("depth")):
+            self.assertIsNone(ab_compare.load_report(deep_json))
+
+        giant_int = self.root / "giant_ab_batch_report.json"
+        giant_int.write_text('{"pairs": [], "x": ' + ("9" * 4301) + "}", encoding="utf-8")
+        self.assertIsNone(ab_compare.load_report(giant_int))
+
+    def test_nan_in_metrics_ignored_and_main_outputs_strict_json(self) -> None:
+        bad_report = self.root / "nan_ab_batch_report.json"
+        bad_report.write_text(
+            '{"version": 1, "status": "completed", "finished_at": "2026-01-01T00:00:00+00:00", '
+            '"pairs": [{"pair": "p1", '
+            '"baseline": {"status": "success", "pr": 1, "wall_s": NaN, "cost_usd": Infinity}, '
+            '"retrieved": {"status": "success", "pr": 2, "wall_s": 5.0, "cost_usd": 0.01}}]}',
+            encoding="utf-8",
+        )
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = ab_compare.main([str(bad_report), "--format", "json"])
+        self.assertEqual(code, 0)
+        parsed = json.loads(stdout.getvalue(), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        self.assertEqual(parsed["baseline"]["wall_s_count"], 0)
+        self.assertEqual(parsed["baseline"]["cost_usd_count"], 0)
+
+    def test_main_redacts_secrets_in_stderr(self) -> None:
+        path = write_report(self.root / "ab_batch_report.json", report(good_pairs(1)))
+        blocker = self.root / "blocker"
+        blocker.write_text("not a directory", encoding="utf-8")
+        secret_out = blocker / "out?api_key=supersecret123"
+        stderr = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+            code = ab_compare.main([str(path), "--out", str(secret_out)])
+        self.assertEqual(code, 2)
+        self.assertNotIn("supersecret123", stderr.getvalue())
+        self.assertIn("***", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

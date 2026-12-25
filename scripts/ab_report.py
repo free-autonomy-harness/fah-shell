@@ -94,6 +94,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -242,10 +243,19 @@ def features_of(
     return features_from_memory(memory), "memory"
 
 
+def _is_finite_number(value: Any) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def load_json(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -315,7 +325,7 @@ def load_pairs(path: Path | None, strict: bool = False) -> dict[str, str]:
         return {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         if strict:
             raise ValueError(f"--pairs: не читается JSON ({path}): {exc}") from exc
         return {}
@@ -346,7 +356,7 @@ def load_batch_index(path: Path | None, strict: bool = False) -> dict[str, Any]:
         return empty
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         if strict:
             raise ValueError(f"--batch-report: не читается JSON ({path}): {exc}") from exc
         return empty
@@ -408,7 +418,7 @@ def load_arms(path: Path | None, strict: bool = False) -> dict[str, list[str]]:
         return {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         if strict:
             raise ValueError(f"--arms: не читается JSON ({path}): {exc}") from exc
         return {}
@@ -824,7 +834,7 @@ def sidecar_quality(run_dir: Path) -> dict[str, Any]:
         elif patch.get("lines") is not None:
             quality["valid_pr"] = int(patch["lines"]) > 0
     score = _first_key(judge, "score", "grade")
-    if isinstance(score, (int, float)) and not isinstance(score, bool):
+    if _is_finite_number(score):
         quality["judge_score"] = float(score)
     quality["quality_sources"] = sources
     return quality
@@ -1002,7 +1012,9 @@ def summarize_run(
         "tokens": usage["totals"]["input_tokens"] + usage["totals"]["output_tokens"],
         # Нет ни одной usable usage-записи — стоимость неизвестна, а не 0.
         "cost_usd": (
-            usage["totals"]["estimated_cost_usd"] if usage["rows"] else COST_UNKNOWN
+            usage["totals"]["estimated_cost_usd"]
+            if usage["rows"] and _is_finite_number(usage["totals"]["estimated_cost_usd"])
+            else COST_UNKNOWN
         ),
         "lessons_selected": lessons_selected,
         "lessons_skipped": lessons_skipped,
@@ -1061,7 +1073,7 @@ def build_report(
         else:
             try:
                 raw = json.loads(outcomes_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+            except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
                 if strict:
                     raise ValueError(
                         f"--outcomes: не читается JSON ({outcomes_path}): {exc}"
@@ -1120,7 +1132,7 @@ def build_report(
         values: list[int | float] = []
         for item in items:
             value = item.get(field)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if _is_finite_number(value):
                 values.append(value)
         return values
 
@@ -1254,11 +1266,7 @@ def build_report(
             verdict = item.get("review_verdict")
             review[verdict if verdict in review else "missing"] += 1
         regressions, regression_known = regressions_of(items)
-        known_costs = [
-            float(i["cost_usd"]) for i in items
-            if isinstance(i.get("cost_usd"), (int, float))
-            and not isinstance(i.get("cost_usd"), bool)
-        ]
+        known_costs = [float(v) for v in numeric_values(items, "cost_usd")]
         features_summary[key] = {
             "features": list(items[0]["features"]),
             "runs": len(items),
@@ -1561,7 +1569,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.report:
             args.report.parent.mkdir(parents=True, exist_ok=True)
             args.report.write_text(
-                json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
                 encoding="utf-8",
             )
         markdown = render_markdown(report)

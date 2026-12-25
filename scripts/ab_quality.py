@@ -21,7 +21,7 @@ def load_json_any(path: Path) -> Any:
     """JSON любого типа или None; битый файл — отсутствие evidence, не crash."""
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
 
 
