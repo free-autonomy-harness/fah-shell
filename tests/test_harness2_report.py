@@ -328,6 +328,35 @@ class Harness2ReportTest(unittest.TestCase):
                     rep["errors"],
                 )
 
+    def test_non_finite_score_rows_are_not_graded_and_frac_rejects_them(self):
+        ns = _ns(self.root)
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            for row in (
+                _judged_row(n_passed=1, n_criteria=bad),
+                _judged_row(n_passed=bad, n_criteria=4),
+            ):
+                with self.subTest(bad=bad, row=row):
+                    self.assertFalse(hr._is_graded(row))
+                    with self.assertRaises(ValueError):
+                        hr._frac(row)
+                    _write(ns / "judged.json", json.dumps([row], allow_nan=True))
+                    rep = self.report()
+                    self.assertEqual(rep["graded"], 0)
+                    self.assertIsNone(rep["score"])
+                    self.assertEqual(rep["status"], "error")
+                    self.assertTrue(
+                        any("invalid judged rows" in e for e in rep["errors"]),
+                        rep["errors"],
+                    )
+                    rendered = hr.render_report(rep)
+                    self.assertTrue(json.loads(rendered))
+
+    def test_render_report_rejects_nan_and_infinity(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    hr.render_report({"status": "error", "score": bad})
+
     def test_mixed_valid_and_invalid_rows_score_only_valid(self):
         ns = _ns(self.root)
         rows = [_judged_row(n_passed=5, n_criteria=4), _judged_row(n_passed=3, n_criteria=4)]
@@ -392,10 +421,50 @@ class Harness2ReportTest(unittest.TestCase):
         self.assertIn("plain line", content)
 
     def test_redact_shape_patterns(self):
-        text = "token sk-abcdef123456 and nvapi-zzzz9999yyyy and Bearer abc.def.ghi12345"
-        out = hr.redact_text(text, [])
-        self.assertNotIn("sk-abcdef123456", out)
-        self.assertNotIn("nvapi-zzzz9999yyyy", out)
+        tokens = [
+            "sk-abcdef123456",
+            "nvapi-zzzz9999yyyy",
+            "ghp_1234567890abcdef",
+            "github_pat_11ABCDEF0123456789_xyz",
+            "xoxb-12345678-abcdef",
+            "xoxp-12345678-abcdef",
+            "AKIAIOSFODNN7EXAMPLE",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+            "PRIVATE KEY",
+            "bearer abc.def.ghi12345",
+            "BEARER xyz.123.456789",
+        ]
+        out = hr.redact_text(" | ".join(tokens), [])
+        for tok in tokens:
+            self.assertNotIn(tok, out)
+        self.assertIn("***", out)
+
+    def test_redact_ghp_and_akia_in_report_and_main_stderr(self):
+        ghp_tok = "ghp_secretToken1234567890"
+        akia_tok = "AKIAIOSFODNN7EXAMPLE"
+        ns = _ns(self.root)
+        _write(
+            ns / "judged.json",
+            json.dumps([_judged_row(n_passed=None, error=f"auth failed for {ghp_tok} and {akia_tok}")]),
+        )
+        _write(ns / "judge.log", f"Authorization: bearer {ghp_tok}\naws_key={akia_tok}\n")
+        rep = self.report()
+        rendered = hr.render_report(rep)
+        self.assertNotIn(ghp_tok, rendered)
+        self.assertNotIn(akia_tok, rendered)
+        self.assertNotIn(ghp_tok, json.dumps(rep))
+        self.assertNotIn(akia_tok, json.dumps(rep))
+
+        err_buf = io.StringIO()
+        with mock.patch("sys.stderr", err_buf), mock.patch.object(
+            hr, "render_report", side_effect=ValueError(f"bad value with {ghp_tok} and {akia_tok}")
+        ):
+            rc = hr.main(["--root", str(self.root)])
+        self.assertEqual(rc, 2)
+        stderr_out = err_buf.getvalue()
+        self.assertNotIn(ghp_tok, stderr_out)
+        self.assertNotIn(akia_tok, stderr_out)
+        self.assertIn("***", stderr_out)
 
     def test_redact_file_fails_closed_if_secret_would_remain(self):
         log = _write(self.root / "judge.log", f"key is {SECRET}\n")
@@ -414,6 +483,21 @@ class Harness2ReportTest(unittest.TestCase):
         _populate_graded(self.root)
         rep = self.report()
         self.assertEqual(rep["wall_s"], 65.0)
+
+    def test_wall_seconds_ignores_nan_and_infinity_timestamps(self):
+        _write(
+            self.root / "dataset" / "t" / "model_traj" / "base1" / "t_base1_attempt1_x.jsonl",
+            '{"timestamp": NaN, "type": "bad1"}\n'
+            '{"timestamp": Infinity, "type": "bad2"}\n'
+            '{"timestamp": -Infinity, "type": "bad3"}\n'
+            '{"timestamp": 1000000, "type": "start"}\n'
+            '{"timestamp": 1025000, "type": "end"}\n',
+        )
+        _populate_graded(self.root)
+        rep = self.report()
+        self.assertEqual(rep["wall_s"], 25.0)
+        rendered = hr.render_report(rep)
+        self.assertEqual(json.loads(rendered)["wall_s"], 25.0)
 
     def test_wall_seconds_mtime_fallback(self):
         _populate_graded(self.root)
