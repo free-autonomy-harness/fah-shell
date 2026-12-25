@@ -37,7 +37,7 @@ concurrency:
 jobs:
   facts:
     # workflow_dispatch исполняет workflow-файл выбранного ref: App-токен
-    # (APP_ID/APP_PRIVATE_KEY) и NVIDIA_API_KEY доступны только с default branch.
+    # (APP_ID/APP_PRIVATE_KEY) и Q2-ключи NVIDIA (NVIDIA_API_KEY_2..16) доступны только с default branch.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -114,20 +114,32 @@ jobs:
             > "$MEMORY_STAGE_OUT/report.json.tmp"
           mv -f "$MEMORY_STAGE_OUT/report.json.tmp" "$MEMORY_STAGE_OUT/report.json"
 
-      # Отдельный opt-in шаг: ключ виден только здесь; без ключа —
-      # fail-closed до вызова CLI и модели.
+      # Отдельный opt-in шаг: Q2-ключи (allowlist чётных NVIDIA_API_KEY_2..16,
+      # без дампа всех секретов и без Q1 NVIDIA_API_KEY) видны только здесь;
+      # выбор через scripts/key_select.py + fah.config.yml, fail-closed до CLI.
       - name: Extract lesson draft (model opt-in)
         if: ${{ inputs.use_model }}
         env:
           GH_TOKEN: ${{ steps.work-read.outputs.token }}
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
+          NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
+          NVIDIA_API_KEY_6: ${{ secrets.NVIDIA_API_KEY_6 }}
+          NVIDIA_API_KEY_8: ${{ secrets.NVIDIA_API_KEY_8 }}
+          NVIDIA_API_KEY_10: ${{ secrets.NVIDIA_API_KEY_10 }}
+          NVIDIA_API_KEY_12: ${{ secrets.NVIDIA_API_KEY_12 }}
+          NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
+          NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
           RUN_ID: ${{ inputs.run_id }}
           WORK_REPO: ${{ inputs.work_repo || format('{0}/fah-work', github.repository_owner) }}
           MODEL_NAME: ${{ inputs.model }}
         run: |
           set -euo pipefail
-          if [ -z "${NVIDIA_API_KEY:-}" ]; then
-            echo "::error::use_model=true requires NVIDIA_API_KEY secret" >&2
+          if ! python3 scripts/key_select.py select \
+                --provider nvidia \
+                --queue service \
+                --discriminator "$RUN_ID" \
+                --config fah.config.yml >/dev/null; then
+            echo "::error::use_model=true requires a live Q2 key (NVIDIA_API_KEY_2..16)" >&2
             exit 1
           fi
           mkdir -p "$MEMORY_STAGE_OUT"
