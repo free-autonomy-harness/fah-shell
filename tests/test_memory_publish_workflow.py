@@ -94,12 +94,10 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
     def test_inputs_contract_is_work_repo_only(self) -> None:
         inputs = self.on["workflow_dispatch"]["inputs"]
         self.assertEqual(set(inputs), {"work_repo"})
-        self.assertTrue(inputs["work_repo"]["required"])
+        self.assertFalse(inputs["work_repo"]["required"])
         self.assertEqual(inputs["work_repo"]["type"], "string")
-        self.assertEqual(inputs["work_repo"]["default"], DEFAULT_WORK_REPO)
-        self.assertEqual(
-            inputs["work_repo"]["default"], "free-autonomy-harness/fah-work"
-        )
+        # A-39: workflow-дефолт пуст, work собирается из owner репо в env.
+        self.assertEqual(inputs["work_repo"]["default"], "")
         self.assertNotIn("harness-work", self.text)
 
     def test_inputs_and_secrets_not_interpolated_into_run_scripts(self) -> None:
@@ -188,7 +186,7 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertEqual(
             step["env"],
             {
-                "WORK_REPO": "${{ inputs.work_repo }}",
+                "WORK_REPO": "${{ inputs.work_repo || format('{0}/fah-work', github.repository_owner) }}",
                 "REPO_OWNER": "${{ github.repository_owner }}",
             },
         )
@@ -267,7 +265,7 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertEqual(
             self._step("Validate inputs")["env"],
             {
-                "WORK_REPO": "${{ inputs.work_repo }}",
+                "WORK_REPO": "${{ inputs.work_repo || format('{0}/fah-work', github.repository_owner) }}",
                 "REPO_OWNER": "${{ github.repository_owner }}",
             },
         )

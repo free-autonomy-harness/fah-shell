@@ -12,10 +12,10 @@ on:
         required: true
         type: string
       work_repo:
-        description: "owner/repo, где лежит run и artifact harness-output"
-        required: true
+        description: "owner/repo, где лежит run и artifact harness-output (пусто = work владельца репо)"
+        required: false
         type: string
-        default: free-autonomy-harness/fah-work
+        default: ""
       use_model:
         description: "Явный opt-in: отдельный шаг с моделью (draft только в runner)"
         required: false
@@ -55,7 +55,7 @@ jobs:
       - name: Validate inputs
         env:
           RUN_ID: ${{ inputs.run_id }}
-          WORK_REPO: ${{ inputs.work_repo }}
+          WORK_REPO: ${{ inputs.work_repo || format('{0}/fah-work', github.repository_owner) }}
           REPO_OWNER: ${{ github.repository_owner }}
           USE_MODEL: ${{ inputs.use_model }}
           MODEL_NAME: ${{ inputs.model }}
@@ -83,7 +83,7 @@ jobs:
       - name: Resolve work repo name
         id: work
         env:
-          WORK_REPO: ${{ inputs.work_repo }}
+          WORK_REPO: ${{ inputs.work_repo || format('{0}/fah-work', github.repository_owner) }}
         run: echo "name=${WORK_REPO##*/}" >> "$GITHUB_OUTPUT"
 
       # Read-only App token: только Actions read по work-репо
@@ -103,7 +103,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.work-read.outputs.token }}
           RUN_ID: ${{ inputs.run_id }}
-          WORK_REPO: ${{ inputs.work_repo }}
+          WORK_REPO: ${{ inputs.work_repo || format('{0}/fah-work', github.repository_owner) }}
         run: |
           set -euo pipefail
           mkdir -p "$MEMORY_STAGE_OUT"
@@ -122,7 +122,7 @@ jobs:
           GH_TOKEN: ${{ steps.work-read.outputs.token }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           RUN_ID: ${{ inputs.run_id }}
-          WORK_REPO: ${{ inputs.work_repo }}
+          WORK_REPO: ${{ inputs.work_repo || format('{0}/fah-work', github.repository_owner) }}
           MODEL_NAME: ${{ inputs.model }}
         run: |
           set -euo pipefail
@@ -145,7 +145,7 @@ jobs:
         if: ${{ always() }}
         env:
           RUN_ID: ${{ inputs.run_id }}
-          WORK_REPO: ${{ inputs.work_repo }}
+          WORK_REPO: ${{ inputs.work_repo || format('{0}/fah-work', github.repository_owner) }}
           USE_MODEL: ${{ inputs.use_model }}
         run: |
           {

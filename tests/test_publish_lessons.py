@@ -1761,7 +1761,10 @@ class SchemaParityTest(unittest.TestCase):
         text = (ROOT / ".github" / "workflows" / "test.yml").read_text(
             encoding="utf-8"
         )
-        self.assertIn("repository: free-autonomy-harness/fah-work", text)
+        self.assertIn(
+            "repository: ${{ format('{0}/fah-work', github.repository_owner) }}",
+            text,
+        )
         self.assertIn(f"ref: {self.WORK_PARITY_REF}", text)
         self.assertIn("fetch-depth: 0", text)
         self.assertIn("Parity pin must be on fah-work main", text)

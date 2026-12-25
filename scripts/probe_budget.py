@@ -42,6 +42,7 @@ from scripts.ab_support import (  # noqa: E402
     redact_obj,
     redact_text,
 )
+from scripts import key_select  # noqa: E402
 from scripts.usage import aggregate, number  # noqa: E402
 
 #: Режимы, прогон в которых — проба (экспериментальная часть пакета A/B).
@@ -52,7 +53,7 @@ EXPERIMENT_MODES = ("playbook", "retrieved", "full")
 BUDGET_VARIABLE = "HARNESS_PROBE_BUDGET"
 
 #: Где по умолчанию лежит переменная (repo variables живут в core).
-DEFAULT_REPO = "free-autonomy-harness/fah-core"
+DEFAULT_REPO = key_select.canonical_repo("core")
 
 #: Допустимый формат GitHub-репозитория `owner/repo` (без path traversal `..`).
 REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")

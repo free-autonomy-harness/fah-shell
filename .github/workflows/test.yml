@@ -51,7 +51,7 @@ jobs:
       - name: Checkout pinned fah-work
         uses: actions/checkout@v4
         with:
-          repository: free-autonomy-harness/fah-work
+          repository: ${{ format('{0}/fah-work', github.repository_owner) }}
           ref: 8ce5ac3a8cea87fbf2416bde57f132c7bb030001
           path: fah-work-pin
           persist-credentials: false
