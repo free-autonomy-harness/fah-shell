@@ -65,7 +65,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.ab_support import redact_obj  # noqa: E402
+from scripts.ab_support import redact_obj, redact_text  # noqa: E402
 
 SCHEMA = "harness2-candidate-report/v1"
 CANDIDATE_NAMES = ("A", "B")
@@ -499,7 +499,7 @@ def main(argv: list[str] | None = None) -> int:
         report = build_report(args.run_dir)
         json_path, markdown_path = write_outputs(report, args.out)
     except ReportError as exc:
-        print(f"candidate_report: {exc}", file=sys.stderr)
+        print(f"candidate_report: {redact_text(exc)}", file=sys.stderr)
         return 2
 
     print(
