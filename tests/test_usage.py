@@ -242,8 +242,11 @@ class AggregateTests(unittest.TestCase):
             self.assertNotIn("9.0000", output)
 
     def test_symlink_directory_is_not_traversed(self) -> None:
-        # Symlink-каталог (в т.ч. на 3.12, где ** заходит в symlink-каталоги)
-        # не обходится: файлы из внешнего каталога не попадают в отчёт.
+        # ВНИМАНИЕ: Path.rglob на Python 3.12/3.14 НЕ обходит symlink-каталоги
+        # (linked/usage-leak.json не находится), поэтому этот тест сам по себе
+        # НЕ пиннит фильтр symlink-родителей; он лишь фиксирует, что обход
+        # ничего не читает. Пин B — прямой unit-тест
+        # SafeUsagePathTests.test_symlink_parent_directory_is_rejected.
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
             directory = Path(tmp)
             write_usage(
@@ -310,6 +313,72 @@ class AggregateTests(unittest.TestCase):
         self.assertEqual(totals["api_calls"], 4)
         self.assertEqual(totals["input_tokens"], 150)
         self.assertEqual(totals["output_tokens"], 65)
+
+
+class SafeUsagePathTests(unittest.TestCase):
+    """Прямые unit-тесты гардов _is_safe_usage_path (пины B и C).
+
+    rglob на 3.12/3.14 не обходит symlink-каталоги, поэтому агрегатные тесты
+    выше не пинят проверку symlink-родителя (B) и resolve-выхода (C).
+    """
+
+    def test_symlink_parent_directory_is_rejected(self) -> None:
+        # B: внутренний symlink-каталог root/link -> root/realdir; файл
+        # root/link/usage.json — обычный файл (is_file True, is_symlink False),
+        # resolve остаётся внутри root, поэтому отсекает ТОЛЬКО проверка
+        # symlink-компонентов в цикле по rel.parts.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            realdir = root / "realdir"
+            realdir.mkdir()
+            target = write_usage(realdir, "usage.json", {"api_calls": 1})
+            (root / "link").symlink_to(realdir, target_is_directory=True)
+            linked = root / "link" / "usage.json"
+            self.assertTrue(linked.is_file())
+            self.assertFalse(linked.is_symlink())
+            self.assertTrue(linked.resolve().is_relative_to(root.resolve()))
+            self.assertFalse(usage._is_safe_usage_path(linked, root))
+            self.assertTrue(usage._is_safe_usage_path(target, root))
+
+    def test_regular_file_inside_root_is_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sub").mkdir()
+            target = write_usage(root / "sub", "usage.json", {"api_calls": 1})
+            self.assertTrue(usage._is_safe_usage_path(target, root))
+
+    def test_resolve_escape_outside_root_is_rejected(self) -> None:
+        # C: путь задан лексически внутри root, но resolve() уходит за root
+        # через '..'-компоненты (дерево симлинков не задействовано, поэтому
+        # цикл по rel.parts не срабатывает). Отсекает только is_relative_to.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "root"
+            (root / "sub").mkdir(parents=True)
+            outside = base / "outside"
+            outside.mkdir()
+            target = write_usage(outside, "usage.json", {"api_calls": 1})
+            sneaky = root / "sub" / ".." / ".." / "outside" / "usage.json"
+            self.assertTrue(sneaky.is_file())
+            self.assertFalse(sneaky.resolve().is_relative_to(root.resolve()))
+            self.assertTrue(sneaky.resolve().samefile(target))
+            self.assertFalse(usage._is_safe_usage_path(sneaky, root))
+
+    def test_symlink_file_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            root = Path(tmp)
+            external = write_usage(
+                Path(outside), "usage.json", {"api_calls": 1}
+            )
+            link = root / "usage.json"
+            link.symlink_to(external)
+            self.assertFalse(usage._is_safe_usage_path(link, root))
+
+    def test_missing_path_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / "missing.json"
+            self.assertFalse(usage._is_safe_usage_path(missing, root))
 
 
 class RenderTests(unittest.TestCase):
