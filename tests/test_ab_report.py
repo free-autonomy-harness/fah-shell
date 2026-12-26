@@ -1371,6 +1371,157 @@ class AssemblerMetricsTest(unittest.TestCase):
         self.assertIsNone(self.row("run-a")["assembler_verify"])
 
 
+class AgreementMetricsTest(unittest.TestCase):
+    """Harness² meta-review agreement (fah-verify#77, PR3): строка и by_mode."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name) / "artifacts"
+        self.dir.mkdir()
+
+    def report(self) -> dict:
+        return build_report(self.dir, None)
+
+    def row(self, name: str) -> dict:
+        return next(r for r in self.report()["rows"] if r["run"] == name)
+
+    @staticmethod
+    def _meta_review_result(agreement: str, verdict: str = "approve") -> str:
+        return json.dumps({
+            "repo": "owner/name", "pr": 7,
+            "verdict": verdict, "conclusion": "success",
+            "degraded": False,
+            "harness2": {
+                "candidates": [
+                    {"stream": 1, "model": "m1", "strategy": "focused",
+                     "verdict": verdict, "reasons": ["a"]},
+                    {"stream": 2, "model": "m2", "strategy": "adversarial",
+                     "verdict": verdict, "reasons": ["b"]},
+                ],
+                "assembler": {"stream": 3, "model": "m3",
+                              "verdict": verdict, "rationale": "x"},
+                "agreement": agreement,
+                "degraded": False,
+                "assembler_changed_majority": False,
+            },
+        })
+
+    def test_agreement_from_meta_review_result_sidecar(self) -> None:
+        make_run(
+            self.dir, "run-a", status="success", memory={},
+            files={"meta-review-result.json": self._meta_review_result("unanimous")},
+        )
+        row = self.row("run-a")
+        self.assertEqual(row["agreement"], "unanimous")
+        self.assertIn("meta-review-result.json", row["quality_source"])
+
+    def test_agreement_from_meta_review_sidecar_nested(self) -> None:
+        make_run(
+            self.dir, "run-a", status="success", memory={},
+            files={"meta-review.json": json.dumps({
+                "verdict": "approve",
+                "harness2": {"agreement": "split"},
+            })},
+        )
+        self.assertEqual(self.row("run-a")["agreement"], "split")
+
+    def test_agreement_flat_outcomes_fallback(self) -> None:
+        outcomes = Path(self.dir.parent) / "outcomes.json"
+        outcomes.write_text(json.dumps({
+            "run-a": {"agreement": "assembler_overrides"},
+        }), encoding="utf-8")
+        make_run(self.dir, "run-a", status="success", memory={})
+        row = build_report(self.dir, outcomes)["rows"][0]
+        self.assertEqual(row["agreement"], "assembler_overrides")
+
+    def test_agreement_unknown_when_missing_or_outside_schema(self) -> None:
+        make_run(self.dir, "run-a", status="success", memory={})
+        make_run(
+            self.dir, "run-b", status="success", memory={},
+            files={"meta-review.json": json.dumps({
+                "verdict": "approve", "harness2": {"agreement": "bogus"},
+            })},
+        )
+        by_run = {r["run"]: r for r in self.report()["rows"]}
+        self.assertIsNone(by_run["run-a"]["agreement"])
+        self.assertIsNone(by_run["run-b"]["agreement"])
+
+    def test_agreement_aggregate_counts_and_shares(self) -> None:
+        for name, agreement in (
+            ("run-a", "unanimous"),
+            ("run-b", "unanimous"),
+            ("run-c", "split"),
+            ("run-d", "assembler_overrides"),
+        ):
+            make_run(
+                self.dir, name, status="success", memory={},
+                files={
+                    "meta-review-result.json": self._meta_review_result(agreement)
+                },
+            )
+        make_run(self.dir, "run-e", status="success", memory={})
+        agg = self.report()["by_mode"]["baseline"]
+        self.assertEqual(
+            agg["agreement_counts"],
+            {
+                "unanimous": 2,
+                "majority": 0,
+                "split": 1,
+                "assembler_overrides": 1,
+            },
+        )
+        self.assertEqual(agg["agreement_known"], 4)
+        self.assertEqual(agg["agreement_unknown"], 1)
+        self.assertEqual(agg["agreement_shares"]["unanimous"], 0.5)
+        self.assertEqual(agg["agreement_shares"]["split"], 0.25)
+        self.assertEqual(agg["agreement_shares"]["majority"], 0.0)
+
+    def test_agreement_markdown_columns(self) -> None:
+        make_run(
+            self.dir, "run-a", status="success", memory={},
+            files={"meta-review-result.json": self._meta_review_result("unanimous")},
+        )
+        make_run(self.dir, "run-b", status="success", memory={})
+        text = render_markdown(self.report())
+        self.assertIn(
+            "| режим | прогонов | merged rate | revert rate | avg attempts "
+            "| avg wall, с | cost, $ | уроков в промпте | valid PR rate "
+            "| verify rate | merge rate | retries avg | patch size avg "
+            "| regression files | agreement |",
+            text,
+        )
+        mode_line = next(
+            line for line in text.splitlines() if line.startswith("| baseline |")
+        )
+        self.assertIn(
+            "| unanimous=100% (1/1), majority=0% (0/1), split=0% (0/1), "
+            "assembler_overrides=0% (0/1) |",
+            mode_line,
+        )
+        self.assertIn(
+            "| run | mode | valid_pr | verify_passed | merge_sha | retries "
+            "| retry_reason | regression_files | patch_size | cost_usd "
+            "| assembler | assembler decision | assembler verify | agreement |",
+            text,
+        )
+        row_a = next(
+            line for line in text.splitlines() if line.startswith("| run-a ")
+        )
+        self.assertIn("| unanimous |", row_a)
+        row_b = next(
+            line for line in text.splitlines() if line.startswith("| run-b ")
+        )
+        self.assertIn("| unknown |", row_b)
+
+    def test_agreement_empty_mode_renders_unknown(self) -> None:
+        text = render_markdown(self.report())
+        mode_line = next(
+            line for line in text.splitlines() if line.startswith("| baseline |")
+        )
+        self.assertIn("| unknown |", mode_line)
+
+
 class JsonHardeningTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

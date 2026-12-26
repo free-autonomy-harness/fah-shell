@@ -10,8 +10,12 @@ Python/bash-оболочка рекурсии и анализа вокруг Fre
 - `scripts/harness2_install_check.py` — install-only preflight для `check`
   (тот же pinned upstream preflight с `judge=False`, без judge credentials);
 - `scripts/harness2_report.py` — machine-readable отчёт с redaction секретов;
-- `scripts/ab_report.py` — агрегаты по режимам памяти, парные сравнения и
-  baseline-проверки;
+- `scripts/ab_report.py` — агрегаты по режимам памяти, парные сравнения,
+  baseline-проверки и agreement Harness² meta-review (кандидаты vs assembler);
+- `scripts/meta_review_report.py` — pure-reader отчёт по
+  `meta-review-result.json` (схема `harness2-review-report/v1`: кандидаты,
+  assembler, agreement, degraded, сравнение кандидатов с итогом; `harness2:
+  null` → `disabled/absent`, битый/противоречивый блок → fail-closed exit 2);
 - `scripts/ab_benchmark.py` + `benchmarks/ab_subset.json` — benchmark-контур
   для A/B (#195, slices 1–2: фиксированное подмножество, пины model/seed/base SHA,
   per-task quality-отчёт, исполнение плана через `harness2_lab.sh run` и
