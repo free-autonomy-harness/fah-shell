@@ -428,9 +428,19 @@ class CompareTest(unittest.TestCase):
         self.assertIs(ab_compare.redact_text, ab_support.redact_text)
         self.assertFalse(hasattr(ab_compare, "QUERY_SECRET_RE"))
         self.assertFalse(hasattr(ab_compare, "BEARER_RE"))
-        # Канонический bearer-паттерн маскирует токен в т.ч. короткий.
+        # Канон маскирует Bearer-токены длиной ≥8 символов; 15-символьный
+        # тестовый токен выше порога.
         self.assertNotIn("abcDEF123456789",
                          ab_compare.redact_text("Bearer abcDEF123456789"))
+
+    def test_canonical_bearer_threshold_is_8_chars(self) -> None:
+        """Граница канона: Bearer 1–7 символов не маскируется, ≥8 → ***."""
+        # 7 символов — ниже порога канона, документируем реальное отличие от
+        # прежнего локального [...]+ (без притязаний на безопасность).
+        self.assertEqual(ab_compare.redact_text("Bearer abcdefg"),
+                         "Bearer abcdefg")
+        # 8 символов — ровно порог: матчится вся пара «Bearer <token>».
+        self.assertEqual(ab_compare.redact_text("Bearer abcdefgh"), "***")
 
     def test_no_socket_calls(self) -> None:
         path = write_report(self.root / "ab_batch_report.json", report(good_pairs(1)))
