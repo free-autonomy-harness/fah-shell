@@ -117,6 +117,28 @@ def _cost(data: dict[str, Any]) -> float | None:
     return None
 
 
+def _is_safe_usage_path(path: Path, root: Path) -> bool:
+    """True только для обычного файла внутри root без symlink-компонентов.
+
+    rglob следует symlink-каталогам (на Python 3.12 ``**`` заходит в них),
+    а symlink-файл usage.json читается как обычный файл — внешний файл
+    утёк бы в отчёт. Поэтому fail-closed: symlink-файл, любой symlink-
+    родитель или выход resolve() за пределы root отсекаются.
+    """
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        rel = path.relative_to(root)
+        current = root
+        for part in rel.parts:
+            current = current / part
+            if current.is_symlink():
+                return False
+        return path.resolve().is_relative_to(root.resolve())
+    except OSError:
+        return False
+
+
 def aggregate(directory: Path) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     totals: dict[str, Any] = {
@@ -127,6 +149,8 @@ def aggregate(directory: Path) -> dict[str, Any]:
         "cost_unknown_count": 0,
     }
     for path in sorted(directory.rglob("usage*.json")):
+        if not _is_safe_usage_path(path, directory):
+            continue
         data = load_usage(path)
         if not data:
             continue

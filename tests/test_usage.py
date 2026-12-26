@@ -214,6 +214,76 @@ class AggregateTests(unittest.TestCase):
             report = self.aggregate(tmp)
         self.assertEqual(report["rows"][0]["estimated_cost_usd"], 3.0)
 
+    def test_symlink_usage_file_is_not_read(self) -> None:
+        # rglob читает symlink-файл usage.json как обычный: внешний файл
+        # не должен попасть в отчёт (fail-closed, как safe_extract_zip).
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            directory = Path(tmp)
+            external = write_usage(
+                Path(outside),
+                "usage.json",
+                {"route": "EXTERNAL_SECRET_ROUTE", "api_calls": 7,
+                 "estimated_cost": 9.0},
+            )
+            (directory / "usage.json").symlink_to(external)
+            report = self.aggregate(directory)
+            outputs = []
+            for args in ([], ["--json"]):
+                buffer = io.StringIO()
+                with redirect_stdout(buffer):
+                    rc = usage.main(["--dir", str(directory), *args])
+                self.assertEqual(rc, 0)
+                outputs.append(buffer.getvalue())
+            text_out, json_out = outputs
+        self.assertEqual(report["rows"], [])
+        self.assertEqual(report["totals"]["api_calls"], 0)
+        for output in (text_out, json_out):
+            self.assertNotIn("EXTERNAL_SECRET_ROUTE", output)
+            self.assertNotIn("9.0000", output)
+
+    def test_symlink_directory_is_not_traversed(self) -> None:
+        # Symlink-каталог (в т.ч. на 3.12, где ** заходит в symlink-каталоги)
+        # не обходится: файлы из внешнего каталога не попадают в отчёт.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            directory = Path(tmp)
+            write_usage(
+                Path(outside),
+                "usage-leak.json",
+                {"route": "OUTSIDE_DIR_ROUTE", "api_calls": 3},
+            )
+            (directory / "linked").symlink_to(Path(outside), target_is_directory=True)
+            report = self.aggregate(directory)
+        self.assertEqual(report["rows"], [])
+        self.assertEqual(report["totals"]["api_calls"], 0)
+
+    def test_regular_file_still_read_alongside_rejected_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            directory = Path(tmp)
+            write_usage(directory, "usage-good.json",
+                        {"route": "LOCAL_ROUTE", "api_calls": 2,
+                         "estimated_cost": 0.5})
+            external = write_usage(
+                Path(outside), "usage.json",
+                {"route": "EXTERNAL_SECRET_ROUTE", "api_calls": 9},
+            )
+            (directory / "usage-link.json").symlink_to(external)
+            report = self.aggregate(directory)
+        self.assertEqual(len(report["rows"]), 1)
+        row = report["rows"][0]
+        self.assertEqual(row["route"], "LOCAL_ROUTE")
+        self.assertEqual(row["api_calls"], 2)
+        self.assertEqual(report["totals"]["api_calls"], 2)
+
+    def test_internal_symlink_file_is_rejected_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            real = write_usage(directory, "usage-real.json",
+                               {"route": "INTERNAL_ROUTE", "api_calls": 1})
+            (directory / "usage-link.json").symlink_to(real)
+            report = self.aggregate(directory)
+        self.assertEqual(len(report["rows"]), 1)
+        self.assertEqual(Path(report["rows"][0]["file"]).name, "usage-real.json")
+
     def test_mixed_known_and_unknown_totals(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
