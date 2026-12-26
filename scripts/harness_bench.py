@@ -55,6 +55,7 @@ _MANIFEST_KEYS = {"schema", "name", "tasks"}
 _TASK_KEYS = {"id", "issue_body", "base_sha", "model_pin", "seed"}
 _FIXTURES_KEYS = {"schema", "results"}
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _STATUS_PASS = {"passed", "pass", "success", "succeeded", "ok"}
 _STATUS_FAIL = {"failed", "fail", "failure"}
 
@@ -64,12 +65,23 @@ class BenchError(ValueError):
 
 
 # --------------------------------------------------------------------------- helpers
+def _safe_text(value: str) -> str:
+    """Заменить lone surrogate на U+FFFD: строка остаётся валидным UTF-8.
+
+    JSON допускает escape вида ``"\\ud800"``, но такая строка не кодируется в
+    UTF-8 и позже роняет sha256/запись отчёта. Замена (как ``errors=replace``
+    при чтении внешних данных) сохраняет длину смыслового текста и не даёт
+    трейсбека; валидный unicode не меняется. (Перенос из ab_benchmark.)
+    """
+    return _SURROGATE_RE.sub("\ufffd", value)
+
+
 def _field_str(value: Any, field: str) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
         raise BenchError(f"{field}: ожидается строка, получено {type(value).__name__}")
-    text = value.strip()
+    text = _safe_text(value).strip()
     return text or None
 
 
@@ -79,6 +91,7 @@ def _field_body(value: Any, field: str) -> str | None:
         return None
     if not isinstance(value, str):
         raise BenchError(f"{field}: ожидается строка, получено {type(value).__name__}")
+    value = _safe_text(value)
     return value if value.strip() else None
 
 
@@ -416,7 +429,7 @@ def normalize_result(raw: Mapping[str, Any], task: BenchTask, leg: str) -> TaskR
     elif isinstance(patch_raw, str):
         # Патч хранится уже отредактированным: sha256/размер в отчёте обязаны
         # соответствовать именно тому тексту, который записан.
-        patch = redact_text(patch_raw)
+        patch = redact_text(_safe_text(patch_raw))
     else:
         raise BenchError(f"{where}.patch: ожидается строка unified diff, получено {patch_raw!r}")
 
