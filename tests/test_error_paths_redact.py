@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import secrets
 import subprocess
@@ -19,9 +21,23 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.publish_lessons import render_experience  # noqa: E402
 
 PUBLISH = ROOT / "scripts" / "publish_lessons.py"
 EXTRACT = ROOT / "scripts" / "extract_lesson.py"
+
+
+class _ExplodingValue:
+    """Значение, чей __str__ кидает исключение с секретом в тексте."""
+
+    def __init__(self, message: str) -> None:
+        self._message = message
+
+    def __str__(self) -> str:
+        raise ValueError(self._message)
 
 
 class ErrorPathsRedactTest(unittest.TestCase):
@@ -71,6 +87,47 @@ class ErrorPathsRedactTest(unittest.TestCase):
         self.assertIn("error:", proc.stderr)
         self.assertIn("***", proc.stderr)
         self.assertNotIn(secret, proc.stderr)
+
+    def test_publish_lessons_render_warning_redacted(self) -> None:
+        """render_experience: исключение рендера с секретом → warning с `***`."""
+        secret = self._runtime_secret("ghp_")
+        broken = {"id": "broken", "evidence_contrast": _ExplodingValue(secret)}
+        valid = {
+            "id": "ok-one",
+            "target": "sandbox",
+            "task_type": "frontend",
+            "symptom": "symptom",
+            "action": "action",
+            "evidence_contrast": "contrast",
+        }
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            text = render_experience([broken, valid])
+        logged = stderr.getvalue()
+        self.assertIn("warning: skipping unrenderable lesson record", logged)
+        self.assertIn("***", logged)
+        self.assertNotIn(secret, logged)
+        self.assertIn("## ok-one", text)
+        self.assertNotIn("## broken", text)
+
+    def test_publish_lessons_render_warning_redacts_env_secret(self) -> None:
+        """render_experience: env-секрет в тексте исключения тоже маскируется."""
+        secret = self._runtime_secret("plain")
+        broken = {"id": "broken", "evidence_contrast": _ExplodingValue(f"boom {secret}")}
+        stderr = io.StringIO()
+        previous = os.environ.get("FAH_TEST_WARNING_TOKEN")
+        os.environ["FAH_TEST_WARNING_TOKEN"] = secret
+        try:
+            with contextlib.redirect_stderr(stderr):
+                render_experience([broken])
+        finally:
+            if previous is None:
+                os.environ.pop("FAH_TEST_WARNING_TOKEN", None)
+            else:
+                os.environ["FAH_TEST_WARNING_TOKEN"] = previous
+        logged = stderr.getvalue()
+        self.assertIn("***", logged)
+        self.assertNotIn(secret, logged)
 
 
 if __name__ == "__main__":
