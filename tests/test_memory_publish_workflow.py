@@ -61,9 +61,11 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertEqual(len(matches), 1, name)
         return matches[0]
 
-    def test_only_manual_dispatch(self) -> None:
-        self.assertEqual(set(self.on), {"workflow_dispatch"})
-        for trigger in ("schedule", "pull_request", "push", "repository_dispatch"):
+    def test_only_manual_and_repo_dispatch(self) -> None:
+        # Manual dispatch preserved; auto-chain uses repository_dispatch from fah-work.
+        self.assertEqual(set(self.on), {"workflow_dispatch", "repository_dispatch"})
+        self.assertEqual(self.on["repository_dispatch"]["types"], ["lessons-extract-ready"])
+        for trigger in ("schedule", "pull_request", "push", "workflow_run"):
             self.assertNotIn(trigger, self.on)
 
     def test_f2_job_guard_is_main_ref_and_environment_declaration(self) -> None:
@@ -91,13 +93,22 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertEqual(self.doc["permissions"], {"contents": "read"})
         self.assertIn(self.job.get("permissions"), (None, {"contents": "read"}))
 
-    def test_inputs_contract_is_work_repo_only(self) -> None:
+    def test_inputs_contract_preserves_work_repo_and_adds_artifact_mode(self) -> None:
         inputs = self.on["workflow_dispatch"]["inputs"]
-        self.assertEqual(set(inputs), {"work_repo"})
+        self.assertEqual(
+            set(inputs),
+            {"work_repo", "draft_source", "artifact_run_id", "artifact_name", "source_repo"},
+        )
         self.assertFalse(inputs["work_repo"]["required"])
         self.assertEqual(inputs["work_repo"]["type"], "string")
         # A-39: workflow-дефолт пуст, work собирается из owner репо в env.
         self.assertEqual(inputs["work_repo"]["default"], "")
+        # local mode is the default (backward-compat).
+        self.assertEqual(inputs["draft_source"]["default"], "local")
+        self.assertEqual(inputs["draft_source"]["options"], ["local", "artifact"])
+        self.assertEqual(inputs["artifact_run_id"]["default"], "")
+        self.assertEqual(inputs["artifact_name"]["default"], "")
+        self.assertEqual(inputs["source_repo"]["default"], "")
         self.assertNotIn("harness-work", self.text)
 
     def test_inputs_and_secrets_not_interpolated_into_run_scripts(self) -> None:
@@ -156,11 +167,13 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
                 "repositories": "${{ steps.work.outputs.name }}",
                 "permission-contents": "write",
                 "permission-pull-requests": "write",
+                "permission-actions": "read",
             },
         )
-        writes = [k for k in token["with"] if k.startswith("permission-")]
+        perms = [k for k in token["with"] if k.startswith("permission-")]
+        # actions:read is needed only to download lessons-extract artifact from fah-work.
         self.assertEqual(
-            writes, ["permission-contents", "permission-pull-requests"]
+            perms, ["permission-contents", "permission-pull-requests", "permission-actions"]
         )
 
     def test_work_checkout_uses_app_token_with_not_persisted_credentials(self) -> None:
@@ -180,13 +193,43 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
             },
         )
 
+    def test_artifact_mode_downloads_draft_from_work_run(self) -> None:
+        step = self._step("Download draft artifact")
+        self.assertEqual(step.get("if"), "steps.draft.outputs.mode == 'artifact'")
+        self.assertEqual(step["uses"], "actions/download-artifact@v4")
+        self.assertEqual(
+            step["with"],
+            {
+                "name": "${{ steps.draft.outputs.artifact_name }}",
+                "run-id": "${{ steps.draft.outputs.artifact_run_id }}",
+                "repository": "${{ steps.draft.outputs.source_repo }}",
+                "github-token": "${{ steps.work-write.outputs.token }}",
+                "path": "artifact-draft",
+            },
+        )
+
+    def test_resolve_draft_source_defaults_to_local_and_supports_dispatch(self) -> None:
+        step = self._step("Resolve draft source")
+        env = step["env"]
+        self.assertEqual(env["EVENT_NAME"], "${{ github.event_name }}")
+        self.assertEqual(env["INPUT_DRAFT_SOURCE"], "${{ inputs.draft_source || '' }}")
+        self.assertEqual(env["PAYLOAD_ARTIFACT_RUN_ID"], "${{ github.event.client_payload.artifact_run_id || '' }}")
+        self.assertEqual(env["PAYLOAD_ARTIFACT_NAME"], "${{ github.event.client_payload.artifact_name || '' }}")
+        self.assertEqual(env["PAYLOAD_SOURCE_REPO"], "${{ github.event.client_payload.work_repo || '' }}")
+        run = step["run"]
+        self.assertIn('mode="local"', run)
+        self.assertIn('draft_path="memory/draft.json"', run)
+        self.assertIn('draft_path="artifact-draft/draft.json"', run)
+        self.assertIn('lessons-extract-ready', self.text)
+
+
     def test_resolve_work_repo_step_exposes_canonical_outputs(self) -> None:
         step = self._step("Resolve work repo name")
         self.assertEqual(step["id"], "work")
         self.assertEqual(
             step["env"],
             {
-                "WORK_REPO": "${{ inputs.work_repo || format('{0}/fah-work', github.repository_owner) }}",
+                "WORK_REPO": "${{ inputs.work_repo || github.event.client_payload.work_repo || format('{0}/fah-work', github.repository_owner) }}",
                 "REPO_OWNER": "${{ github.repository_owner }}",
             },
         )
@@ -198,6 +241,7 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertIn('>> "$GITHUB_OUTPUT"', run)
         self.assertNotIn("WORK_REPO", run)
         self.assertNotIn("${{ inputs.", run)
+        self.assertNotIn("${{ github.event.", run)
 
     def test_resolve_step_dynamic_outputs_are_canonical_lowercase(self) -> None:
         """F3: реальный GITHUB_OUTPUT, case-variant входа → lower-case owner."""
@@ -261,11 +305,11 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         )
 
     def test_validate_step_env_is_pinned(self) -> None:
-        """T50-нит: env шага Validate запинен (сырой input только здесь)."""
+        """T50-нит: env шага Validate запинен (сырой input/payload только здесь)."""
         self.assertEqual(
             self._step("Validate inputs")["env"],
             {
-                "WORK_REPO": "${{ inputs.work_repo || format('{0}/fah-work', github.repository_owner) }}",
+                "WORK_REPO": "${{ inputs.work_repo || github.event.client_payload.work_repo || format('{0}/fah-work', github.repository_owner) }}",
                 "REPO_OWNER": "${{ github.repository_owner }}",
             },
         )
@@ -319,7 +363,8 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         publish = self._step("Validate draft and publish snapshot")
         run = publish["run"]
         self.assertIn("scripts/publish_lessons.py publish", run)
-        self.assertIn('--draft memory/draft.json', run)
+        # Draft path comes from resolved draft source (local default = memory/draft.json).
+        self.assertIn('--draft "$DRAFT_PATH"', run)
         self.assertIn('--snapshot work-checkout/memory/published.json', run)
         self.assertIn('--quarantine quarantine', run)
         self.assertIn('--report report.json', run)
@@ -327,7 +372,10 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertNotIn("--model", run)
         self.assertNotIn("--work-scripts", self.text)
         self.assertNotIn("--model", self.text)
-        self.assertFalse(publish.get("env"))
+        self.assertEqual(publish.get("env"), {"DRAFT_PATH": "${{ steps.draft.outputs.draft_path }}"})
+        # Default local mode keeps using the in-repo draft.
+        draft_step = self._step("Resolve draft source")
+        self.assertIn('draft_path="memory/draft.json"', draft_step["run"])
         # Черновик этого репозитория несёт мигрированные из fah-core уроки
         # (migrated draft lessons, byte-for-byte как в fah-core).
         draft = json.loads(DRAFT.read_text(encoding="utf-8"))
