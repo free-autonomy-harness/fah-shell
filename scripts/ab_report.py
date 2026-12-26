@@ -39,6 +39,16 @@ run -> запись, список записей с полем `run` или од
 - `cost_usd` — "unknown", если нет ни одного usable `usage*.json`; 0.0 при
   наличии usage-записи — известное значение (бесплатный маршрут).
 
+Выбор assembler'а (T123, аддитивно): `decision`/`decision_source` — чей
+результат выбран и кем решено (контракт `candidate_report.py`: A|B|MERGED|
+REWRITTEN, "assembler"|"fallback"), `assembler` — компактная проекция секции
+assembler (model/strategy/valid) из sidecar `candidate_report.json`,
+`assembler_verify` — tri-state вердикт шага ("pass"/"fail"/None). Источники —
+sidecar и явные поля outcomes/ab_report/dry_run/batch; нет данных — None
+(unknown), не «выбора не было». Агрегат `by_mode` дополняется
+`assembler_choices`/`assembler_known`/`assembler_unknown`/`assembler_models`/
+`assembler_verify_pass`/`assembler_verify_fail`.
+
 Агрегаты `by_mode` не выдают частичное за целое: `total_cost_usd` —
 "unknown", если стоимость известна не у всех прогонов режима
 (`known_cost_usd_total` — сумма известных), а счётчики `*_unknown`
@@ -156,6 +166,10 @@ BATCH_QUALITY_FIELDS = (
     "review_passed", "merge_sha", "retries", "retry_reason",
     "regression_files", "seed",
 )
+
+#: Поля выбора assembler'а (T123) перечислены в docstring модуля
+#: (decision/decision_source/assembler/assembler_verify); список
+#: фиксированный, схема расширяется только аддитивно.
 
 # Конвенция имён подкаталогов артефактов: `pair<N>-<суффикс>` → пара `pair<N>`.
 PAIR_NAME_RE = re.compile(r"^(pair\d+)-")
@@ -682,6 +696,10 @@ SIDECAR_FILES = (
     ("pr", ("pr.json", "pull-request.json")),
     ("meta-review", ("meta-review.json", "meta_review.json")),
     ("judge", ("judge.json", "judged.json")),
+    # T123: отчёт candidate_report.py (двух-кандидатный A/B + assembler).
+    # Это публикуемый артефакт (redact_obj на producer'е), поэтому redact_obj
+    # на читателе — защита в глубину, а не исправление утечки.
+    ("candidate-report", ("candidate_report.json", "candidate-report.json")),
 )
 
 
@@ -731,7 +749,10 @@ def sidecar_quality(run_dir: Path) -> dict[str, Any]:
     - ``pr.json``: ``number``, ``state``, ``merged``/``merged_at``,
       ``head.sha``/``head_sha``, ``changed_files``/``additions``/``deletions``;
     - ``meta-review.json``: ``verdict``/``result``/``conclusion``/``review``;
-    - ``judge.json``: ``verdict``/``result``/``passed``/``pass``/``score``.
+    - ``judge.json``: ``verdict``/``result``/``passed``/``pass``/``score``;
+    - ``candidate_report.json``: отчёт candidate_report.py; поля выбора
+      assembler'а (T123) извлекает summarize_run из сырого документа,
+      который сохраняется под ключом ``candidate_report``.
 
     Всё tri-state: нет файла/поля или проверка pending → None, это НЕ провал.
     Возвращает PR-поля, patch-размер, verify/valid PR, review-вердикт,
@@ -836,8 +857,79 @@ def sidecar_quality(run_dir: Path) -> dict[str, Any]:
     score = _first_key(judge, "score", "grade")
     if _is_finite_number(score):
         quality["judge_score"] = float(score)
+    # T123: сырой отчёт candidate_report сохраняется под отдельным ключом:
+    # поля выбора assembler'а (decision/decision_source/модель) извлекает
+    # summarize_run, а сам dict попадает в sources как слой evidence.
+    if "candidate-report" in files:
+        quality["candidate_report"] = files["candidate-report"]
     quality["quality_sources"] = sources
     return quality
+
+
+def assembler_fields_from_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Поля выбора assembler'а (T123) из отчёта candidate_report.
+
+    Имена сверены с producer'ом (``candidate_report.py``,
+    ``harness2-candidate-report/v1``): ``decision`` — эффективное решение
+    (A|B|MERGED|REWRITTEN, включая fallback), ``decision_source`` —
+    "assembler"|"fallback", секция ``assembler`` несёт ``model``.
+    Нечитаемый/чужой JSON sidecar не должен создавать поля: без валидного
+    ``decision_source`` считаем выбор неизвестным (None), а не «нет выбора».
+    """
+    if not isinstance(report, dict):
+        return {}
+    fields: dict[str, Any] = {}
+    decision = _str_unknown(report.get("decision"))
+    source = _str_unknown(report.get("decision_source"))
+    if decision and source:
+        fields["decision"] = decision
+        fields["decision_source"] = source
+        assembler = report.get("assembler")
+        if isinstance(assembler, dict):
+            # Компактная проекция секции assembler: только поля выбора,
+            # rationale/patch/notes в строку A/B-отчёта не переносятся.
+            projection: dict[str, Any] = {}
+            for key in ("model", "strategy"):
+                value = _str_unknown(assembler.get(key))
+                if value:
+                    projection[key] = value
+            if isinstance(assembler.get("valid"), bool):
+                projection["valid"] = assembler["valid"]
+            if projection:
+                fields["assembler"] = projection
+    return fields
+
+
+def assembler_verify_from_sources(sources: list[dict[str, Any]]) -> str | None:
+    """Tri-state вердикта verify assembler-шага: "pass"/"fail"/None.
+
+    Источник — только явные поля артефактов (outcomes/ab_report/dry_run/
+    batch/…): ``assembler_verify`` ("pass"/"fail") или ``assembler.verdict``
+    в форме ``candidate_report``. Поле ``verify.verdict`` внутри
+    ``assembler/meta.json`` — это вердикт кандидата после сборки, а не
+    самопроверка assembler'а, поэтому им сознательно не пользуемся:
+    выдумывать факт нельзя. Нет поля — None (unknown).
+    """
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        value = source.get("assembler_verify")
+        if value is not None:
+            state = _tri_conclusion(value)
+            if state is not None:
+                return "pass" if state else "fail"
+        assembler = source.get("assembler")
+        if isinstance(assembler, dict):
+            # candidate_report: {"assembler": {"valid": bool, ...}} или
+            # сырой шаг: {"assembler": {"verdict": "pass"|"fail", ...}}.
+            verdict = assembler.get("verdict")
+            if verdict is not None:
+                state = _tri_conclusion(verdict)
+                if state is not None:
+                    return "pass" if state else "fail"
+            if isinstance(assembler.get("valid"), bool):
+                return "pass" if assembler["valid"] else "fail"
+    return None
 
 
 def summarize_run(
@@ -983,6 +1075,25 @@ def summarize_run(
     if verify_passed is None and verify_agent is False:
         # Явный провал проверок в попытках не маскируется отсутствием поля.
         verify_passed = False
+    # Выбор assembler'а (T123): candidate_report.json sidecar первичен
+    # (producer соблюдает fail-closed валидацию), явные поля источников —
+    # fallback для прогонов, где отчёт ещё не разложен рядом с meta.json.
+    candidate_sidecar = (
+        sidecar.get("candidate_report")
+        if isinstance(sidecar.get("candidate_report"), dict)
+        else None
+    )
+    assembler_report = assembler_fields_from_report(candidate_sidecar or {})
+    if assembler_report:
+        decision = str_or_none(assembler_report.get("decision"))
+        decision_source = str_or_none(assembler_report.get("decision_source"))
+    else:
+        decision = str_or_none(first_present(sources, "decision"))
+        decision_source = str_or_none(first_present(sources, "decision_source"))
+    assembler_verify = assembler_verify_from_sources(sources)
+    if assembler_verify is None and candidate_sidecar:
+        assembler_verify = assembler_verify_from_sources([candidate_sidecar])
+    assembler_section = assembler_report.get("assembler")
     review_verdict = sidecar.get("review_verdict")
     if review_verdict is None and isinstance(batch_entry.get("review_passed"), bool):
         review_verdict = "pass" if batch_entry["review_passed"] else "fail"
@@ -1038,6 +1149,13 @@ def summarize_run(
         "review_agent": review_agent,
         "review_verdict": review_verdict,
         "merge_sha": str_from_sources(sources, "merge_sha", "merge_commit_sha"),
+        # Выбор assembler'а (T123, аддитивно): None = неизвестно; поля
+        # повторяют контракт candidate_report.py, чтобы читать их тем же
+        # потребителем.
+        "assembler": assembler_section,
+        "decision": decision,
+        "decision_source": decision_source,
+        "assembler_verify": assembler_verify,
         "retries": retries,
         "retry_reason": retry_reason,
         "regression_files": regression_from(patch_files, scope_files),
@@ -1207,6 +1325,21 @@ def build_report(
         })
         valid_stats = bool_stats(items, "valid_pr")
         verify_stats = bool_stats(items, "verify_passed")
+        # Выбор assembler'а (T123): по режиму считаем только известные
+        # решения; assembler_known/unknown показывают знаменатель.
+        assembler_decisions = [
+            str(item["decision"]) for item in items
+            if item.get("decision") is not None and item.get("decision_source")
+        ]
+        assembler_models = sorted({
+            str(item["assembler"]["model"]) for item in items
+            if isinstance(item.get("assembler"), dict)
+            and str_or_none(item["assembler"].get("model"))
+        })
+        assembler_verify_values = [
+            str(item["assembler_verify"]) for item in items
+            if item.get("assembler_verify") in {"pass", "fail"}
+        ]
         summary[mode] = {
             "runs": len(items),
             "merged_rate": merged_rate(items),
@@ -1254,6 +1387,21 @@ def build_report(
             }),
             "regression_files_known": len(known_regressions),
             "regression_files_unknown": len(regressions) - len(known_regressions),
+            # Выбор assembler'а (T123, аддитивно): распределение решений,
+            # счётчик известных и модели assembler'а по прогонам режима.
+            "assembler_choices": {
+                str(choice): assembler_decisions.count(choice)
+                for choice in sorted(set(assembler_decisions))
+            },
+            "assembler_known": len(assembler_decisions),
+            "assembler_unknown": len(items) - len(assembler_decisions),
+            "assembler_models": assembler_models,
+            "assembler_verify_pass": sum(
+                value == "pass" for value in assembler_verify_values
+            ),
+            "assembler_verify_fail": sum(
+                value == "fail" for value in assembler_verify_values
+            ),
         }
 
     by_features: dict[str, list[dict[str, Any]]] = {}
@@ -1426,10 +1574,25 @@ def render_markdown(report: dict[str, Any]) -> str:
         "## Quality по прогонам",
         "",
         "| run | mode | valid_pr | verify_passed | merge_sha | retries "
-        "| retry_reason | regression_files | patch_size | cost_usd |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| retry_reason | regression_files | patch_size | cost_usd "
+        "| assembler | assembler decision | assembler verify |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in report.get("rows") or []:
+        assembler_cell = row.get("assembler")
+        if isinstance(assembler_cell, dict):
+            assembler_text = ", ".join(
+                f"{key}={assembler_cell[key]}"
+                for key in ("model", "strategy", "valid")
+                if assembler_cell.get(key) is not None
+            ) or "unknown"
+        else:
+            assembler_text = "unknown"
+        decision_cell = (
+            f"{row.get('decision')} ({row.get('decision_source')})"
+            if row.get("decision") is not None and row.get("decision_source")
+            else "unknown"
+        )
         lines.append(
             f"| {_md_cell(row.get('run'))} | {_md_cell(row.get('mode'))} "
             f"| {_fmt_quality(row.get('valid_pr'))} "
@@ -1439,7 +1602,10 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {_md_cell(row.get('retry_reason'))} "
             f"| {_md_cell(row.get('regression_files'))} "
             f"| {_md_cell(row.get('patch_size'))} "
-            f"| {_md_cell(row.get('cost_usd'))} |"
+            f"| {_md_cell(row.get('cost_usd'))} "
+            f"| {_md_cell(assembler_text)} "
+            f"| {_md_cell(decision_cell)} "
+            f"| {_md_cell(row.get('assembler_verify'))} |"
         )
 
     by_pair = report.get("by_pair") or {}
