@@ -1,16 +1,43 @@
 name: fah-shell / memory-publish
 
-# Stage C (manual): доверенная публикация structured memory. Агент этот
-# workflow не запускает и в целевой репозиторий не пишет: только оператор
-# (workflow_dispatch) и доверенный App-токен (ветка + PR). PR создаётся,
+# Stage C: доверенная публикация structured memory. Агент этот workflow не
+# запускает и в целевой репозиторий не пишет: только оператор
+# (workflow_dispatch) / авто-цепочка (repository_dispatch от fah-work
+# lessons-extract) и доверенный App-токен (ветка + PR). PR создаётся,
 # но не принимается автоматически, а прямой записи в основную ветку нет.
-# Черновик живёт в этом репозитории (memory/draft.json), снапшот и индекс
-# EXPERIENCE.md готовятся в checkout целевого репозитория.
+# Черновик по умолчанию живёт в этом репозитории (memory/draft.json); в
+# авто-режиме черновик берётся из artifact lessons-extract в fah-work.
+# Снапшот и индекс EXPERIENCE.md готовятся в checkout целевого репозитория.
 on:
+  repository_dispatch:
+    types: [lessons-extract-ready]
   workflow_dispatch:
     inputs:
       work_repo:
         description: "owner/repo, куда публикуется snapshot (пусто = work владельца репо)"
+        required: false
+        type: string
+        default: ""
+      draft_source:
+        description: "local = memory/draft.json в этом репо; artifact = скачать draft.json из lessons-extract artifact"
+        required: false
+        type: choice
+        options:
+          - local
+          - artifact
+        default: local
+      artifact_run_id:
+        description: "Run id в source_repo, содержащий artifact (для draft_source=artifact)"
+        required: false
+        type: string
+        default: ""
+      artifact_name:
+        description: "Имя artifact (для draft_source=artifact, напр. lessons-extract-<agent_run_id>)"
+        required: false
+        type: string
+        default: ""
+      source_repo:
+        description: "owner/repo, где лежит artifact (пусто = <owner>/fah-work)"
         required: false
         type: string
         default: ""
@@ -28,6 +55,7 @@ jobs:
     # безопасности: workflow_dispatch запускает файл из выбранного ref.
     # Граница — environment memory-publish (branch policy main, reviewers,
     # secrets) и branch protection/CODEOWNERS; их настраивает владелец.
+    # repository_dispatch тоже приходит на default branch.
     if: github.ref == 'refs/heads/main'
     environment: memory-publish
     runs-on: ubuntu-latest
@@ -41,9 +69,73 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Resolve draft source
+        id: draft
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRAFT_SOURCE: ${{ inputs.draft_source || '' }}
+          INPUT_ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id || '' }}
+          INPUT_ARTIFACT_NAME: ${{ inputs.artifact_name || '' }}
+          INPUT_SOURCE_REPO: ${{ inputs.source_repo || '' }}
+          INPUT_WORK_REPO: ${{ inputs.work_repo || '' }}
+          PAYLOAD_ARTIFACT_RUN_ID: ${{ github.event.client_payload.artifact_run_id || '' }}
+          PAYLOAD_ARTIFACT_NAME: ${{ github.event.client_payload.artifact_name || '' }}
+          PAYLOAD_SOURCE_REPO: ${{ github.event.client_payload.work_repo || '' }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          mode="local"
+          artifact_run_id=""
+          artifact_name=""
+          source_repo=""
+          if [ "$EVENT_NAME" = "repository_dispatch" ]; then
+            mode="artifact"
+            artifact_run_id="$PAYLOAD_ARTIFACT_RUN_ID"
+            artifact_name="$PAYLOAD_ARTIFACT_NAME"
+            source_repo="$PAYLOAD_SOURCE_REPO"
+          else
+            mode="${INPUT_DRAFT_SOURCE:-local}"
+            artifact_run_id="$INPUT_ARTIFACT_RUN_ID"
+            artifact_name="$INPUT_ARTIFACT_NAME"
+            source_repo="$INPUT_SOURCE_REPO"
+          fi
+          if [ -z "$source_repo" ]; then
+            source_repo="${REPO_OWNER,,}/fah-work"
+          fi
+          case "$mode" in
+            local|artifact) ;;
+            *) echo "::error::draft_source must be local or artifact" >&2; exit 1 ;;
+          esac
+          if [ "$mode" = "artifact" ]; then
+            if ! [[ "$artifact_run_id" =~ ^[0-9]+$ ]]; then
+              echo "::error::artifact_run_id must be a numeric run id" >&2; exit 1
+            fi
+            if ! [[ "$artifact_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::artifact_name is invalid" >&2; exit 1
+            fi
+            if ! [[ "$source_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ "$source_repo" == *".."* ]]; then
+              echo "::error::source_repo must be owner/repo" >&2; exit 1
+            fi
+            if [[ "${source_repo,,}" != "${REPO_OWNER,,}/fah-work" ]]; then
+              echo "::error::source_repo must be ${REPO_OWNER}/fah-work" >&2; exit 1
+            fi
+          fi
+          draft_path="memory/draft.json"
+          if [ "$mode" = "artifact" ]; then
+            draft_path="artifact-draft/draft.json"
+          fi
+          {
+            echo "mode=$mode"
+            echo "artifact_run_id=$artifact_run_id"
+            echo "artifact_name=$artifact_name"
+            echo "source_repo=${source_repo,,}"
+            echo "source_repo_name=fah-work"
+            echo "draft_path=$draft_path"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Validate inputs
         env:
-          WORK_REPO: ${{ inputs.work_repo || format('{0}/fah-work', github.repository_owner) }}
+          WORK_REPO: ${{ inputs.work_repo || github.event.client_payload.work_repo || format('{0}/fah-work', github.repository_owner) }}
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
@@ -66,7 +158,7 @@ jobs:
       - name: Resolve work repo name
         id: work
         env:
-          WORK_REPO: ${{ inputs.work_repo || format('{0}/fah-work', github.repository_owner) }}
+          WORK_REPO: ${{ inputs.work_repo || github.event.client_payload.work_repo || format('{0}/fah-work', github.repository_owner) }}
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
@@ -76,9 +168,12 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # Пишущий App-токен: только содержимое и pull-requests целевого
-      # репозитория; без APP_ID/APP_PRIVATE_KEY шаг упадёт fail-closed.
-      - name: Work write token
-        id: work-write
+      # репозитория. permission-actions: read запрашивается только в
+      # artifact-режиме (скачивание artifact из fah-work); local mode
+      # остаётся минимальным. Без APP_ID/APP_PRIVATE_KEY шаг упадёт fail-closed.
+      - name: Work write token (local)
+        id: work-write-local
+        if: steps.draft.outputs.mode != 'artifact'
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -88,25 +183,50 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
+      - name: Work write token (artifact)
+        id: work-write-artifact
+        if: steps.draft.outputs.mode == 'artifact'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.work.outputs.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-actions: read
+
+      - name: Download draft artifact
+        if: steps.draft.outputs.mode == 'artifact'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.draft.outputs.artifact_name }}
+          run-id: ${{ steps.draft.outputs.artifact_run_id }}
+          repository: ${{ steps.draft.outputs.source_repo }}
+          github-token: ${{ steps.work-write-artifact.outputs.token }}
+          path: artifact-draft
+
       - name: Checkout work repo
         uses: actions/checkout@v4
         with:
           repository: ${{ steps.work.outputs.repo }}
-          token: ${{ steps.work-write.outputs.token }}
+          token: ${{ steps.work-write-artifact.outputs.token || steps.work-write-local.outputs.token }}
           path: work-checkout
           persist-credentials: false
 
       - name: Validate draft and publish snapshot
+        env:
+          DRAFT_PATH: ${{ steps.draft.outputs.draft_path }}
         run: |
           python3 scripts/publish_lessons.py publish \
-            --draft memory/draft.json \
+            --draft "$DRAFT_PATH" \
             --snapshot work-checkout/memory/published.json \
             --quarantine quarantine \
             --report report.json
 
       - name: Open PR with new snapshot
         env:
-          GH_TOKEN: ${{ steps.work-write.outputs.token }}
+          GH_TOKEN: ${{ steps.work-write-artifact.outputs.token || steps.work-write-local.outputs.token }}
           WORK_REPO: ${{ steps.work.outputs.repo }}
           # F1 (fuzz): строковый id может быть lone surrogate из JSON
           # ("\ud800") — isinstance(str) такой id пропускает, а print в
