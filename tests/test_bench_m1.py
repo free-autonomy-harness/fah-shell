@@ -678,23 +678,37 @@ class WorkflowM1Test(unittest.TestCase):
         q1_keys = {"NVIDIA_API_KEY"} | {
             f"NVIDIA_API_KEY_{idx}" for idx in range(1, 17, 2)
         }
-        secret_steps = [
-            step
-            for step in self.steps
-            if any(k.startswith("NVIDIA_API_KEY") for k in (step.get("env") or {}))
-        ]
-        # Два платных режима: run (одна задача+judge) и bench (A/B benchmark).
-        self.assertEqual(len(secret_steps), 2)
+        self.assertNotIn("toJSON(secrets)", self.text)
+        selector = self._step("Select NVIDIA Q2 key")
+        self.assertEqual(selector["id"], "nvidia-key")
         self.assertEqual(
-            sorted(step.get("if", "") for step in secret_steps),
+            selector["if"], "${{ inputs.mode == 'run' || inputs.mode == 'bench' }}"
+        )
+        allowlist = selector["env"]
+        self.assertEqual(
+            [k for k in allowlist if k.startswith("NVIDIA_API_KEY")], q2_allowlist
+        )
+        for q2_key in q2_allowlist:
+            self.assertEqual(allowlist[q2_key], f"${{{{ secrets.{q2_key} }}}}")
+        for q1_key in q1_keys:
+            self.assertNotIn(q1_key, allowlist)
+
+        # Два платных режима: run (одна задача+judge) и bench (A/B benchmark).
+        model_steps = [
+            self._step(name)
+            for name in ("Harness² lab model run", "A/B benchmark model run")
+        ]
+        self.assertEqual(
+            sorted(step.get("if", "") for step in model_steps),
             ["${{ inputs.mode == 'bench' }}", "${{ inputs.mode == 'run' }}"],
         )
-        for step in secret_steps:
+        for step in model_steps:
             env = step["env"]
-            for q1_key in q1_keys:
-                self.assertNotIn(q1_key, env)
-            for q2_key in q2_allowlist:
-                self.assertEqual(env[q2_key], f"${{{{ secrets.{q2_key} }}}}")
+            self.assertEqual(
+                env["NVIDIA_API_KEY"],
+                "${{ secrets[steps.nvidia-key.outputs.name] }}",
+            )
+            self.assertFalse(any(k.startswith("NVIDIA_API_KEY_") for k in env))
             self.assertEqual(env.get("FAH_KEY_DISCRIMINATOR"), "${{ github.run_id }}")
         non_model = self._step("Harness² lab setup/check")
         self.assertIn("inputs.mode != 'run'", non_model.get("if", ""))

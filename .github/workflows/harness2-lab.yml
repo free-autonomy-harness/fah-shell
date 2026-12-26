@@ -117,13 +117,14 @@ jobs:
           HARNESS2_LAB_DIR: .harness-state/harness2-lab
         run: bash scripts/harness2_lab.sh "$MODE"
 
-      # Только model-run получает Q2-ключи NVIDIA (allowlist NVIDIA_API_KEY_2..16,
-      # без Q1 и без дампа secrets). Внутри скрипта credential остаётся
-      # неэкспортированным во время setup/check subprocess-ов.
-      - name: Harness² lab model run
-        if: ${{ inputs.mode == 'run' }}
+      # Q2 (service) allowlist: только чётные NVIDIA_API_KEY_2..16, без base/Q1
+      # и без дампа secrets. key_select.py отдаёт ТОЛЬКО имя живого ключа;
+      # пустая очередь = fail-closed без подмены Q1. RUN_ID — целое github.run_id.
+      - name: Select NVIDIA Q2 key
+        id: nvidia-key
+        if: ${{ inputs.mode == 'run' || inputs.mode == 'bench' }}
         env:
-          MODE: run
+          RUN_ID: ${{ github.run_id }}
           NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
           NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
           NVIDIA_API_KEY_6: ${{ secrets.NVIDIA_API_KEY_6 }}
@@ -132,6 +133,25 @@ jobs:
           NVIDIA_API_KEY_12: ${{ secrets.NVIDIA_API_KEY_12 }}
           NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
           NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
+        run: |
+          set -euo pipefail
+          name="$(python3 scripts/key_select.py select \
+            --provider nvidia --queue service \
+            --discriminator "$RUN_ID" --config fah.config.yml)" || {
+            echo "::error::no live NVIDIA Q2 key (NVIDIA_API_KEY_2..16); refusing to run" >&2
+            exit 1
+          }
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      # Только model-run получает выбранный Q2-ключ под именем NVIDIA_API_KEY
+      # (через secrets[steps.nvidia-key.outputs.name], без дампа secrets).
+      # Внутри скрипта credential остаётся неэкспортированным во время
+      # setup/check subprocess-ов.
+      - name: Harness² lab model run
+        if: ${{ inputs.mode == 'run' }}
+        env:
+          MODE: run
+          NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
           FAH_KEY_DISCRIMINATOR: ${{ github.run_id }}
           HARNESS2_OFFLINE: ${{ inputs.offline }}
           HARNESS2_SEED: ${{ inputs.seed }}
@@ -150,14 +170,7 @@ jobs:
       - name: A/B benchmark model run
         if: ${{ inputs.mode == 'bench' }}
         env:
-          NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
-          NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
-          NVIDIA_API_KEY_6: ${{ secrets.NVIDIA_API_KEY_6 }}
-          NVIDIA_API_KEY_8: ${{ secrets.NVIDIA_API_KEY_8 }}
-          NVIDIA_API_KEY_10: ${{ secrets.NVIDIA_API_KEY_10 }}
-          NVIDIA_API_KEY_12: ${{ secrets.NVIDIA_API_KEY_12 }}
-          NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
-          NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
+          NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
           FAH_KEY_DISCRIMINATOR: ${{ github.run_id }}
           OFFLINE: ${{ inputs.offline }}
           HARNESS2_JUDGE_MODEL: ${{ inputs.judge_model }}

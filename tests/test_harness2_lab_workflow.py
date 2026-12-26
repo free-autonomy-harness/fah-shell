@@ -55,31 +55,48 @@ class Harness2LabWorkflowTest(unittest.TestCase):
         self.assertIn('bash scripts/harness2_lab.sh "$MODE"', self.text)
         self.assertNotIn('bash scripts/harness2_lab.sh "${{ inputs.mode }}"', self.text)
 
-    def test_nvidia_secret_only_in_model_steps(self) -> None:
+    def test_q2_allowlist_selector_and_dynamic_model_key(self) -> None:
         q2_allowlist = [f"NVIDIA_API_KEY_{idx}" for idx in range(2, 17, 2)]
         q1_keys = {"NVIDIA_API_KEY"} | {
             f"NVIDIA_API_KEY_{idx}" for idx in range(1, 17, 2)
         }
         self.assertNotIn("toJSON(secrets)", self.text)
-        secret_steps = [
-            step
-            for step in self.steps
-            if any(k.startswith("NVIDIA_API_KEY") for k in (step.get("env") or {}))
-        ]
-        self.assertEqual(len(secret_steps), 2)
-        for step in secret_steps:
-            env = step["env"]
-            for q1_key in q1_keys:
-                self.assertNotIn(q1_key, env)
-            for q2_key in q2_allowlist:
-                self.assertEqual(env[q2_key], f"${{{{ secrets.{q2_key} }}}}")
-            self.assertEqual(env.get("FAH_KEY_DISCRIMINATOR"), "${{ github.run_id }}")
-            self.assertIn("inputs.mode ==", step.get("if", ""))
-        guarded = {step.get("if") for step in secret_steps}
+        self.assertNotIn("tojson(secrets)", self.text.lower())
+
+        selector = self._step("Select NVIDIA Q2 key")
+        self.assertEqual(selector["id"], "nvidia-key")
         self.assertEqual(
-            guarded,
-            {"${{ inputs.mode == 'run' }}", "${{ inputs.mode == 'bench' }}"},
+            selector["if"], "${{ inputs.mode == 'run' || inputs.mode == 'bench' }}"
         )
+        env = selector["env"]
+        self.assertEqual(
+            [k for k in env if k.startswith("NVIDIA_API_KEY")], q2_allowlist
+        )
+        for q2_key in q2_allowlist:
+            self.assertEqual(env[q2_key], f"${{{{ secrets.{q2_key} }}}}")
+        for q1_key in q1_keys:
+            self.assertNotIn(q1_key, env)
+        self.assertEqual(env["RUN_ID"], "${{ github.run_id }}")
+        self.assertNotIn("NVIDIA_API_KEY", self.doc["jobs"]["lab"].get("env") or {})
+
+        for name, guard in (
+            ("Harness² lab model run", "${{ inputs.mode == 'run' }}"),
+            ("A/B benchmark model run", "${{ inputs.mode == 'bench' }}"),
+        ):
+            with self.subTest(step=name):
+                step = self._step(name)
+                self.assertEqual(step["if"], guard)
+                step_env = step["env"]
+                self.assertEqual(
+                    step_env["NVIDIA_API_KEY"],
+                    "${{ secrets[steps.nvidia-key.outputs.name] }}",
+                )
+                self.assertFalse(
+                    any(k.startswith("NVIDIA_API_KEY_") for k in step_env)
+                )
+                self.assertEqual(
+                    step_env["FAH_KEY_DISCRIMINATOR"], "${{ github.run_id }}"
+                )
 
         setup_check = self._step("Harness² lab setup/check")
         self.assertFalse(
@@ -87,6 +104,105 @@ class Harness2LabWorkflowTest(unittest.TestCase):
         )
         self.assertIn("inputs.mode != 'run' && inputs.mode != 'bench'", setup_check.get("if", ""))
         self.assertNotIn("HARNESS2_JUDGE_API_KEY", setup_check.get("env") or {})
+
+    def test_selector_is_fail_closed_and_writes_only_name(self) -> None:
+        run = self._step("Select NVIDIA Q2 key")["run"]
+        self.assertIn("set -euo pipefail", run)
+        self.assertIn("python3 scripts/key_select.py select", run)
+        self.assertIn("--provider nvidia", run)
+        self.assertIn("--queue service", run)
+        self.assertIn('--discriminator "$RUN_ID"', run)
+        self.assertIn("--config fah.config.yml", run)
+        self.assertIn('echo "name=$name" >> "$GITHUB_OUTPUT"', run)
+        self.assertIn("exit 1", run)
+        for line in run.splitlines():
+            if "$GITHUB_OUTPUT" in line:
+                self.assertIn("name=$name", line)
+        self.assertNotIn("toJSON", run)
+
+    @staticmethod
+    def _key_select_env(**extra: str) -> dict[str, str]:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("NVIDIA_API_KEY", "SUBQ_API_KEY"))
+        }
+        env.update(extra)
+        return env
+
+    def _key_select(
+        self, env: dict[str, str], discriminator: str = "1"
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "key_select.py"),
+                "select",
+                "--provider",
+                "nvidia",
+                "--queue",
+                "service",
+                "--discriminator",
+                discriminator,
+                "--config",
+                str(ROOT / "fah.config.yml"),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_q2_selector_auto_adds_even_key_4_without_leak(self) -> None:
+        q1_only = self._key_select(
+            self._key_select_env(
+                NVIDIA_API_KEY=FAKE_SECRET,
+                NVIDIA_API_KEY_1=FAKE_SECRET,
+            ),
+            discriminator="1",
+        )
+        self.assertNotEqual(q1_only.returncode, 0)
+        self.assertEqual(q1_only.stdout.strip(), "")
+        self.assertNotIn(FAKE_SECRET, q1_only.stdout + q1_only.stderr)
+
+        auto_added = self._key_select(
+            self._key_select_env(
+                NVIDIA_API_KEY=FAKE_SECRET,
+                NVIDIA_API_KEY_1=FAKE_SECRET,
+                NVIDIA_API_KEY_4=FAKE_SECRET,
+            ),
+            discriminator="1",
+        )
+        self.assertEqual(auto_added.returncode, 0, auto_added.stderr)
+        self.assertEqual(auto_added.stdout.strip(), "NVIDIA_API_KEY_4")
+        self.assertNotIn(FAKE_SECRET, auto_added.stdout + auto_added.stderr)
+
+    def test_q2_selector_rotates_dynamically_without_leak(self) -> None:
+        env = self._key_select_env(
+            NVIDIA_API_KEY=FAKE_SECRET,
+            NVIDIA_API_KEY_4=FAKE_SECRET,
+            NVIDIA_API_KEY_6=FAKE_SECRET,
+        )
+        for discriminator, expected in (("0", "NVIDIA_API_KEY_4"), ("1", "NVIDIA_API_KEY_6")):
+            with self.subTest(discriminator=discriminator):
+                proc = self._key_select(env, discriminator=discriminator)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), expected)
+                self.assertNotIn(FAKE_SECRET, proc.stdout + proc.stderr)
+
+    def test_q2_selector_empty_queue_is_fail_closed_without_leak(self) -> None:
+        proc = self._key_select(
+            self._key_select_env(
+                NVIDIA_API_KEY=FAKE_SECRET,
+                NVIDIA_API_KEY_1=FAKE_SECRET,
+                NVIDIA_API_KEY_3=FAKE_SECRET,
+                NVIDIA_API_KEY_2X=FAKE_SECRET,
+                NVIDIA_API_KEY_02=FAKE_SECRET,
+            ),
+            discriminator="1",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.strip(), "")
+        self.assertNotIn(FAKE_SECRET, proc.stdout + proc.stderr)
 
     def test_bench_runs_pinned_subset_and_uploads_report(self) -> None:
         step = self._step("A/B benchmark model run")
