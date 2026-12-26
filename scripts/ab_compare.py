@@ -37,7 +37,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import re
 import statistics
 import sys
 from datetime import datetime, timezone
@@ -49,26 +48,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.ab_quality import bool_or_none, int_or_none, seed_or_none  # noqa: E402
-from scripts.ab_support import redact_obj  # noqa: E402
+from scripts.ab_support import redact_text, redact_obj  # noqa: E402
 
 MODES = ("baseline", "retrieved")
 REPORT_GLOB = "*ab_batch_report*.json"
 DEFAULT_MIN_PAIRS = 50
 
-# Токены в query-строке: ?api_key=...&token=... -> ***. Значение не захватываем
-# в вывод, поэтому даже случайный секрет не переживёт redaction.
-QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret)=)[^&\s\"'`<>]+"
-)
-BEARER_RE = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+")
-
-
-def redact_text(text: str) -> str:
-    """Убрать секреты из строки: env/known-паттерны + query api_key/token."""
-    out = redact_obj(str(text))
-    out = QUERY_SECRET_RE.sub(r"\1***", out)
-    out = BEARER_RE.sub(r"\1***", out)
-    return out
+# redact_text (env + known-паттерны + bearer + query api_key/token) берётся
+# из канона ab_support — здесь локальных дублей regex'ов нет.
 
 
 def redact_payload(obj: Any) -> Any:

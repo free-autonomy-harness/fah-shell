@@ -421,6 +421,17 @@ class CompareTest(unittest.TestCase):
         self.assertNotIn(token, out)
         self.assertIn("***", out)
 
+    def test_uses_canonical_ab_support_redaction(self) -> None:
+        """ab_compare не держит локальных дублей regex'ов redaction."""
+        from scripts import ab_support
+
+        self.assertIs(ab_compare.redact_text, ab_support.redact_text)
+        self.assertFalse(hasattr(ab_compare, "QUERY_SECRET_RE"))
+        self.assertFalse(hasattr(ab_compare, "BEARER_RE"))
+        # Канонический bearer-паттерн маскирует токен в т.ч. короткий.
+        self.assertNotIn("abcDEF123456789",
+                         ab_compare.redact_text("Bearer abcDEF123456789"))
+
     def test_no_socket_calls(self) -> None:
         path = write_report(self.root / "ab_batch_report.json", report(good_pairs(1)))
         guard = AssertionError("network call from ab_compare")
