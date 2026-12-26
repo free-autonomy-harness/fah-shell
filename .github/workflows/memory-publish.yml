@@ -168,11 +168,24 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # Пишущий App-токен: только содержимое и pull-requests целевого
-      # репозитория; actions:read нужен для скачивания artifact из fah-work
-      # в artifact-режиме (repository_dispatch/manual). Без APP_ID/
-      # APP_PRIVATE_KEY шаг упадёт fail-closed.
-      - name: Work write token
-        id: work-write
+      # репозитория. permission-actions: read запрашивается только в
+      # artifact-режиме (скачивание artifact из fah-work); local mode
+      # остаётся минимальным. Без APP_ID/APP_PRIVATE_KEY шаг упадёт fail-closed.
+      - name: Work write token (local)
+        id: work-write-local
+        if: steps.draft.outputs.mode != 'artifact'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.work.outputs.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Work write token (artifact)
+        id: work-write-artifact
+        if: steps.draft.outputs.mode == 'artifact'
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -190,14 +203,14 @@ jobs:
           name: ${{ steps.draft.outputs.artifact_name }}
           run-id: ${{ steps.draft.outputs.artifact_run_id }}
           repository: ${{ steps.draft.outputs.source_repo }}
-          github-token: ${{ steps.work-write.outputs.token }}
+          github-token: ${{ steps.work-write-artifact.outputs.token }}
           path: artifact-draft
 
       - name: Checkout work repo
         uses: actions/checkout@v4
         with:
           repository: ${{ steps.work.outputs.repo }}
-          token: ${{ steps.work-write.outputs.token }}
+          token: ${{ steps.work-write-artifact.outputs.token || steps.work-write-local.outputs.token }}
           path: work-checkout
           persist-credentials: false
 
@@ -213,7 +226,7 @@ jobs:
 
       - name: Open PR with new snapshot
         env:
-          GH_TOKEN: ${{ steps.work-write.outputs.token }}
+          GH_TOKEN: ${{ steps.work-write-artifact.outputs.token || steps.work-write-local.outputs.token }}
           WORK_REPO: ${{ steps.work.outputs.repo }}
           # F1 (fuzz): строковый id может быть lone surrogate из JSON
           # ("\ud800") — isinstance(str) такой id пропускает, а print в

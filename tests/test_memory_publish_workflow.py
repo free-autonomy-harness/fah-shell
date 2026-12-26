@@ -156,24 +156,30 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
             self.assertEqual(checkout["with"]["persist-credentials"], False)
 
     def test_app_token_is_write_scoped_to_work_repo_only(self) -> None:
-        token = self._step("Work write token")
-        self.assertEqual(token["uses"], "actions/create-github-app-token@v2")
+        local = self._step("Work write token (local)")
+        artifact = self._step("Work write token (artifact)")
+        self.assertEqual(local.get("id"), "work-write-local")
+        self.assertEqual(artifact.get("id"), "work-write-artifact")
+        self.assertEqual(local.get("if"), "steps.draft.outputs.mode != 'artifact'")
+        self.assertEqual(artifact.get("if"), "steps.draft.outputs.mode == 'artifact'")
+        for step in (local, artifact):
+            self.assertEqual(step["uses"], "actions/create-github-app-token@v2")
+            self.assertEqual(step["with"]["app-id"], "${{ secrets.APP_ID }}")
+            self.assertEqual(step["with"]["private-key"], "${{ secrets.APP_PRIVATE_KEY }}")
+            self.assertEqual(step["with"]["owner"], "${{ github.repository_owner }}")
+            self.assertEqual(step["with"]["repositories"], "${{ steps.work.outputs.name }}")
+            self.assertEqual(step["with"]["permission-contents"], "write")
+            self.assertEqual(step["with"]["permission-pull-requests"], "write")
+        # NIT-2: actions:read only for artifact mode (download from fah-work).
+        self.assertNotIn("permission-actions", local["with"])
         self.assertEqual(
-            token["with"],
-            {
-                "app-id": "${{ secrets.APP_ID }}",
-                "private-key": "${{ secrets.APP_PRIVATE_KEY }}",
-                "owner": "${{ github.repository_owner }}",
-                "repositories": "${{ steps.work.outputs.name }}",
-                "permission-contents": "write",
-                "permission-pull-requests": "write",
-                "permission-actions": "read",
-            },
+            [k for k in local["with"] if k.startswith("permission-")],
+            ["permission-contents", "permission-pull-requests"],
         )
-        perms = [k for k in token["with"] if k.startswith("permission-")]
-        # actions:read is needed only to download lessons-extract artifact from fah-work.
+        self.assertEqual(artifact["with"]["permission-actions"], "read")
         self.assertEqual(
-            perms, ["permission-contents", "permission-pull-requests", "permission-actions"]
+            [k for k in artifact["with"] if k.startswith("permission-")],
+            ["permission-contents", "permission-pull-requests", "permission-actions"],
         )
 
     def test_work_checkout_uses_app_token_with_not_persisted_credentials(self) -> None:
@@ -187,7 +193,7 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
             checkout["with"],
             {
                 "repository": "${{ steps.work.outputs.repo }}",
-                "token": "${{ steps.work-write.outputs.token }}",
+                "token": "${{ steps.work-write-artifact.outputs.token || steps.work-write-local.outputs.token }}",
                 "path": "work-checkout",
                 "persist-credentials": False,
             },
@@ -203,7 +209,7 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
                 "name": "${{ steps.draft.outputs.artifact_name }}",
                 "run-id": "${{ steps.draft.outputs.artifact_run_id }}",
                 "repository": "${{ steps.draft.outputs.source_repo }}",
-                "github-token": "${{ steps.work-write.outputs.token }}",
+                "github-token": "${{ steps.work-write-artifact.outputs.token }}",
                 "path": "artifact-draft",
             },
         )
@@ -275,8 +281,9 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
     def test_downstream_steps_use_resolved_outputs_not_raw_inputs(self) -> None:
         # inputs.work_repo попадает в workflow только через env шагов
         # Validate/Resolve; все downstream-шаги используют outputs Resolve.
-        token = self._step("Work write token")["with"]
-        self.assertEqual(token["repositories"], "${{ steps.work.outputs.name }}")
+        for name in ("Work write token (local)", "Work write token (artifact)"):
+            token = self._step(name)["with"]
+            self.assertEqual(token["repositories"], "${{ steps.work.outputs.name }}")
         checkout = [
             s for s in self.steps if (s.get("with") or {}).get("path") == "work-checkout"
         ][0]
@@ -301,7 +308,10 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         # Валидация идёт до создания write-токена и checkout целевого репо.
         names = [step.get("name") for step in self.steps]
         self.assertLess(
-            names.index("Validate inputs"), names.index("Work write token")
+            names.index("Validate inputs"), names.index("Work write token (local)")
+        )
+        self.assertLess(
+            names.index("Validate inputs"), names.index("Work write token (artifact)")
         )
 
     def test_validate_step_env_is_pinned(self) -> None:
@@ -388,7 +398,8 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         pr = self._step("Open PR with new snapshot")
         run = pr["run"]
         self.assertEqual(
-            pr["env"]["GH_TOKEN"], "${{ steps.work-write.outputs.token }}"
+            pr["env"]["GH_TOKEN"],
+            "${{ steps.work-write-artifact.outputs.token || steps.work-write-local.outputs.token }}",
         )
         # Step fail-closed: явный set -euo pipefail первой строкой скрипта,
         # ошибка gh pr create не подавляется и валит шаг.
