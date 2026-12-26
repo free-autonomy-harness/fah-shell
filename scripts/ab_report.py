@@ -1304,9 +1304,11 @@ def build_report(
         Слагаемые конечны (numeric_values отфильтровал inf/NaN), но их сумма
         может выйти за float (1e308 + 1e308 = inf): литерал Infinity ломает
         --report (allow_nan=False). Честнее «неизвестно», чем inf в отчёте —
-        как usage.aggregate поступает с total прогона. fsum+isfinite — как в
-        ab_benchmark._mode_metrics; пустой список даёт `empty` (прежний смысл:
-        0 для by_mode, None для by_features).
+        как usage.aggregate поступает с total прогона. Арифметика fsum+isfinite
+        как в ab_benchmark._mode_metrics, но семантика разная: бенчмарк
+        re-raise'ит BenchmarkError (ошибка данных), а отчёт нормализует
+        переполнение сюда же в COST_UNKNOWN («unknown»). Пустой список даёт
+        `empty` (прежний смысл: 0 для by_mode, None для by_features).
         """
         if not values:
             return empty

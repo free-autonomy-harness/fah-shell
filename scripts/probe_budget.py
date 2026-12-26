@@ -145,15 +145,22 @@ def scan_runs(artifact_dir: Path) -> tuple[list[dict[str, Any]], dict[str, int]]
 
 def build_report(artifact_dir: Path) -> dict[str, Any]:
     probes, stats = scan_runs(artifact_dir)
-    total_cost = round(sum(number(p["cost_usd"]) for p in probes), 4)
     # Сумма конечных стоимостей прогонов может переполнить float
     # (1e308 + 1e308 = inf): литерал Infinity в --report — не JSON по RFC 8259
-    # (json.dumps с allow_nan=False откажет). Fail-closed, как scan_runs выше:
-    # ошибка данных (2), а не отчёт с бесконечной стоимостью.
+    # (json.dumps с allow_nan=False откажет). Арифметика fsum+isfinite — как в
+    # ab_report.finite_cost_total/ab_benchmark._mode_metrics; здесь fail-closed,
+    # как scan_runs выше: ошибка данных (2), а не отчёт с бесконечной стоимостью.
+    try:
+        total_cost = math.fsum(number(p["cost_usd"]) for p in probes)
+    except OverflowError as exc:
+        raise BudgetError(
+            f"probe cost sum overflowed float range ({exc})"
+        ) from exc
     if not math.isfinite(total_cost):
         raise BudgetError(
             f"probe cost sum overflowed float range ({total_cost!r})"
         )
+    total_cost = round(total_cost, 4)
     report = {
         "probe_modes": list(EXPERIMENT_MODES),
         "stats": stats,

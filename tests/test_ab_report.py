@@ -1641,7 +1641,8 @@ class JsonHardeningTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             code = main(["--artifacts", str(self.dir), "--markdown", str(markdown_file)])
         self.assertEqual(code, 0)
-        self.assertNotIn("inf", markdown_file.read_text(encoding="utf-8"))
+        markdown_text = markdown_file.read_text(encoding="utf-8")
+        self.assertNotIn("inf", markdown_text.lower())
         # Не-конечное значение, прошедшее мимо агрегатов (искусственный
         # build_report), остаётся ошибкой данных: exit 2, stderr без traceback.
         report_file.unlink()
