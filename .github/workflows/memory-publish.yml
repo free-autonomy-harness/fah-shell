@@ -284,8 +284,9 @@ jobs:
             --body-file pr-body.md
 
       # P4 F5: report.json уезжает в artifact memory-publish на 30 дней,
-      # поэтому перед upload он обязан пройти redact-гейт (канон —
-      # shell_support.redact_by_secret_key/redact_secrets, как у quarantine).
+      # поэтому перед upload он обязан пройти redact-гейт по полному канону
+      # quarantine: publish_lessons.redact_quarantine_value (redact_secrets +
+      # redact_secret_values + KEY=value не из env + секрет-ключи целиком).
       # Инвариант: в report.json только id/счётчики/пути; новые поля с
       # текстами допустимы, но обязательно редактируются здесь. Битый JSON
       # fail-closed удаляется, чтобы сырьё не попало в artifact.
@@ -303,7 +304,7 @@ jobs:
           import sys
           from pathlib import Path
 
-          from scripts.shell_support import redact_by_secret_key, redact_secrets
+          from scripts.publish_lessons import redact_quarantine_value
 
           path = Path("report.json")
           try:
@@ -312,7 +313,7 @@ jobs:
               path.unlink(missing_ok=True)
               print(f"report.json: invalid JSON ({type(exc).__name__}); removed before upload", file=sys.stderr)
               sys.exit(1)
-          redacted = redact_by_secret_key(data, redact_secrets)
+          redacted = redact_quarantine_value(data)
           tmp = path.with_suffix(path.suffix + ".tmp")
           text = json.dumps(redacted, indent=2, ensure_ascii=False) + "\n"
           tmp.write_bytes(text.encode("utf-8", "backslashreplace"))

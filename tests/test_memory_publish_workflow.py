@@ -768,10 +768,10 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         run = step["run"]
         self.assertEqual(run.strip().splitlines()[0], "set -euo pipefail")
         self.assertIn(
-            "from scripts.shell_support import redact_by_secret_key, redact_secrets",
+            "from scripts.publish_lessons import redact_quarantine_value",
             run,
         )
-        self.assertIn("redact_by_secret_key(data, redact_secrets)", run)
+        self.assertIn("redact_quarantine_value(data)", run)
         self.assertIn('Path("report.json")', run)
         # Upload-инвариант зафиксирован комментарием у шага.
         self.assertIn("redacted report.json", self.text)
@@ -808,8 +808,32 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertEqual(redacted["added"], ["lesson-1"])
         self.assertEqual(redacted["gc"], {"removed": ["old-1"], "kept_by_reason": {}})
         self.assertNotIn("nvapi-testsecret-0123456789abcdef", redacted_text)
+        # redact-гейт использует полный канон quarantine: KEY=value-строка
+        # не из env (NVIDIA_API_KEY=hunter2) тоже маскируется в ***.
         self.assertIn("***", redacted["error"])
+        self.assertNotIn("hunter2", redacted["error"])
         self.assertEqual(redacted["NVIDIA_API_KEY"], "***")
+
+    def test_redact_report_step_masks_env_assignment_not_in_env(self) -> None:
+        """Nit: KEY=value не из окружения (NVIDIA_API_KEY=hunter2) → ***."""
+        report = {
+            "added": ["lesson-1"],
+            "version_after": 2,
+            "quarantined": [],
+            "lessons_with_contrast": 1,
+            "error": "auth failed: NVIDIA_API_KEY=hunter2",
+            "echo": "config has db_password: s3cr3t-value, untouched_field=keepme",
+        }
+        proc, root, _ = self._run_redact_report_step(json.dumps(report))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        redacted_text = (root / "report.json").read_text(encoding="utf-8")
+        redacted = json.loads(redacted_text)
+        self.assertNotIn("hunter2", redacted_text)
+        self.assertIn("NVIDIA_API_KEY=***", redacted["error"])
+        self.assertNotIn("s3cr3t-value", redacted_text)
+        self.assertIn("db_password: ***", redacted["echo"])
+        self.assertIn("untouched_field=keepme", redacted["echo"])
+        self.assertEqual(redacted["added"], ["lesson-1"])
 
     def test_redact_report_step_missing_report_is_noop(self) -> None:
         proc, root, _ = self._run_redact_report_step(None)
