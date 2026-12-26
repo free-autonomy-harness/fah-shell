@@ -1569,7 +1569,7 @@ class JsonHardeningTest(unittest.TestCase):
 
         # Искусственный NaN в cost_usd через outcomes/usage не ломает отчёт и allow_nan=False.
         import io
-        from contextlib import redirect_stdout
+        from contextlib import redirect_stderr, redirect_stdout
 
         report_file = Path(self.tmp.name) / "report.json"
         with mock.patch("scripts.ab_report.aggregate", return_value={
@@ -1585,12 +1585,75 @@ class JsonHardeningTest(unittest.TestCase):
         self.assertEqual(written["by_mode"]["baseline"]["cost_usd_known"], 0)
         self.assertIsNone(written["by_features"]["bare"]["total_cost_usd"])
 
+        # inf-сумма конечных слагаемых (1e308 + 1e308 = inf) не должна
+        # доходить до allow_nan=False: build_report fail-closed со значением
+        # "unknown" (COST_UNKNOWN), отчёт пишется, rc=0 (как у «стоимость
+        # неизвестна»), без traceback.
+        with mock.patch("scripts.ab_report.aggregate", return_value={
+            "rows": [{"cost": 1}, {"cost": 2}],
+            "totals": {"api_calls": 2, "input_tokens": 2, "output_tokens": 2,
+                       "estimated_cost_usd": float("inf")},
+        }), redirect_stdout(io.StringIO()):
+            code = report_main(["--artifacts", str(self.dir), "--report", str(report_file)])
+        self.assertEqual(code, 0)
+        written = json.loads(
+            report_file.read_text(encoding="utf-8"),
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)),
+        )
+        self.assertEqual(written["by_mode"]["baseline"]["total_cost_usd"], "unknown")
+
+        # Прочие не-конечные метрики вне сумм (NaN в поле строки) остаются
+        # ошибкой данных: allow_nan=False в --report даёт exit 2 с сообщением
+        # в stderr (контракт docstring), а не ValueError мимо except OSError.
         with mock.patch("scripts.ab_report.build_report", return_value={
             "rows": [{"cost_usd": float("nan")}],
             "by_mode": {},
-        }):
-            with self.assertRaises(ValueError):
-                report_main(["--artifacts", str(self.dir), "--report", str(report_file)])
+        }), redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()):
+            code = report_main(["--artifacts", str(self.dir), "--report", str(report_file)])
+        self.assertEqual(code, 2)
+        self.assertIn("error:", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_inf_cost_sum_normalized_and_json_stays_strict(self) -> None:
+        # Две конечные стоимости по 1e308 дают inf-сумму known_cost_usd_total:
+        # раньше allow_nan=False в json.dumps кидал ValueError мимо
+        # except OSError — сырой traceback в stderr (нарушение контракта
+        # docstring «без traceback»). Теперь сумма нормализуется при сборке:
+        # переполнение = «unknown» (как usage.aggregate), отчёт валиден, rc=0.
+        make_run(self.dir, "run-a", status="success", memory={}, cost=1e308)
+        make_run(self.dir, "run-b", status="success", memory={}, cost=1e308)
+        report_file = Path(self.tmp.name) / "report.json"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            code = main(["--artifacts", str(self.dir), "--report", str(report_file)])
+        self.assertEqual(code, 0)
+        self.assertNotIn("Traceback", stderr.getvalue())
+        # Никаких литералов Infinity/NaN в --report (строгий JSON по RFC 8259).
+        written = json.loads(
+            report_file.read_text(encoding="utf-8"),
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)),
+        )
+        self.assertEqual(written["by_mode"]["baseline"]["total_cost_usd"], "unknown")
+        self.assertEqual(written["by_mode"]["baseline"]["known_cost_usd_total"], "unknown")
+        self.assertEqual(written["by_features"]["bare"]["total_cost_usd"], "unknown")
+        # Markdown по тем же артефактам: тоже без «inf» (diag-строка cost).
+        markdown_file = Path(self.tmp.name) / "report.md"
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            code = main(["--artifacts", str(self.dir), "--markdown", str(markdown_file)])
+        self.assertEqual(code, 0)
+        self.assertNotIn("inf", markdown_file.read_text(encoding="utf-8"))
+        # Не-конечное значение, прошедшее мимо агрегатов (искусственный
+        # build_report), остаётся ошибкой данных: exit 2, stderr без traceback.
+        report_file.unlink()
+        with mock.patch("scripts.ab_report.build_report", return_value={
+            "rows": [{"cost_usd": float("nan")}],
+            "by_mode": {},
+        }), contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            code = main(["--artifacts", str(self.dir), "--report", str(report_file)])
+        self.assertEqual(code, 2)
+        self.assertIn("error:", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertFalse(report_file.exists())
 
 
 def by_hash(report: dict, run: str) -> str:

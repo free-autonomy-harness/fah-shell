@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -144,12 +145,21 @@ def scan_runs(artifact_dir: Path) -> tuple[list[dict[str, Any]], dict[str, int]]
 
 def build_report(artifact_dir: Path) -> dict[str, Any]:
     probes, stats = scan_runs(artifact_dir)
+    total_cost = round(sum(number(p["cost_usd"]) for p in probes), 4)
+    # Сумма конечных стоимостей прогонов может переполнить float
+    # (1e308 + 1e308 = inf): литерал Infinity в --report — не JSON по RFC 8259
+    # (json.dumps с allow_nan=False откажет). Fail-closed, как scan_runs выше:
+    # ошибка данных (2), а не отчёт с бесконечной стоимостью.
+    if not math.isfinite(total_cost):
+        raise BudgetError(
+            f"probe cost sum overflowed float range ({total_cost!r})"
+        )
     report = {
         "probe_modes": list(EXPERIMENT_MODES),
         "stats": stats,
         "probes": probes,
         "probe_count": len(probes),
-        "probe_cost_usd": round(sum(number(p["cost_usd"]) for p in probes), 4),
+        "probe_cost_usd": total_cost,
     }
     return redact_obj(report)
 
@@ -232,7 +242,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             args.report.parent.mkdir(parents=True, exist_ok=True)
             args.report.write_text(
-                json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                json.dumps(report, indent=2, ensure_ascii=False,
+                           allow_nan=False) + "\n",
                 encoding="utf-8",
             )
         except OSError as exc:

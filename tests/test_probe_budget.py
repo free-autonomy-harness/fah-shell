@@ -399,6 +399,25 @@ class ProbeBudgetTest(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertIn("cost overflow", err)
 
+    def test_probe_cost_sum_overflow_exits_2_not_infinity(self) -> None:
+        # Скалярные стоимости конечны (scan_runs их уже проверил), но их сумма
+        # переполняет float (1e308 + 1e308 = inf): раньше probe_cost_usd = inf
+        # уходил в --report литералом Infinity (не JSON по RFC 8259) с rc=0.
+        # Теперь fail-closed: exit 2 с сообщением, как у переполнения прогона.
+        make_run(self.dir, "run-a", memory={"enabled": True}, cost=1e308)
+        make_run(self.dir, "run-b", memory={"enabled": True}, cost=1e308)
+        report_path = self.dir.parent / "probe_budget.json"
+        rc, out, err = self.run_main("--artifacts", str(self.dir),
+                                     "--budget", "5", "--report", str(report_path))
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("overflow", err)
+        self.assertFalse(report_path.exists())
+        # build_report fail-closed напрямую: та же ошибка, без inf в отчёте.
+        with self.assertRaises(probe_budget.BudgetError) as raised:
+            build_report(self.dir)
+        self.assertIn("overflow", str(raised.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
