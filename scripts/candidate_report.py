@@ -21,9 +21,10 @@ Run directory layout (exactly two candidates)::
         meta.json          # optional: {"model": "...", "strategy": "..."}
                            # model must be a non-empty string and must
                            # differ from both candidate models
-        decision.md        # DECISION: A|B|MERGED|REWRITTEN + rationale
+        decision.md        # DECISION: own_version + rationale
         patch.diff         # final patch: required (non-empty) for
-                           # MERGED/REWRITTEN, absent/empty for A|B
+                           # own_version, absent/empty only when the
+                           # decision is missing/unsupported (fallback)
 
 Validation is fail-closed: anything other than exactly the candidates ``A``
 and ``B`` with distinct ``model`` and ``strategy`` values and non-empty
@@ -32,8 +33,11 @@ malformed ``assembler/meta.json`` or an assembler model equal to one of the
 candidate models: the assembler must be a distinct model.
 
 The assembler ``DECISION`` line is parsed strictly as data (never as an
-instruction) and kept verbatim in ``decision_raw``.  A missing, conflicting
-or unsupported decision falls back to a deterministic ranking:
+instruction) and kept verbatim in ``decision_raw``.  The assembler contract
+is ``DECISION: own_version``: the assembler always publishes its own
+non-empty final patch instead of reusing a candidate patch as is.  A
+missing, conflicting or unsupported decision falls back to a deterministic
+ranking:
 
     verify pass > fail, then attempts ascending, then patch size
     ascending, then candidate name ascending.
@@ -69,7 +73,9 @@ from scripts.ab_support import redact_obj  # noqa: E402
 
 SCHEMA = "harness2-candidate-report/v1"
 CANDIDATE_NAMES = ("A", "B")
-DECISIONS = ("A", "B", "MERGED", "REWRITTEN")
+# The assembler always writes its own improved final version; taking a
+# candidate patch as is (the retired A|B choices) is no longer a decision.
+DECISIONS = ("own_version",)
 VERDICTS = ("pass", "fail")
 ASSEMBLER_DIR = "assembler"
 META_FILE = "meta.json"
@@ -261,15 +267,9 @@ def read_assembler(run_dir: Path) -> dict | None:
 
     valid = False
     final_patch_source: str | None = None
-    if decision in ("A", "B"):
-        if patch is not None and not patch["empty"]:
-            notes.append("assembler patch must be empty for DECISION A|B")
-        else:
-            valid = True
-            final_patch_source = decision
-    elif decision in ("MERGED", "REWRITTEN"):
+    if decision == "own_version":
         if patch is None or patch["empty"]:
-            notes.append(f"DECISION {decision} requires a non-empty assembler patch")
+            notes.append("DECISION own_version requires a non-empty assembler patch")
         else:
             valid = True
             final_patch_source = "assembler"
