@@ -1218,6 +1218,159 @@ class AttemptVerdictTest(unittest.TestCase):
         self.assertEqual(passed["review_verdict"], "missing")
 
 
+class AssemblerMetricsTest(unittest.TestCase):
+    """T123: поля выбора assembler'а в строке отчёта и агрегате by_mode."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name) / "artifacts"
+        self.dir.mkdir()
+
+    def report(self) -> dict:
+        return build_report(self.dir, None)
+
+    def row(self, name: str) -> dict:
+        return next(r for r in self.report()["rows"] if r["run"] == name)
+
+    def test_assembler_fields_from_candidate_report_sidecar(self) -> None:
+        """decision/decision_source/assembler — из candidate_report.json."""
+        make_run(
+            self.dir, "run-a", status="success", memory={},
+            files={"candidate_report.json": json.dumps({
+                "schema": "harness2-candidate-report/v1",
+                "decision": "MERGED",
+                "decision_source": "assembler",
+                "assembler": {"present": True, "valid": True,
+                              "model": "assembler-model", "strategy": None,
+                              "notes": ["internal detail"]},
+            })},
+        )
+        row = self.row("run-a")
+        self.assertEqual(row["decision"], "MERGED")
+        self.assertEqual(row["decision_source"], "assembler")
+        # Компактная проекция: model/strategy/valid, без notes/patch.
+        self.assertEqual(row["assembler"],
+                         {"model": "assembler-model", "valid": True})
+        # valid=True секции assembler даёт verify=pass.
+        self.assertEqual(row["assembler_verify"], "pass")
+        # Sidecar читается: имя файла в quality_sources.
+        self.assertIn("candidate_report.json", row["quality_source"])
+
+    def test_assembler_fields_fallback_to_sources(self) -> None:
+        """Без sidecar явные поля outcomes.json тоже признаются."""
+        outcomes = Path(self.dir.parent) / "outcomes.json"
+        outcomes.write_text(json.dumps({
+            "run-a": {"decision": "A", "decision_source": "fallback",
+                      "assembler_verify": "fail"},
+        }), encoding="utf-8")
+        make_run(self.dir, "run-a", status="success", memory={})
+        report = build_report(self.dir, outcomes)
+        row = report["rows"][0]
+        self.assertEqual(row["decision"], "A")
+        self.assertEqual(row["decision_source"], "fallback")
+        self.assertEqual(row["assembler_verify"], "fail")
+        self.assertIsNone(row["assembler"])
+
+    def test_assembler_fields_unknown_when_missing(self) -> None:
+        """Нет ни sidecar, ни явных полей — None (unknown), не «нет выбора»."""
+        make_run(self.dir, "run-a", status="success", memory={})
+        row = self.row("run-a")
+        self.assertIsNone(row["decision"])
+        self.assertIsNone(row["decision_source"])
+        self.assertIsNone(row["assembler"])
+        self.assertIsNone(row["assembler_verify"])
+
+    def test_assembler_sidecar_without_decision_is_unknown(self) -> None:
+        """Чужой/неполный JSON sidecar не создаёт поля и не фабрикует выбор."""
+        make_run(
+            self.dir, "run-a", status="success", memory={},
+            files={"candidate_report.json": json.dumps({"rows": []})},
+        )
+        row = self.row("run-a")
+        self.assertIsNone(row["decision"])
+        self.assertIsNone(row["decision_source"])
+        self.assertIsNone(row["assembler_verify"])
+
+    def test_assembler_choices_aggregate(self) -> None:
+        """by_mode: распределение решений, known/unknown, модели, verify."""
+        make_run(
+            self.dir, "run-a", status="success", memory={},
+            files={"candidate_report.json": json.dumps({
+                "decision": "A", "decision_source": "assembler",
+                "assembler": {"valid": True, "model": "asm-x"},
+            })},
+        )
+        make_run(
+            self.dir, "run-b", status="success", memory={},
+            files={"candidate_report.json": json.dumps({
+                "decision": "B", "decision_source": "fallback",
+                "assembler": {"valid": False, "model": "asm-x"},
+            })},
+        )
+        make_run(
+            self.dir, "run-c", status="success", memory={},
+            files={"candidate_report.json": json.dumps({
+                "decision": "A", "decision_source": "assembler",
+                "assembler": {"valid": True, "model": "asm-y"},
+            })},
+        )
+        make_run(self.dir, "run-d", status="success", memory={})
+        agg = self.report()["by_mode"]["baseline"]
+        self.assertEqual(agg["assembler_choices"], {"A": 2, "B": 1})
+        self.assertEqual(agg["assembler_known"], 3)
+        self.assertEqual(agg["assembler_unknown"], 1)
+        self.assertEqual(agg["assembler_models"], ["asm-x", "asm-y"])
+        self.assertEqual(agg["assembler_verify_pass"], 2)
+        self.assertEqual(agg["assembler_verify_fail"], 1)
+
+    def test_assembler_markdown_columns(self) -> None:
+        """Markdown: новые колонки в конце строки quality-таблицы."""
+        make_run(
+            self.dir, "run-a", status="success", memory={},
+            files={"candidate_report.json": json.dumps({
+                "decision": "MERGED", "decision_source": "assembler",
+                "assembler": {"valid": True, "model": "asm-x"},
+            })},
+        )
+        text = render_markdown(self.report())
+        self.assertIn(
+            "| run | mode | valid_pr | verify_passed | merge_sha | retries "
+            "| retry_reason | regression_files | patch_size | cost_usd "
+            "| assembler | assembler decision | assembler verify |",
+            text,
+        )
+        row_line = next(
+            line for line in text.splitlines() if line.startswith("| run-a ")
+        )
+        self.assertIn(
+            "| model=asm-x, valid=True | MERGED (assembler) | pass |",
+            row_line,
+        )
+
+    def test_assembler_markdown_unknown_renders(self) -> None:
+        """Прогон без assembler-данных — unknown во всех трёх колонках."""
+        make_run(self.dir, "run-a", status="success", memory={})
+        text = render_markdown(self.report())
+        row_line = next(
+            line for line in text.splitlines() if line.startswith("| run-a ")
+        )
+        self.assertIn("| unknown | unknown | unknown |", row_line)
+
+    def test_assembler_meta_json_verify_verdict_not_used(self) -> None:
+        """verify.verdict из assembler/meta.json — вердикт кандидата, не шага:
+        самопроверку assembler'а из него не фабрикуем."""
+        make_run(self.dir, "run-a", status="success", memory={})
+        assembler_dir = self.dir / "run-a" / "assembler"
+        assembler_dir.mkdir(parents=True, exist_ok=True)
+        (assembler_dir / "meta.json").write_text(
+            json.dumps({"model": "asm-x",
+                        "verify": {"verdict": "pass", "attempts": 1}}),
+            encoding="utf-8",
+        )
+        self.assertIsNone(self.row("run-a")["assembler_verify"])
+
+
 class JsonHardeningTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
