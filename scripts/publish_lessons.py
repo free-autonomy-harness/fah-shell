@@ -50,6 +50,7 @@ from scripts.shell_support import (  # noqa: E402
     redact_obj,
     redact_secret_values,
     redact_secrets,
+    redact_text,
 )
 
 MAX_LESSONS = 1000
@@ -1290,5 +1291,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except HarnessError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {redact_text(exc)}", file=sys.stderr)
         raise SystemExit(1)

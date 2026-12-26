@@ -1164,7 +1164,7 @@ def main(argv: list[str] | None = None) -> int:
                 force=args.force,
             )
     except ExtractError as exc:
-        print(_safe_text(f"error: {exc}"), file=sys.stderr)
+        print(redact_text(_safe_text(f"error: {exc}")), file=sys.stderr)
         return 1
     print(_safe_text(json.dumps(report, indent=2, ensure_ascii=False)))
     return 0
