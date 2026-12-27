@@ -588,7 +588,7 @@ def collect_garbage(
         remaining: list[tuple[int, Any]],
     ) -> tuple[list[Any], dict[str, Any]]:
         """Отбор сломался: keep всё, valid-записи под gc_error (fail-closed)."""
-        traceback.print_exc()
+        print(redact_quarantine_text(traceback.format_exc()), file=sys.stderr, end="")
         report["kept_by_reason"] = assemble_kept_by_reason(
             [
                 (i, normalized_id(i) or "<no-id>", "gc_error")
@@ -757,7 +757,7 @@ def collect_garbage(
                     records[i], memory, now, duplicate_ids
                 )
             except Exception:  # noqa: BLE001 - один битый урок не роняет publish
-                traceback.print_exc()
+                print(redact_quarantine_text(traceback.format_exc()), file=sys.stderr, end="")
                 static_cache[i] = "gc_error"
         return static_cache[i]
 
@@ -1043,7 +1043,7 @@ def publish(
             snapshot["lessons"], now=now
         )
     except Exception:  # noqa: BLE001 - дедуп остаётся консервативным
-        traceback.print_exc()
+        print(redact_quarantine_text(traceback.format_exc()), file=sys.stderr, end="")
         content_owner_lessons = snapshot["lessons"]
     valid, duplicate, conflicts, conflict_kinds, bad, content_duplicate = classify_draft(
         draft,
@@ -1111,7 +1111,10 @@ def publish(
     # снапшота: ошибка генерации индекса не откатывает уже записанный snapshot.
     experience_path = snapshot_path.parent / "EXPERIENCE.md"
     # redact — вторая страховка перед публикацией (рендер defensive на запись).
-    write_text_atomic(experience_path, redact_secret_values(render_experience(payload["lessons"])))
+    write_text_atomic(
+        experience_path,
+        redact_quarantine_text(render_experience(payload["lessons"])),
+    )
 
     hints = [
         {"id": lid, "hint": supersedes_hint(lid, conflict_kinds[lid])}
