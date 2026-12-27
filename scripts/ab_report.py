@@ -51,6 +51,15 @@ sidecar и явные поля outcomes/ab_report/dry_run/batch; нет данн
 `assembler_choices`/`assembler_known`/`assembler_unknown`/`assembler_models`/
 `assembler_verify_pass`/`assembler_verify_fail`.
 
+Harness² agreement (fah-verify#77, PR3, аддитивно): строка прогона несёт
+`agreement` (unanimous|majority|split|assembler_overrides; значение движка,
+только нормализуется/валидируется по списку `AGREEMENTS` из
+`meta_review_report.py`, не переопределяется). Источники: `harness2.agreement`
+в sidecar `meta-review.json`/`meta-review-result.json`, плоское поле
+`agreement` в outcomes/ab_report/…, иначе None (unknown). Агрегат `by_mode`
+дополняется `agreement_counts`/`agreement_shares`/`agreement_known`/
+`agreement_unknown`; markdown получает колонку `agreement`.
+
 Агрегаты `by_mode` не выдают частичное за целое: `total_cost_usd` —
 "unknown", если стоимость известна не у всех прогонов режима
 (`known_cost_usd_total` — сумма известных), а счётчики `*_unknown`
@@ -144,6 +153,10 @@ from scripts.ab_support import (  # noqa: E402
     SUMMARY_START,
     redact_obj,
     redact_text,
+)
+from scripts.meta_review_report import (  # noqa: E402
+    AGREEMENTS,
+    agreement_from_result,
 )
 from scripts.usage import aggregate, number  # noqa: E402
 
@@ -702,6 +715,13 @@ SIDECAR_FILES = (
     # Это публикуемый артефакт (redact_obj на producer'е), поэтому redact_obj
     # на читателе — защита в глубину, а не исправление утечки.
     ("candidate-report", ("candidate_report.json", "candidate-report.json")),
+    # Harness² meta-review (fah-verify#77, PR3): result meta_review.py --out
+    # несёт harness2.agreement кандидатов vs assembler.
+    ("meta-review-result", (
+        "meta-review-result.json",
+        "meta_review_result.json",
+        "meta_review_report.json",
+    )),
 )
 
 
@@ -754,7 +774,10 @@ def sidecar_quality(run_dir: Path) -> dict[str, Any]:
     - ``judge.json``: ``verdict``/``result``/``passed``/``pass``/``score``;
     - ``candidate_report.json``: отчёт candidate_report.py; поля выбора
       assembler'а (T123) извлекает summarize_run из сырого документа,
-      который сохраняется под ключом ``candidate_report``.
+      который сохраняется под ключом ``candidate_report``;
+    - ``meta-review-result.json``: ``meta-review.json``/``meta-review-result.json``
+      (result meta_review.py --out); ``agreement`` из ``harness2``-блока
+      нормализуется/валидируется по ``AGREEMENTS`` (значение движка).
 
     Всё tri-state: нет файла/поля или проверка pending → None, это НЕ провал.
     Возвращает PR-поля, patch-размер, verify/valid PR, review-вердикт,
@@ -864,6 +887,13 @@ def sidecar_quality(run_dir: Path) -> dict[str, Any]:
     # summarize_run, а сам dict попадает в sources как слой evidence.
     if "candidate-report" in files:
         quality["candidate_report"] = files["candidate-report"]
+    # Harness² meta-review agreement: значение движка из harness2-блока
+    # (или плоского agreement); вне AGREEMENTS — unknown (None), не выдумка.
+    for role in ("meta-review", "meta-review-result"):
+        agreement = agreement_from_result(files.get(role))
+        if agreement is not None:
+            quality["agreement"] = agreement
+            break
     quality["quality_sources"] = sources
     return quality
 
@@ -1097,6 +1127,13 @@ def summarize_run(
     if assembler_verify is None and candidate_sidecar:
         assembler_verify = assembler_verify_from_sources([candidate_sidecar])
     assembler_section = assembler_report.get("assembler")
+    # Harness² agreement (fah-verify#77, PR3): первый известный источник
+    # (sidecar meta-review → outcomes/ab_report/… → meta); None = unknown.
+    agreement = None
+    for source in sources:
+        agreement = agreement_from_result(source)
+        if agreement is not None:
+            break
     review_verdict = sidecar.get("review_verdict")
     if review_verdict is None and isinstance(batch_entry.get("review_passed"), bool):
         review_verdict = "pass" if batch_entry["review_passed"] else "fail"
@@ -1159,6 +1196,8 @@ def summarize_run(
         "decision": decision,
         "decision_source": decision_source,
         "assembler_verify": assembler_verify,
+        # Harness² meta-review agreement (аддитивно): None = неизвестно.
+        "agreement": agreement,
         "retries": retries,
         "retry_reason": retry_reason,
         "regression_files": regression_from(patch_files, scope_files),
@@ -1343,6 +1382,20 @@ def build_report(
             str(item["assembler_verify"]) for item in items
             if item.get("assembler_verify") in {"pass", "fail"}
         ]
+        # Harness² agreement (fah-verify#77, PR3): распределение и доли
+        # только по известным значениям схемы движка (AGREEMENTS).
+        agreement_values = [
+            str(item["agreement"]) for item in items
+            if item.get("agreement") in AGREEMENTS
+        ]
+        agreement_known = len(agreement_values)
+        agreement_counts = {
+            value: agreement_values.count(value) for value in AGREEMENTS
+        }
+        agreement_shares = {
+            value: round(count / agreement_known, 4)
+            for value, count in agreement_counts.items()
+        } if agreement_known else {}
         summary[mode] = {
             "runs": len(items),
             "merged_rate": merged_rate(items),
@@ -1405,6 +1458,12 @@ def build_report(
             "assembler_verify_fail": sum(
                 value == "fail" for value in assembler_verify_values
             ),
+            # Harness² meta-review agreement (аддитивно): счётчики по всем
+            # значениям AGREEMENTS, доли от известных, known/unknown.
+            "agreement_counts": agreement_counts,
+            "agreement_shares": agreement_shares,
+            "agreement_known": agreement_known,
+            "agreement_unknown": len(items) - agreement_known,
         }
 
     by_features: dict[str, list[dict[str, Any]]] = {}
@@ -1491,6 +1550,20 @@ def _fmt_quality_number(value: Any) -> str:
     return "unknown"
 
 
+def _fmt_agreement_shares(agg: dict[str, Any]) -> str:
+    """Доли agreement по режиму: «unanimous=50% (1/2)» или «unknown»."""
+    known = agg.get("agreement_known") or 0
+    counts = agg.get("agreement_counts") or {}
+    shares = agg.get("agreement_shares") or {}
+    if not known:
+        return "unknown"
+    parts = [
+        f"{value}={float(shares.get(value, 0.0)):.0%} ({counts.get(value, 0)}/{known})"
+        for value in AGREEMENTS
+    ]
+    return ", ".join(parts)
+
+
 def _md_cell(value: Any) -> str:
     if isinstance(value, bool):
         text = "true" if value else "false"
@@ -1537,8 +1610,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             "не считается провалом). При runs < 3 — «мало данных», выводов не делать.",
         ]
     lines += ["", "## По режимам памяти", ""]
-    lines.append("| режим | прогонов | merged rate | revert rate | avg attempts | avg wall, с | cost, $ | уроков в промпте | valid PR rate | verify rate | merge rate | retries avg | patch size avg | regression files |")
-    lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    lines.append("| режим | прогонов | merged rate | revert rate | avg attempts | avg wall, с | cost, $ | уроков в промпте | valid PR rate | verify rate | merge rate | retries avg | patch size avg | regression files | agreement |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for mode, agg in report["by_mode"].items():
         merged = agg["merged_rate"]
         reverted = agg["revert_rate"]
@@ -1562,7 +1635,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {_fmt_rate(agg.get('merge_rate'))} "
             f"| {_fmt_quality_number(agg.get('avg_retries'))} "
             f"| {_fmt_quality_number(agg.get('avg_patch_size'))} "
-            f"| {_md_cell(regression_text)} |"
+            f"| {_md_cell(regression_text)} "
+            f"| {_md_cell(_fmt_agreement_shares(agg))} |"
         )
     lines += [
         "",
@@ -1578,8 +1652,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         "| run | mode | valid_pr | verify_passed | merge_sha | retries "
         "| retry_reason | regression_files | patch_size | cost_usd "
-        "| assembler | assembler decision | assembler verify |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| assembler | assembler decision | assembler verify | agreement |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in report.get("rows") or []:
         assembler_cell = row.get("assembler")
@@ -1608,7 +1682,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {_md_cell(row.get('cost_usd'))} "
             f"| {_md_cell(assembler_text)} "
             f"| {_md_cell(decision_cell)} "
-            f"| {_md_cell(row.get('assembler_verify'))} |"
+            f"| {_md_cell(row.get('assembler_verify'))} "
+            f"| {_md_cell(row.get('agreement'))} |"
         )
 
     by_pair = report.get("by_pair") or {}
