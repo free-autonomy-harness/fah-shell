@@ -31,7 +31,8 @@ Python/bash-оболочка рекурсии и анализа вокруг Fre
 - `scripts/usage.py` — агрегатор `usage*.json` прогонов в отчёт по маршрутам
   и стоимости (`--dir`, `--json`);
 - `scripts/key_select.py` + `fah.config.yml` — единый выбор ключа провайдера
-  (Q2 `service` = чётные `NVIDIA_API_KEY_2..16`; Q1 `issue` = base/нечётные;
+  (Q2 `service` = чётные `NVIDIA_API_KEY_2..N`, в workflow allowlist 2..16,
+  выбор динамический (`key_select.py`); Q1 `issue` = base/нечётные;
   SubQ; наружу только имя ключа, значения не печатаются) и декларативный
   конфиг (owner/repos A-39, `providers.<name>.secret`/`queue`/`limit`);
 - `scripts/probe_budget.py` — подсчёт экспериментальных probe-прогонов и их
@@ -537,7 +538,8 @@ native CI и независимое `meta-review` на exact head SHA, зате�
 - запись — App token существующего pattern (`APP_ID`/`APP_PRIVATE_KEY`,
   `actions/create-github-app-token@v2`), scoped ровно на канонический
   `<owner>/fah-work` (output `name` шага Resolve) и ровно на
-  `contents: write` + `pull-requests: write`; без секретов шаг создания
+  `contents: write` + `pull-requests: write` (+ `actions: read` только в
+  artifact-режиме); без секретов шаг создания
   токена упадёт fail-closed;
 - целевой репозиторий чекаутится этим токеном в `work-checkout`
   (`persist-credentials: false`), свой репозиторий — без persisted
