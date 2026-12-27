@@ -94,7 +94,37 @@ class ReportError(Exception):
 
 
 # --------------------------------------------------------------------------- helpers
-def _read_json(path: Path) -> Any:
+def _is_safe_regular_file(path: Path, root: Path) -> bool:
+    """True только для обычного файла внутри root без symlink-компонентов.
+
+    run_dir — недоверенный вход: symlink вместо meta.json/patch.diff/
+    decision.md (или symlink-родитель) читал бы файл вне run_dir (утечка
+    содержимого в отчёт). Fail-closed, как ``usage._is_safe_usage_path``
+    и ``shell_support.safe_extract_zip``: symlink-файл, любой symlink-
+    родитель или выход resolve() за пределы root отсекаются.
+    """
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        rel = path.relative_to(root)
+        current = root
+        for part in rel.parts:
+            current = current / part
+            if current.is_symlink():
+                return False
+        return path.resolve().is_relative_to(root.resolve())
+    except OSError:
+        return False
+
+
+def _require_safe_file(path: Path, root: Path) -> None:
+    """Fail closed if ``path`` под ``root`` — symlink/выход наружу."""
+    if not _is_safe_regular_file(path, root):
+        raise ReportError(f"unsafe path (symlink or outside run dir): {path}")
+
+
+def _read_json(path: Path, root: Path) -> Any:
+    _require_safe_file(path, root)
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
@@ -127,8 +157,9 @@ def _verify(meta: dict, where: Path) -> dict:
     return {"verdict": verdict.strip().lower(), "attempts": attempts}
 
 
-def _patch_summary(path: Path) -> dict:
+def _patch_summary(path: Path, root: Path) -> dict:
     """Size/hash of a candidate patch; empty patches fail closed."""
+    _require_safe_file(path, root)
     try:
         raw = path.read_bytes()
     except FileNotFoundError as exc:
@@ -158,7 +189,14 @@ def collect_candidates(run_dir: Path) -> list[dict]:
     for entry in entries:
         if not entry.is_dir() or entry.name == ASSEMBLER_DIR:
             continue
-        if (entry / META_FILE).exists() or (entry / PATCH_FILE).exists():
+        meta_entry = entry / META_FILE
+        patch_entry = entry / PATCH_FILE
+        if (
+            meta_entry.exists()
+            or patch_entry.exists()
+            or meta_entry.is_symlink()
+            or patch_entry.is_symlink()
+        ):
             names.append(entry.name)
 
     if len(names) != 2:
@@ -174,7 +212,7 @@ def collect_candidates(run_dir: Path) -> list[dict]:
     for name in CANDIDATE_NAMES:
         base = run_dir / name
         meta_path = base / META_FILE
-        meta = _read_json(meta_path)
+        meta = _read_json(meta_path, run_dir)
         if not isinstance(meta, dict):
             raise ReportError(f"{meta_path}: meta.json must be a JSON object")
         candidates.append(
@@ -183,7 +221,7 @@ def collect_candidates(run_dir: Path) -> list[dict]:
                 "model": _non_empty_str(meta, "model", meta_path),
                 "strategy": _non_empty_str(meta, "strategy", meta_path),
                 "verify": _verify(meta, meta_path),
-                "patch": _patch_summary(base / PATCH_FILE),
+                "patch": _patch_summary(base / PATCH_FILE, run_dir),
             }
         )
 
@@ -204,15 +242,15 @@ def read_assembler(run_dir: Path) -> dict | None:
     decision_path = assembler_dir / DECISION_FILE
     patch_path = assembler_dir / PATCH_FILE
     meta_path = assembler_dir / META_FILE
-    decision_exists = decision_path.is_file()
-    patch_exists = patch_path.is_file()
-    meta_exists = meta_path.exists()
+    decision_exists = decision_path.is_file() or decision_path.is_symlink()
+    patch_exists = patch_path.is_file() or patch_path.is_symlink()
+    meta_exists = meta_path.exists() or meta_path.is_symlink()
     if not decision_exists and not patch_exists and not meta_exists:
         return None
 
     meta: dict | None = None
     if meta_exists:
-        raw_meta = _read_json(meta_path)
+        raw_meta = _read_json(meta_path, run_dir)
         if not isinstance(raw_meta, dict):
             raise ReportError(f"{meta_path}: meta.json must be a JSON object")
         meta = {"model": _non_empty_str(raw_meta, "model", meta_path)}
@@ -229,6 +267,7 @@ def read_assembler(run_dir: Path) -> dict | None:
     notes: list[str] = []
     text = ""
     if decision_exists:
+        _require_safe_file(decision_path, run_dir)
         try:
             text = decision_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
@@ -253,6 +292,7 @@ def read_assembler(run_dir: Path) -> dict | None:
     patch: dict | None = None
     patch_error = False
     if patch_exists:
+        _require_safe_file(patch_path, run_dir)
         try:
             raw = patch_path.read_bytes()
             patch = {
