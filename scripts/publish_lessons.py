@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import sys
@@ -210,6 +211,22 @@ def write_text_atomic(path: Path, text: str) -> None:
 
 def write_atomic(path: Path, payload: dict[str, Any]) -> None:
     write_text_atomic(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+def _finite_json(value: Any) -> Any:
+    """Заменить non-finite float на None: facts.json — строгий JSON.
+
+    NaN/Infinity из враждебного meta.json (duration_s и т.п.) иначе уезжают
+    в json.dumps как литералы NaN/Infinity, которые строгий JSON-парсер не
+    принимает. Эталон: extract_lesson._finite_json.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _finite_json(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite_json(item) for item in value]
+    return value
 
 
 # Env-присваивания вида KEY=value / TOKEN: value с маркерами KEY/TOKEN/SECRET/
@@ -1167,8 +1184,12 @@ def facts(
         if not meta_path.exists():
             raise HarnessError(f"run {run_id}: artifact has no meta.json")
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            meta = _clean_unpaired_surrogates(
+                json.loads(meta_path.read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError, RecursionError) as exc:
+            # ValueError покрывает JSONDecodeError/UnicodeDecodeError и
+            # гигантский int; RecursionError — патологическую вложенность.
             raise HarnessError(
                 f"run {run_id}: meta.json is not valid JSON: {exc}"
             ) from exc
@@ -1178,8 +1199,10 @@ def facts(
         usage_rows: list[dict[str, Any]] = []
         for path in sorted(tmp.glob("usage*.json")):
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+                data = _clean_unpaired_surrogates(
+                    json.loads(path.read_text(encoding="utf-8"))
+                )
+            except (OSError, ValueError, RecursionError):
                 continue
             if isinstance(data, dict):
                 usage_rows.append(
@@ -1231,7 +1254,13 @@ def facts(
     # и для файла (он уходит в artifact на 30 дней), и для значения, которое
     # main() печатает в stdout. Временный каталог с сырым артефактом уже
     # удалён менеджером контекста выше.
-    safe = redact_obj(facts)
+    # №4: redact_obj не ловит KEY=value не из env (NVIDIA_API_KEY=hunter2):
+    # тот же канон, что у карантина (redact_quarantine_value = redact_secrets
+    # + redact_secret_values + _ENV_ASSIGNMENT + redact_by_secret_key).
+    # №5: NaN/Infinity из враждебного meta.json → None (строгий JSON),
+    # lone surrogates уже вычищены при чтении; порядок: сначала redact,
+    # затем _finite_json (redact идемпотентен и не создаёт float).
+    safe = _finite_json(redact_quarantine_value(facts))
     write_atomic(out_path, safe)
     return safe
 
