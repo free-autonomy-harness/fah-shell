@@ -1110,10 +1110,13 @@ class JobBenchLabRunner:
         # продолжится уже после формального таймаута.
         # Вывод lab идёт во временные файлы (не безлимитный PIPE в память):
         # после завершения читается не больше MAX_LAB_OUTPUT_BYTES+1 байт.
+        out_fh = None
         try:
             out_fh = tempfile.TemporaryFile()
             err_fh = tempfile.TemporaryFile()
         except OSError as exc:
+            if out_fh is not None:
+                out_fh.close()
             raise BenchmarkError(
                 f"JobBenchLabRunner: не удалось создать временный файл вывода lab: "
                 f"{redact_text(exc)}"

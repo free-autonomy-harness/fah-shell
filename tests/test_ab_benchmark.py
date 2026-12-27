@@ -1090,6 +1090,32 @@ class JobBenchLabRunnerTest(unittest.TestCase):
         )
         self.assertEqual(self._captures()[0]["offline"], "0")
 
+    def test_second_tempfile_oserror_closes_first(self) -> None:
+        from scripts import ab_benchmark
+
+        closed: list[str] = []
+
+        class SpyTemp:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def close(self) -> None:
+                closed.append(self.name)
+
+        created = iter([SpyTemp("out")])
+
+        def fake_tempfile() -> SpyTemp:
+            try:
+                return next(created)
+            except StopIteration:
+                raise OSError("disk full") from None
+
+        runner = self._runner()
+        with patch.object(ab_benchmark.tempfile, "TemporaryFile", side_effect=fake_tempfile):
+            with self.assertRaisesRegex(BenchmarkError, "временный файл"):
+                runner.run_task(self.subset.tasks[0], "baseline", self.subset)
+        self.assertEqual(closed, ["out"])
+
 
 class LabMemoryModeScriptTest(unittest.TestCase):
     """Настоящий harness2_lab.sh в режиме path: сеть/clone/mkdir не нужны."""
@@ -1387,6 +1413,72 @@ class HostileInputTest(unittest.TestCase):
                 )
         # Нормальный путь (в пределах капа) байт-в-байт даёт тот же результат.
         self.assertEqual(load_subset(path).subset_sha256(), parse_subset(data).subset_sha256())
+
+    def test_read_file_capped_requests_at_most_limit_plus_one(self) -> None:
+        from scripts import ab_benchmark
+
+        class SpyHandle:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self.read_sizes: list[int] = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> bool:
+                return False
+
+            def read(self, size: int = -1) -> bytes:
+                self.read_sizes.append(size)
+                if size < 0:
+                    return self._data  # без размера материализовало бы всё
+                return self._data[:size]
+
+        path = self._file("capped.json", b"x" * 20)
+        ok_handle = SpyHandle(b"x" * 7)
+        over_handle = SpyHandle(b"x" * 20)
+        with patch.object(Path, "open", autospec=True, side_effect=[ok_handle, over_handle]) as opened:
+            raw = ab_benchmark._read_file_capped(path, 7, "test")
+            self.assertEqual(raw, b"x" * 7)
+            self.assertEqual(ok_handle.read_sizes, [8])
+            with self.assertRaisesRegex(BenchmarkError, "больше лимита"):
+                ab_benchmark._read_file_capped(path, 7, "test")
+            self.assertEqual(over_handle.read_sizes, [8])
+            self.assertEqual(opened.call_count, 2)
+            for call in opened.call_args_list:
+                self.assertEqual(call.args[0], path)
+                self.assertEqual(call.args[1], "rb")
+
+    def test_read_lab_output_requests_at_most_limit_plus_one(self) -> None:
+        from scripts import ab_benchmark
+
+        class SpyFile:
+            def __init__(self, data: bytes) -> None:
+                self._io = io.BytesIO(data)
+                self.read_sizes: list[int] = []
+                self.seeks: list[int] = []
+
+            def seek(self, offset: int) -> None:
+                self.seeks.append(offset)
+                self._io.seek(offset)
+
+            def read(self, size: int = -1) -> bytes:
+                self.read_sizes.append(size)
+                if size < 0:
+                    return self._io.read()  # без размера материализовало бы всё
+                return self._io.read(size)
+
+        ok_spy = SpyFile(b"x" * 7)
+        over_spy = SpyFile(b"x" * 20)
+        with patch.object(ab_benchmark, "MAX_LAB_OUTPUT_BYTES", 7):
+            out = ab_benchmark._read_lab_output(ok_spy, "stdout", "run-1")
+            self.assertEqual(out, "x" * 7)
+            self.assertEqual(ok_spy.seeks, [0])
+            self.assertEqual(ok_spy.read_sizes, [8])
+            with self.assertRaisesRegex(BenchmarkError, "stdout превышает лимит"):
+                ab_benchmark._read_lab_output(over_spy, "stdout", "run-1")
+            self.assertEqual(over_spy.seeks, [0])
+            self.assertEqual(over_spy.read_sizes, [8])
 
     def test_lab_report_file_over_cap_fails_closed(self) -> None:
         from scripts import ab_benchmark
