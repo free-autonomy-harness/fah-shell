@@ -43,6 +43,13 @@ if str(ROOT) not in sys.path:
 
 from scripts import key_select  # noqa: E402  # единый multi-key выбор ключа
 from scripts import structured_memory  # noqa: E402  # единственный источник схемы урока
+# Канон quarantine-redaction (P3 №4): env-секреты + паттерны + KEY=value не из env
+# + маскирование значений под ключом-секретом. Единственный источник правды —
+# publish_lessons (сверено после #72/#78/#83).
+from scripts.publish_lessons import (  # noqa: E402
+    redact_quarantine_text,
+    redact_quarantine_value,
+)
 from scripts.shell_support import (  # noqa: E402
     GitHub,
     HarnessError,
@@ -356,9 +363,11 @@ def build_facts(
     # Финальная whole-object редакция: точечные redact_text выше покрывают
     # error-поля, но поля вроде files/target/route/model/provider/run_name
     # приходят из meta.json/run как есть — секрет в любом из них не должен
-    # попасть в facts.json (и дальше в prompt модели).
+    # попасть в facts.json (и дальше в prompt модели). Используется полный
+    # канон quarantine (P3 №4): KEY=value не из env (NVIDIA_API_KEY=hunter2)
+    # обычным redact_obj не ловится.
     # _finite_json убирает NaN/Infinity: facts.json остаётся строгим JSON.
-    return _finite_json(redact_obj(facts))
+    return _finite_json(redact_quarantine_value(facts))
 
 
 # ----------------------------------------------------------------------- prompt
@@ -669,7 +678,8 @@ URL_RES = re.compile(r"https?://\S+", re.IGNORECASE)
 
 
 def _sanitize_quarantine_string(value: str) -> str:
-    return URL_RES.sub("[url-redacted]", redact_text(value))
+    # Канон quarantine (P3 №4): KEY=value не из env маскируется до URL-замены.
+    return URL_RES.sub("[url-redacted]", redact_quarantine_text(value))
 
 
 def _sanitize_quarantine_value(value: Any) -> Any:
@@ -685,35 +695,56 @@ def _sanitize_quarantine_value(value: Any) -> Any:
 
 def quarantine_lesson(raw: dict[str, Any], error: str, directory: Path) -> str:
     """Записать невалидный урок в карантин (секреты и URL вычищены)."""
-    directory.mkdir(parents=True, exist_ok=True)
-    safe = _safe_id(raw.get("id") if isinstance(raw, dict) else "")
-    target = directory / f"{safe}.json"
-    counter = 1
-    while target.exists():
-        target = directory / f"{safe}-{counter}.json"
-        counter += 1
     payload = {
         "lesson": _sanitize_quarantine_value(raw if isinstance(raw, dict) else {}),
         "error": _sanitize_quarantine_value(str(error)),
         "quarantined_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
-    target.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-        encoding="utf-8",
-        errors="backslashreplace",
-    )
+    # json.dumps вне try: NaN/Infinity обязаны дать ValueError (контракт тестов).
+    text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    target: Path | None = None
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        safe = _safe_id(raw.get("id") if isinstance(raw, dict) else "")
+        target = directory / f"{safe}.json"
+        counter = 1
+        while target.exists():
+            target = directory / f"{safe}-{counter}.json"
+            counter += 1
+        target.write_text(
+            text,
+            encoding="utf-8",
+            errors="backslashreplace",
+        )
+    except OSError as exc:
+        # Карантинный путь может быть файлом/каталогом-на-месте-файла/без прав:
+        # это контролируемая ошибка ввода, не IsADirectoryError наружу.
+        raise ExtractError(f"cannot write quarantine {directory}: {exc}") from exc
     return str(target)
 
 
 def write_json_atomic(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-        encoding="utf-8",
-        errors="backslashreplace",
-    )
-    os.replace(tmp, path)
+    # json.dumps вне try: NaN/Infinity обязаны дать ValueError (контракт тестов).
+    text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    tmp: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(
+            text,
+            encoding="utf-8",
+            errors="backslashreplace",
+        )
+        os.replace(tmp, path)
+    except OSError as exc:
+        # --facts-out/--out каталог (или каталог-на-месте-файла): контролируемая
+        # ошибка ввода, а не IsADirectoryError трейсбеком (P3 №5).
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise ExtractError(f"cannot write JSON {path}: {exc}") from exc
 
 
 _WORK_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
@@ -1164,7 +1195,14 @@ def main(argv: list[str] | None = None) -> int:
                 force=args.force,
             )
     except ExtractError as exc:
-        print(redact_text(_safe_text(f"error: {exc}")), file=sys.stderr)
+        print(redact_quarantine_text(_safe_text(f"error: {exc}")), file=sys.stderr)
+        return 1
+    except (OSError, ValueError, RecursionError) as exc:
+        # Последний барьер CLI: ошибка пути (NUL/права/директория-на-месте-файла)
+        # или разбора не должна печатать трейсбек. Секреты — через канон.
+        print(
+            redact_quarantine_text(_safe_text(f"error: {exc}")), file=sys.stderr
+        )
         return 1
     print(_safe_text(json.dumps(report, indent=2, ensure_ascii=False)))
     return 0
