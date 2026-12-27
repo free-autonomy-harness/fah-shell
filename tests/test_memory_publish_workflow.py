@@ -756,6 +756,96 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertEqual(upload["with"]["retention-days"], 30)
         self.assertIn("memory-publish-", upload["with"]["name"])
 
+    def test_redact_report_step_precedes_upload_and_uses_shell_support(self) -> None:
+        """P4 F5: report.json проходит redact-гейт перед upload в artifact."""
+        names = [step.get("name") for step in self.steps]
+        self.assertLess(
+            names.index("Redact report artifact"),
+            names.index("Upload publish report and quarantine artifacts"),
+        )
+        step = self._step("Redact report artifact")
+        self.assertEqual(step.get("if"), "${{ always() }}")
+        run = step["run"]
+        self.assertEqual(run.strip().splitlines()[0], "set -euo pipefail")
+        self.assertIn(
+            "from scripts.publish_lessons import redact_quarantine_value",
+            run,
+        )
+        self.assertIn("redact_quarantine_value(data)", run)
+        self.assertIn('Path("report.json")', run)
+        # Upload-инвариант зафиксирован комментарием у шага.
+        self.assertIn("redacted report.json", self.text)
+
+    def _run_redact_report_step(self, report_text: str | None) -> tuple[subprocess.CompletedProcess, Path, tempfile.TemporaryDirectory]:
+        run = self._step("Redact report artifact")["run"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        script = root / "redact.sh"
+        script.write_text(run, encoding="utf-8")
+        if report_text is not None:
+            (root / "report.json").write_text(report_text, encoding="utf-8")
+        env = {**os.environ, "PYTHONPATH": str(ROOT)}
+        proc = subprocess.run(
+            ["bash", str(script)], cwd=root, capture_output=True, text=True, env=env
+        )
+        return proc, root, tmp
+
+    def test_redact_report_step_redacts_secret_values_and_keys(self) -> None:
+        report = {
+            "added": ["lesson-1"],
+            "version_after": 2,
+            "quarantined": [],
+            "gc": {"removed": ["old-1"], "kept_by_reason": {}},
+            "conflicts": [],
+            "error": "boom nvapi-testsecret-0123456789abcdef",
+            "NVIDIA_API_KEY": "hunter2-plain-value",
+        }
+        proc, root, _ = self._run_redact_report_step(json.dumps(report))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        redacted_text = (root / "report.json").read_text(encoding="utf-8")
+        redacted = json.loads(redacted_text)
+        self.assertEqual(redacted["added"], ["lesson-1"])
+        self.assertEqual(redacted["gc"], {"removed": ["old-1"], "kept_by_reason": {}})
+        self.assertNotIn("nvapi-testsecret-0123456789abcdef", redacted_text)
+        # redact-гейт использует полный канон quarantine: KEY=value-строка
+        # не из env (NVIDIA_API_KEY=hunter2) тоже маскируется в ***.
+        self.assertIn("***", redacted["error"])
+        self.assertNotIn("hunter2", redacted["error"])
+        self.assertEqual(redacted["NVIDIA_API_KEY"], "***")
+
+    def test_redact_report_step_masks_env_assignment_not_in_env(self) -> None:
+        """Nit: KEY=value не из окружения (NVIDIA_API_KEY=hunter2) → ***."""
+        report = {
+            "added": ["lesson-1"],
+            "version_after": 2,
+            "quarantined": [],
+            "lessons_with_contrast": 1,
+            "error": "auth failed: NVIDIA_API_KEY=hunter2",
+            "echo": "config has db_password: s3cr3t-value, untouched_field=keepme",
+        }
+        proc, root, _ = self._run_redact_report_step(json.dumps(report))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        redacted_text = (root / "report.json").read_text(encoding="utf-8")
+        redacted = json.loads(redacted_text)
+        self.assertNotIn("hunter2", redacted_text)
+        self.assertIn("NVIDIA_API_KEY=***", redacted["error"])
+        self.assertNotIn("s3cr3t-value", redacted_text)
+        self.assertIn("db_password: ***", redacted["echo"])
+        self.assertIn("untouched_field=keepme", redacted["echo"])
+        self.assertEqual(redacted["added"], ["lesson-1"])
+
+    def test_redact_report_step_missing_report_is_noop(self) -> None:
+        proc, root, _ = self._run_redact_report_step(None)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((root / "report.json").exists())
+
+    def test_redact_report_step_broken_json_fails_closed_removes_file(self) -> None:
+        proc, root, _ = self._run_redact_report_step("{not json nvapi-testsecret-0123456789abcdef")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("nvapi-testsecret-0123456789abcdef", proc.stderr)
+        self.assertFalse((root / "report.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

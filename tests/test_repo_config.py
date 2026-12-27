@@ -85,5 +85,22 @@ class RepoAnchorPinTest(unittest.TestCase):
         self.assertTrue(key_select.same_repo("harness-core", "free-autonomy-harness/fah-core", cfg))
 
 
+class RequirementsPinTest(unittest.TestCase):
+    """P4 F6: CI-зависимость PyYAML запинена точной версией, не диапазоном."""
+
+    def test_pyyaml_exact_version_pin(self) -> None:
+        lines = [
+            line.strip()
+            for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"^PyYAML==6\.0\.\d+$")
+
+    def test_test_workflow_installs_requirements(self) -> None:
+        text = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        self.assertIn("python -m pip install -r requirements.txt", text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -283,6 +283,46 @@ jobs:
             --title "memory: publish lessons snapshot ${VERSION}" \
             --body-file pr-body.md
 
+      # P4 F5: report.json уезжает в artifact memory-publish на 30 дней,
+      # поэтому перед upload он обязан пройти redact-гейт по полному канону
+      # quarantine: publish_lessons.redact_quarantine_value (redact_secrets +
+      # redact_secret_values + KEY=value не из env + секрет-ключи целиком).
+      # Инвариант: в report.json только id/счётчики/пути; новые поля с
+      # текстами допустимы, но обязательно редактируются здесь. Битый JSON
+      # fail-closed удаляется, чтобы сырьё не попало в artifact.
+      - name: Redact report artifact
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          if [ ! -f report.json ]; then
+            echo "report.json not found; nothing to redact"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          from scripts.publish_lessons import redact_quarantine_value
+
+          path = Path("report.json")
+          try:
+              data = json.loads(path.read_text(encoding="utf-8"))
+          except Exception as exc:  # noqa: BLE001 - fail-closed перед artifact
+              path.unlink(missing_ok=True)
+              print(f"report.json: invalid JSON ({type(exc).__name__}); removed before upload", file=sys.stderr)
+              sys.exit(1)
+          redacted = redact_quarantine_value(data)
+          tmp = path.with_suffix(path.suffix + ".tmp")
+          text = json.dumps(redacted, indent=2, ensure_ascii=False) + "\n"
+          tmp.write_bytes(text.encode("utf-8", "backslashreplace"))
+          os.replace(tmp, path)
+          PY
+
+      # В artifact попадают только redacted report.json и quarantine/
+      # (карантин редактируется в publish_lessons.quarantine); сырой draft
+      # и целевой checkout не загружаются.
       - name: Upload publish report and quarantine artifacts
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
