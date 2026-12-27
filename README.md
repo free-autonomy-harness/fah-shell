@@ -12,14 +12,28 @@ Python/bash-оболочка рекурсии и анализа вокруг Fre
 - `scripts/harness2_report.py` — machine-readable отчёт с redaction секретов;
 - `scripts/ab_report.py` — агрегаты по режимам памяти, парные сравнения,
   baseline-проверки и agreement Harness² meta-review (кандидаты vs assembler);
+- `scripts/ab_quality.py` — stdlib quality-хелперы A/B (#208/#301) с
+  трёхзначной логикой (значение или `None` = unknown);
 - `scripts/meta_review_report.py` — pure-reader отчёт по
   `meta-review-result.json` (схема `harness2-review-report/v1`: кандидаты,
   assembler, agreement, degraded, сравнение кандидатов с итогом; `harness2:
   null` → `disabled/absent`, битый/противоречивый блок → fail-closed exit 2);
+- `scripts/candidate_report.py` — pure-reader отчёт по двум кандидатам и
+  assembler'у Harness² (`harness2-candidate-report/v1`: кандидаты, `DECISION`,
+  fallback-ранжирование и redaction секретов; без сети и исполнения патчей);
 - `scripts/ab_benchmark.py` + `benchmarks/ab_subset.json` — benchmark-контур
   для A/B (#195, slices 1–2: фиксированное подмножество, пины model/seed/base SHA,
   per-task quality-отчёт, исполнение плана через `harness2_lab.sh run` и
   честный `memory_injection`/`effect_comparable` в сравнении);
+- `scripts/harness_bench.py` — JobBench-адаптер slice 1 (#195): манифест
+  `benchmarks/jobbench-v1/tasks.json` → ноги `baseline`/`retrieved` →
+  `bench_report.json`/`bench_report.md` (офлайн-фикстуры или `check`/`run`);
+- `scripts/usage.py` — агрегатор `usage*.json` прогонов в отчёт по маршрутам
+  и стоимости (`--dir`, `--json`);
+- `scripts/key_select.py` + `fah.config.yml` — единый выбор ключа провайдера
+  (Q2 `service` = чётные `NVIDIA_API_KEY_2..16`; Q1 `issue` = base/нечётные;
+  SubQ; наружу только имя ключа, значения не печатаются) и декларативный
+  конфиг (owner/repos A-39, `providers.<name>.secret`/`queue`/`limit`);
 - `scripts/probe_budget.py` — подсчёт экспериментальных probe-прогонов и их
   стоимости;
 - `scripts/structured_memory.py` — схема и retrieval опубликованных уроков
@@ -31,13 +45,17 @@ Python/bash-оболочка рекурсии и анализа вокруг Fre
   retention → versioned snapshot + `EXPERIENCE.md`;
 - `scripts/shell_support.py` — минимальные redaction/GitHub/zip-хелперы для
   memory-инструментов (реэкспорт из `ab_support`, без дублирования);
-- `.github/workflows/harness2-lab.yml` — ручной setup/check/demo/run
-  (offline/seed inputs; model secret только у run);
+- `.github/workflows/harness2-lab.yml` — ручной setup/check/demo/run/bench
+  (offline/seed inputs; `confirm=run-harness2` для run и `confirm=bench-ab`
+  для bench; Q2-ключ из `NVIDIA_API_KEY_2..16` через `scripts/key_select.py`
+  только у run/bench);
 - `.github/workflows/memory-facts.yml` — ручной stage B: facts-only выжимка
-  прогона по `run_id`/`work_repo` (модель — только отдельный opt-in шаг);
-- `.github/workflows/memory-publish.yml` — ручной stage C: публикация
-  `memory/draft.json` этого репозитория в snapshot целевого work-репо
-  через PR (без авто-merge и без записи в основную ветку);
+  прогона по `run_id`/`work_repo` (модель — только отдельный opt-in шаг с
+  Q2-ключом);
+- `.github/workflows/memory-publish.yml` — stage C: публикация черновика в
+  snapshot целевого work-репо через PR (ручной `workflow_dispatch` или
+  `repository_dispatch` `lessons-extract-ready` от fah-work; без авто-merge и
+  без записи в основную ветку);
 - `tests/` — offline unit tests и проверки durable-путей/workflow.
 
 Отдельный аддитивный этап #231: MetaEvo/publishing-memory добавлен в этот
@@ -55,8 +73,10 @@ bash scripts/harness2_lab.sh path
 
 `setup` и `check` работают с pinned upstream
 `google-research/harness2@6868817518876de8fd170c6a8354daca273b6191` и не вызывают
-модель. В workflow model secret передаётся только отдельному step `mode=run`;
-setup/check выполняются без credentials. Upstream `harness2-check --bench jb`
+модель. В workflow model secret передаётся только отдельным step'ам
+`mode=run`/`mode=bench` (Q2-ключ выбирает `scripts/key_select.py` из
+`NVIDIA_API_KEY_2..16` по `fah.config.yml`); setup/check выполняются без
+credentials. Upstream `harness2-check --bench jb`
 всегда проверяет судью (`judge=True`) и для не-Gemini судьи требует ключ,
 поэтому `check` запускает тот же pinned preflight с `judge=False`
 (`scripts/harness2_install_check.py`): runners/tasks/pins/patches/venv
@@ -73,7 +93,9 @@ bash scripts/harness2_lab.sh check
 
 ## Модельный run
 
-`run` требует `NVIDIA_API_KEY`, использует k=1, один домен и строго integer
+`run` требует `NVIDIA_API_KEY` (в workflow Q2-ключ `NVIDIA_API_KEY_2..16`
+выбирает `scripts/key_select.py`; локально — `key_select.py` по `fah.config.yml`
+с fallback на legacy `NVIDIA_API_KEY`), использует k=1, один домен и строго integer
 `max_tasks` в диапазоне 1..3. Для не-Gemini `HARNESS2_JUDGE_MODEL` также нужны
 `HARNESS2_JUDGE_BASE_URL` (по умолчанию lab подставляет NVIDIA endpoint) и ключ
 судьи (`HARNESS2_JUDGE_API_KEY` либо fallback на `NVIDIA_API_KEY`); без них run
@@ -351,8 +373,9 @@ fallback-подмножества на фиксированное подмнож
 Исполняемый dispatch-путь живого прогона — `fah-shell / harness2-lab`,
 mode `bench` + confirm `bench-ab`: он гоняет
 `ab_benchmark.py run-lab --strict` на `benchmarks/ab_subset.json`,
-грузит artifact `ab-benchmark-report` (JSON+Markdown) и держит
-`NVIDIA_API_KEY` только в model-step (`ref` только `main`).
+грузит artifact `ab-benchmark-report` (JSON+Markdown) и держит Q2-ключ
+(выбранный `scripts/key_select.py` из `NVIDIA_API_KEY_2..16`, только имя
+секрета) в model-step (`ref` только `main`).
 
 ### Бюджет probe-прогонов
 
@@ -462,7 +485,7 @@ native CI и независимое `meta-review` на exact head SHA, зате�
 
 - inputs: `run_id` (число), `work_repo` (по умолчанию
   `free-autonomy-harness/fah-work`), `use_model=false` по умолчанию,
-  `model` (по умолчанию `minimaxai/minimax-m3.1-flash`); в shell-скрипты
+  `model` (по умолчанию `nvidia/nemotron-3.5-super-vl-120b-a12b`); в shell-скрипты
   inputs идут только через `env` (в `if:` допускаются выражения GitHub
   Actions), валидация — fail-closed до любого API-вызова;
 - обычный путь — facts-only: `extract_lesson.py` без `--model`, модель не
@@ -472,21 +495,31 @@ native CI и независимое `meta-review` на exact head SHA, зате�
   существующего pattern (`actions/create-github-app-token@v2`,
   `permission-actions: read`, как в facts-пути `core/lessons`): новые secret-
   имена не вводятся, без `APP_ID`/`APP_PRIVATE_KEY` шаг упадёт fail-closed;
-- явный opt-in (`use_model=true`) — отдельный шаг: только там виден
-  `NVIDIA_API_KEY` (существующий secret harness2-lab), и без него шаг падает
-  до вызова CLI/модели; draft и карантин остаются в `memory-stage-out/`
-  runner'а и в artifacts не загружаются;
+- явный opt-in (`use_model=true`) — отдельный шаг: только там видны
+  Q2-ключи `NVIDIA_API_KEY_2..16` (без Q1 `NVIDIA_API_KEY`); выбор через
+  `scripts/key_select.py select --provider nvidia --queue service` по
+  `fah.config.yml`, без живого Q2-ключа шаг падает fail-closed до вызова
+  CLI/модели; draft и карантин остаются в `memory-stage-out/` runner'а и в
+  artifacts не загружаются;
 - в artifacts (`actions/upload-artifact`, 30 дней) попадают только redacted
   `facts.json`, `report.json` и `model-report.json` из `memory-stage-out/` —
   без сырого артефакта прогона, без draft и без карантина.
 
-### Stage C: manual memory-publish workflow
+### Stage C: memory-publish workflow
 
-`.github/workflows/memory-publish.yml` — только `workflow_dispatch`, это
-доверенная публикация черновика этого репозитория в целевой work-репо:
+`.github/workflows/memory-publish.yml` — `workflow_dispatch` (оператор) и
+`repository_dispatch` `lessons-extract-ready` (авто-цепочка от fah-work),
+это доверенная публикация черновика в целевой work-репо:
 
-- inputs: только `work_repo` (по умолчанию `free-autonomy-harness/fah-work`);
-  значение идёт в шаги только через `env`, валидация — fail-closed до любого
+- inputs (`workflow_dispatch`): `work_repo` (по умолчанию
+  `free-autonomy-harness/fah-work`), `draft_source` (`local` = `memory/draft.json`
+  этого репо, `artifact` = скачать `draft.json` из artifact lessons-extract),
+  `artifact_run_id` (число, для `artifact`), `artifact_name` (напр.
+  `lessons-extract-<agent_run_id>`), `source_repo` (по умолчанию
+  `<owner>/fah-work`; allowlist ровно `<owner>/fah-work`);
+  `repository_dispatch` берёт `artifact_run_id`/`artifact_name`/`work_repo`
+  из `client_payload` и работает в режиме `artifact`;
+  значения идут в шаги только через `env`, валидация — fail-closed до любого
   API-вызова: формат `owner/repo` и allowlist ровно `<owner>/fah-work`
   (case-insensitive); downstream использует канонические outputs
   `repo=<owner-lower>/fah-work` и `name=fah-work`; `permissions:
@@ -513,7 +546,9 @@ native CI и независимое `meta-review` на exact head SHA, зате�
   вызывается, ключ модели шагу не виден;
 - публикация: `memory/draft.json` (в этом репозитории; мигрированный из
   fah-core черновик — 2 урока без `evidence_contrast`, поэтому publish до
-  operator evidence уходит в карантин) → валидация → карантин невалидных →
+  operator evidence уходит в карантин) или `artifact-draft/draft.json` из
+  artifact `lessons-extract` в `artifact`-режиме (скачивание с
+  `permission-actions: read`) → валидация → карантин невалидных →
   канонический дедуп/конфликты → GC снапшота по retention (>180 дней,
   keep-правила и fixpoint; см. раздел памяти) → versioned snapshot
   `work-checkout/memory/published.json` + регенерация
@@ -535,7 +570,8 @@ Job `publish` запускается только с `refs/heads/main` (`if: git
 `environment: memory-publish`. Это defense-in-depth от случайного запуска,
 а не граница безопасности: `workflow_dispatch` исполняет workflow-файл
 выбранного ref, поэтому кто может пушить в ветку, может запустить оттуда
-изменённую копию без guard'а. Настоящая граница — настройки environment
+изменённую копию без guard'а (`repository_dispatch` приходит на default
+branch). Настоящая граница — настройки environment
 `memory-publish` (deployment branch policy только `main`, required
 reviewers, environment secrets `APP_ID`/`APP_PRIVATE_KEY`) и/или branch
 protection + `CODEOWNERS` на `.github/workflows/`. Их задаёт только
