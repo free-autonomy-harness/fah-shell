@@ -15,8 +15,11 @@
 - publish запускается по bundled-схеме этого репозитория (без лишних
   publisher-флагов и без модели), PR создаётся, но не принимается;
 - upload содержит только report.json и quarantine/ на 30 дней;
-- F7: Open PR стартует с `set -euo pipefail`, счётчики из report.json
-  fail-closed (fallback только у TOTAL), `gh pr create` не подавляется;
+- F7: Open PR стартует с `set -euo pipefail`, все счётчики (включая
+  TOTAL) fail-closed, `gh pr create` не подавляется;
+- P4 №11: токен не попадает в argv `git push` (URL без credentials,
+  GIT_ASKPASS-скрипт 0700 читает GH_TOKEN из env), битый published.json
+  валит шаг (без `|| echo 0`);
 - §5.9: body печатает `GC удалено уроков` (gc.removed) и `Конфликты id`
   (conflicts); отсутствующие поля — явные нули/«нет данных», не падение.
 - F1/F2 (fuzz): lone surrogate в строковом id экранируется при печати
@@ -429,13 +432,13 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         # Noop-гард: без добавленных уроков и изменений PR не открывается.
         self.assertIn('[ "$ADDED" = "0" ] && [ "$CHANGED" = "0" ]', run)
 
-    def test_open_pr_step_strict_shell_with_only_safe_fallbacks(self) -> None:
-        """F7: строгий shell; fallback только у TOTAL, остальные счётчики падают.
+    def test_open_pr_step_strict_shell_all_counters_fail_closed(self) -> None:
+        """F7 + P4 №11: строгий shell, все счётчики fail-closed без fallback.
 
         §6 предполагал `gh pr create … || echo`; живой контракт fail-closed
         (коммит 6fbf0ae) сохранён намеренно и проверяется выше отдельным
-        тестом. Здесь — вторая половина §6: безопасный `TOTAL=… || echo 0`
-        и отсутствие `||` у остальных присваиваний из report.json.
+        тестом. P4 №11: `TOTAL=… || echo 0` убран — битый/отсутствующий
+        published.json валит шаг, а не подменяется нулём.
         """
         run = self._step("Open PR with new snapshot")["run"]
         self.assertEqual(run.strip().splitlines()[0], "set -euo pipefail")
@@ -443,7 +446,8 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
             line for line in run.splitlines() if line.strip().startswith("TOTAL=")
         ]
         self.assertEqual(len(total_lines), 1)
-        self.assertIn("2>/dev/null || echo 0", total_lines[0])
+        self.assertNotIn("||", total_lines[0])
+        self.assertNotIn("/dev/null", total_lines[0])
         # ADDED/VERSION/QUARANTINED/WITH_CONTRAST/GC_REMOVED/CONFLICTS
         # намеренно без fallback: битый report.json валит шаг, частичный PR
         # не публикуется. Отсутствие полей обрабатывается внутри python
@@ -455,6 +459,7 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
             "WITH_CONTRAST",
             "GC_REMOVED",
             "CONFLICTS",
+            "TOTAL",
         ):
             lines = [
                 line
@@ -463,6 +468,127 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
             ]
             self.assertEqual(len(lines), 1, var)
             self.assertNotIn("||", lines[0], var)
+
+    def test_no_token_in_git_push_argv_and_askpass_is_used(self) -> None:
+        """P4 №11: токен не в URL/argv; только GIT_ASKPASS из env."""
+        step = self._step("Open PR with new snapshot")
+        run = step["run"]
+        self.assertNotIn("x-access-token:${GH_TOKEN}", run)
+        self.assertNotIn("x-access-token:$GH_TOKEN", run)
+        self.assertNotIn("${GH_TOKEN}@", run)
+        self.assertNotIn("$GH_TOKEN@", run)
+        for line in run.splitlines():
+            if "git push" in line:
+                # В argv push нет ни токена, ни URL с credentials, ни
+                # -c http.extraHeader (тоже виден в /proc/<pid>/cmdline).
+                self.assertNotIn("GH_TOKEN", line)
+                self.assertNotIn("x-access-token", line)
+                self.assertNotIn("@", line)
+                self.assertNotIn("extraHeader", line)
+                self.assertNotIn("extraheader", line)
+        # Askpass-скрипт создаётся 0700 во временном каталоге, токен
+        # читается скриптом из env; git push идёт на URL без credentials.
+        self.assertIn("GIT_ASKPASS", run)
+        self.assertIn("GIT_TERMINAL_PROMPT=0", run)
+        self.assertIn('"https://github.com/${WORK_REPO}.git"', run)
+        self.assertIn("mktemp -d", run)
+        self.assertIn("chmod 700", run)
+        self.assertIn("trap 'rm -rf \"$ASKPASS_DIR\"' EXIT", run)
+        self.assertIn('"${GH_TOKEN:?}"', run)
+
+    def test_open_pr_step_push_uses_askpass_without_token_in_argv(self) -> None:
+        """Функционально: подставной git видит argv без токена и askpass из env."""
+        run = self._step("Open PR with new snapshot")["run"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "work-checkout" / "memory").mkdir(parents=True)
+        (root / "work-checkout" / "memory" / "EXPERIENCE.md").write_text("x\n")
+        (root / "work-checkout" / "memory" / "published.json").write_text(
+            json.dumps({"lessons": [{"id": "a"}]})
+        )
+        (root / "report.json").write_text(
+            json.dumps(
+                {
+                    "added": ["lesson-1"],
+                    "version_after": 2,
+                    "quarantined": [],
+                    "lessons_with_contrast": 1,
+                }
+            )
+        )
+        bindir = root / "bin"
+        bindir.mkdir()
+        capture = root / "capture"
+        capture.mkdir()
+        git_stub = """#!/bin/sh
+if [ "$1" = "status" ]; then echo " M memory/published.json"; exit 0; fi
+if [ "$1" = "push" ]; then
+  printf '%s\\n' "$@" > "$CAPTURE/argv"
+  printf '%s' "$GIT_ASKPASS" > "$CAPTURE/askpass_path"
+  printf '%s' "$GIT_TERMINAL_PROMPT" > "$CAPTURE/terminal_prompt"
+  stat -c '%a' "$GIT_ASKPASS" > "$CAPTURE/askpass_mode"
+  "$GIT_ASKPASS" "Username for 'https://github.com': " > "$CAPTURE/username"
+  "$GIT_ASKPASS" "Password for 'https://x-access-token@github.com': " > "$CAPTURE/password"
+fi
+exit 0
+"""
+        for name, body in {"git": git_stub, "gh": "#!/bin/sh\nexit 0\n"}.items():
+            stub = bindir / name
+            stub.write_text(body, encoding="utf-8")
+            stub.chmod(0o755)
+        script = root / "open-pr.sh"
+        script.write_text(run, encoding="utf-8")
+        secret = "ghs_SUPERSECRET123"
+        env = {
+            **os.environ,
+            "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+            "WORK_REPO": DEFAULT_WORK_REPO,
+            "GH_TOKEN": secret,
+            "CAPTURE": str(capture),
+            "GITHUB_OUTPUT": str(root / "gh-output"),
+        }
+        proc = subprocess.run(
+            ["bash", str(script)], cwd=root, capture_output=True, text=True, env=env
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv = (capture / "argv").read_text(encoding="utf-8")
+        # Токен не попал ни в один argv-аргумент git push.
+        self.assertNotIn(secret, argv)
+        self.assertNotIn("x-access-token", argv)
+        self.assertIn("push\n", argv)
+        self.assertIn("https://github.com/free-autonomy-harness/fah-work.git", argv)
+        self.assertEqual(
+            (capture / "terminal_prompt").read_text(encoding="utf-8"), "0"
+        )
+        self.assertEqual((capture / "askpass_mode").read_text(encoding="utf-8").strip(), "700")
+        self.assertEqual(
+            (capture / "username").read_text(encoding="utf-8").strip(),
+            "x-access-token",
+        )
+        self.assertEqual(
+            (capture / "password").read_text(encoding="utf-8").strip(), secret
+        )
+        # Временный askpass-каталог убран trap'ом после шага.
+        askpass_path = Path((capture / "askpass_path").read_text(encoding="utf-8"))
+        self.assertTrue(str(askpass_path).startswith("/"))
+        self.assertFalse(askpass_path.exists())
+
+    def test_open_pr_step_fails_on_broken_published_json(self) -> None:
+        """P4 №11: битый/отсутствующий published.json валит шаг (fail-closed)."""
+        cases = {
+            "broken json": "{not json",
+            "missing lessons": json.dumps({"version": 1}),
+            "wrong lessons type": json.dumps({"lessons": 5}),
+            "empty file": "",
+        }
+        for label, text in cases.items():
+            with self.subTest(label=label):
+                proc, body = self._run_open_pr_step(
+                    gh_rc=0, published_text=text
+                )
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertEqual(body, "")
 
     def test_every_run_block_is_valid_bash(self) -> None:
         """F7: `bash -n` по каждому run-блоку workflow."""
@@ -486,6 +612,7 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         report: dict | None = None,
         report_text: str | None = None,
         git_changed: bool = True,
+        published_text: str | None = None,
     ) -> tuple[subprocess.CompletedProcess, str]:
         """Прогнать run-блок Open PR со стабами git/gh.
 
@@ -498,7 +625,7 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         (root / "work-checkout" / "memory").mkdir(parents=True)
         (root / "work-checkout" / "memory" / "EXPERIENCE.md").write_text("x\n")
         (root / "work-checkout" / "memory" / "published.json").write_text(
-            json.dumps({"lessons": []})
+            json.dumps({"lessons": []}) if published_text is None else published_text
         )
         if report_text is not None:
             (root / "report.json").write_text(report_text, encoding="utf-8")
