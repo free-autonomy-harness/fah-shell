@@ -610,6 +610,108 @@ class CandidateReportTest(unittest.TestCase):
         (self.run_dir / "A" / "patch.diff").mkdir(parents=True)
         self.assert_fails_closed()
 
+    def test_symlink_assembler_decision_is_not_read(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        outside = self.base / "outside.txt"
+        outside.write_text("DECISION: A\nSECRET-OUTSIDE-CONTENT\n", encoding="utf-8")
+        assembler = self.run_dir / "assembler"
+        assembler.mkdir(parents=True)
+        (assembler / "decision.md").symlink_to(outside)
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("unsafe path", stderr)
+        self.assertNotIn("SECRET-OUTSIDE-CONTENT", stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_symlink_assembler_decision_rejected_even_if_parseable(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        outside = self.base / "external_decision.md"
+        outside.write_text("DECISION: B\nrationale from outside\n", encoding="utf-8")
+        assembler = self.run_dir / "assembler"
+        assembler.mkdir(parents=True)
+        (assembler / "decision.md").symlink_to(outside)
+        with self.assertRaises(cr.ReportError):
+            cr.build_report(self.run_dir)
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("unsafe path", stderr)
+        self.assertNotIn("rationale from outside", stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_symlink_candidate_meta_fails_closed(self):
+        _candidate(self.run_dir, "B")
+        outside = self.base / "outside_meta.json"
+        outside.write_text(json.dumps({
+            "model": "model-a", "strategy": "strategy-a",
+            "verify": {"verdict": "pass", "attempts": 0},
+        }), encoding="utf-8")
+        (self.run_dir / "A" / "meta.json").parent.mkdir(parents=True)
+        (self.run_dir / "A" / "meta.json").symlink_to(outside)
+        _write(self.run_dir / "A" / "patch.diff", "+x\n")
+        self.assert_fails_closed()
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("unsafe path", stderr)
+
+    def test_symlink_candidate_patch_fails_closed(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        outside = self.base / "outside_patch.diff"
+        outside.write_text("+outside\n", encoding="utf-8")
+        (self.run_dir / "A" / "patch.diff").unlink()
+        (self.run_dir / "A" / "patch.diff").symlink_to(outside)
+        self.assert_fails_closed()
+
+    def test_symlink_assembler_patch_fails_closed(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        outside = self.base / "outside_assembler_patch.diff"
+        outside.write_text("+outside\n", encoding="utf-8")
+        assembler = self.run_dir / "assembler"
+        assembler.mkdir(parents=True)
+        _write(assembler / "decision.md", "DECISION: MERGED\nrationale\n")
+        (assembler / "patch.diff").symlink_to(outside)
+        self.assert_fails_closed()
+
+    def test_internal_symlink_rejected(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        internal = self.run_dir / "A" / "real_meta.json"
+        internal.write_text(json.dumps({
+            "model": "model-a", "strategy": "strategy-a",
+            "verify": {"verdict": "pass", "attempts": 0},
+        }), encoding="utf-8")
+        (self.run_dir / "A" / "meta.json").unlink()
+        (self.run_dir / "A" / "meta.json").symlink_to(internal)
+        self.assert_fails_closed()
+
+    def test_symlink_parent_dir_rejected(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        outside_dir = self.base / "outside_dir"
+        outside_dir.mkdir()
+        (outside_dir / "meta.json").write_text(json.dumps({
+            "model": "model-b", "strategy": "strategy-b",
+            "verify": {"verdict": "pass", "attempts": 0},
+        }), encoding="utf-8")
+        (outside_dir / "patch.diff").write_text("+x\n", encoding="utf-8")
+        import shutil
+        shutil.rmtree(self.run_dir / "B")
+        (self.run_dir / "B").symlink_to(outside_dir)
+        self.assert_fails_closed()
+
+    def test_normal_files_still_read(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(self.run_dir, decision="A", model="asm-model")
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        report = self.load_json()
+        self.assertEqual(report["decision"], "A")
+        self.assertEqual(report["assembler"]["model"], "asm-model")
+
     def test_invalid_verify_fields(self):
         for verdict, attempts in (("maybe", 0), ("pass", -1), ("pass", "2"), ("pass", True)):
             with self.subTest(verdict=verdict, attempts=attempts):
