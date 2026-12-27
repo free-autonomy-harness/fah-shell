@@ -218,5 +218,121 @@ class RunReportSurrogateTest(unittest.TestCase):
         self.assertNotIn(LONE_SURROGATE, stdout)
 
 
+class MainErrorPrintSurrogateTest(unittest.TestCase):
+    """F3b: BenchError/OSError с lone surrogate в тексте не роняет print.
+
+    stderr в CI/логгере может быть strict UTF-8; сырой surrogate в сообщении
+    об ошибке (путь или сырое JSON-значение) давал UnicodeEncodeError на
+    print вместо контролируемого exit 2.
+    """
+
+    def _main_with_strict_stderr(self, argv: list[str]) -> int:
+        """Вызвать main со strict UTF-8 stderr — как в CI/логгере."""
+        raw = io.BytesIO()
+        strict = io.TextIOWrapper(raw, encoding="utf-8", errors="strict")
+        try:
+            with contextlib.redirect_stderr(strict):
+                rc = main(argv)
+            strict.flush()
+        finally:
+            strict.detach()
+        self._strict_bytes = raw.getvalue()
+        return rc
+
+    def test_missing_manifest_path_with_surrogate_strict_stderr(self) -> None:
+        # Реальный путь с недекодируемым байтом ОС (surrogateescape, U+DCFF):
+        # OSError/BenchError с таким путём не должен ронять print на strict stderr.
+        path = Path(os.fsdecode(b"missing-\xff.json"))
+        rc = self._main_with_strict_stderr(["check", "--manifest", str(path)])
+        self.assertEqual(rc, 2)
+        stderr = self._strict_bytes.decode("utf-8")
+        self.assertIn("error:", stderr)
+        self.assertNotIn("\udcff", stderr)
+        self.assertIn("\ufffd", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_bench_error_with_lone_surrogate_strict_stderr(self) -> None:
+        from unittest import mock
+
+        from scripts import harness_bench as hb
+
+        error = hb.BenchError(f"raw json value {LONE_SURROGATE} leaked")
+        with mock.patch.object(hb, "load_manifest", side_effect=error):
+            rc = self._main_with_strict_stderr(["check", "--manifest", "unused.json"])
+        self.assertEqual(rc, 2)
+        stderr = self._strict_bytes.decode("utf-8")
+        self.assertIn("error:", stderr)
+        self.assertNotIn(LONE_SURROGATE, stderr)
+        self.assertIn("\ufffd", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_unknown_manifest_field_surrogate_strict_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_path = Path(tmp) / "manifest.json"
+            payload = {
+                "schema": SCHEMA_MANIFEST,
+                "name": "unit-surrogate",
+                "tasks": [],
+                f"bad{LONE_SURROGATE}": 1,
+            }
+            manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+            rc = self._main_with_strict_stderr(
+                ["check", "--manifest", str(manifest_path)]
+            )
+        self.assertEqual(rc, 2)
+        stderr = self._strict_bytes.decode("utf-8")
+        self.assertIn("error:", stderr)
+        self.assertNotIn(LONE_SURROGATE, stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_run_written_path_with_surrogate_strict_stderr(self) -> None:
+        # Успешный run: путь --out-dir с недекодируемым байтом (U+DCFF) не
+        # должен ронять stderr-принт `written: ...` на strict-потоке.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps(_manifest_payload("task1")), encoding="utf-8"
+            )
+            results = [
+                {
+                    "id": "task1",
+                    "leg": leg,
+                    "passed": True,
+                    "patch": f"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+{leg}\n",
+                }
+                for leg in ("baseline", "retrieved")
+            ]
+            fixtures_path = root / "fixtures.json"
+            fixtures_path.write_text(
+                json.dumps({"schema": SCHEMA_FIXTURES, "results": results}),
+                encoding="utf-8",
+            )
+            out_dir = root / os.fsdecode(b"out-\xff")
+            raw_out = io.BytesIO()
+            strict_out = io.TextIOWrapper(
+                raw_out, encoding="utf-8", errors="strict"
+            )
+            try:
+                with contextlib.redirect_stderr(strict_out), contextlib.redirect_stdout(
+                    io.StringIO()
+                ):
+                    rc = main([
+                        "run",
+                        "--manifest", str(manifest_path),
+                        "--fixtures", str(fixtures_path),
+                        "--out-dir", str(out_dir),
+                    ])
+                strict_out.flush()
+            finally:
+                strict_out.detach()
+            stderr = raw_out.getvalue().decode("utf-8")
+            self.assertEqual(rc, 0, stderr)
+            self.assertIn("written:", stderr)
+            self.assertNotIn("\udcff", stderr)
+            self.assertIn("\ufffd", stderr)
+            self.assertNotIn("Traceback", stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

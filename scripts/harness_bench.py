@@ -832,10 +832,17 @@ def main(argv: list[str] | None = None) -> int:
         report = run_benchmark(manifest, FixtureRunner.from_path(args.fixtures))
         paths = write_report(report, args.out_dir)
         print(render_markdown(report), end="")
-        print(f"written: {paths['json']}, {paths['markdown']}", file=sys.stderr)
+        # Путь из argv может нести surrogateescape-байты ОС: на strict-stderr
+        # такой print падал бы UnicodeEncodeError уже после записи отчёта.
+        written = f"{_safe_text(str(paths['json']))}, {_safe_text(str(paths['markdown']))}"
+        print(f"written: {written}", file=sys.stderr)
         return 1 if args.strict and not report["comparison"]["comparable"] else 0
     except (BenchError, OSError) as exc:
-        print(f"error: {redact_text(exc)}", file=sys.stderr)
+        # Lone surrogate в тексте ошибки (путь/сырое JSON-значение) не
+        # кодируется в UTF-8 и роняет print на strict-stderr → санитизируем
+        # перед печатью вместе с редактированием секретов.
+        message = _safe_text(redact_text(str(exc)))
+        print(f"error: {message}", file=sys.stderr)
         return 2
 
 
