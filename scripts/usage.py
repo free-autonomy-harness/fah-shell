@@ -20,6 +20,11 @@ from scripts.ab_support import redact_obj, redact_text  # noqa: E402
 # usage-файлы вложены на единицы уровней, 100 — с большим запасом.
 MAX_JSON_DEPTH = 100
 
+# Предел размера одного usage-файла: реальные артефакты — единицы КБ, 4 МиБ
+# с большим запасом. Файл больше лимита пропускается (как битый JSON), а не
+# читается целиком: враждебно огромный usage.json не должен съесть память.
+MAX_USAGE_FILE_BYTES = 4 * 1024 * 1024
+
 
 def _too_deep(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
     """True, если структура вложена глубже limit (итеративно, без рекурсии)."""
@@ -52,8 +57,19 @@ def _finite_json(value: Any) -> Any:
 
 def load_usage(path: Path) -> dict[str, Any]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        if path.stat().st_size > MAX_USAGE_FILE_BYTES:
+            return {}
+        # Чтение ограничено капом (плюс один байт для детекта гонки роста
+        # файла после stat): огромный файл не читается целиком.
+        with path.open("rb") as fh:
+            raw = fh.read(MAX_USAGE_FILE_BYTES + 1)
     except (OSError, ValueError, RecursionError):
+        return {}
+    if len(raw) > MAX_USAGE_FILE_BYTES:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
         # ValueError покрывает json.JSONDecodeError и UnicodeDecodeError;
         # RecursionError — патологически вложенный JSON: файл пропускается,
         # отчёт не падает.
@@ -200,7 +216,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="вывести JSON")
     args = parser.parse_args(argv)
 
-    report = aggregate(Path(args.dir))
+    directory = Path(args.dir)
+    if not directory.is_dir():
+        # Fail-closed, как ab_report/probe_budget: несуществующий каталог
+        # или файл вместо каталога — ошибка (2), а не пустой отчёт с rc=0.
+        print(f"error: {redact_text(args.dir)} is not a directory",
+              file=sys.stderr)
+        return 2
+    report = aggregate(directory)
     rows = report["rows"]
     totals = report["totals"]
     if args.json:
