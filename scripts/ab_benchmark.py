@@ -66,6 +66,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -101,6 +102,15 @@ LAB_SCRIPT = "scripts/harness2_lab.sh"
 # Таймаут одного lab-вызова по умолчанию (секунды): пишется в план и
 # используется runner-ом, если явный timeout конструктора не задан.
 DEFAULT_LAB_TIMEOUT_S = 3600
+# Предел размера JSON-входа бенчмарка (subset/fixtures/lab-report): реальные
+# файлы — единицы КБ, 4 МиБ с большим запасом. Файл больше лимита — отказ
+# (BenchmarkError), читается не больше limit+1 байт: огромный артефакт не
+# материализуется в памяти целиком (как usage.MAX_USAGE_FILE_BYTES).
+MAX_JSON_FILE_BYTES = 4 * 1024 * 1024
+# Предел stdout/stderr одного lab-вызова: lab печатает отчёт JSON, логи
+# solver-а идут файлами. Вывод пишется во временные файлы, читается не больше
+# limit+1 байт; превышение — fail-closed BenchmarkError.
+MAX_LAB_OUTPUT_BYTES = 8 * 1024 * 1024
 # Явный различитель режимов памяти для lab (slice 2). Существующий lab
 # режимов baseline/retrieved не различал: env добавлен в план/runner и
 # валидируется+записывается самим lab (см. harness2_lab.sh), но pinned
@@ -413,6 +423,21 @@ def parse_subset(data: Any) -> BenchmarkSubset:
     )
 
 
+def _read_file_capped(path: Path, limit: int, what: str) -> bytes:
+    """Прочитать локальный файл не больше ``limit`` байт (fail-closed).
+
+    Читается максимум ``limit + 1`` байт: превышение (включая гонку роста
+    файла после stat) ловится по длине, гигантский файл не читается целиком.
+    """
+    with path.open("rb") as fh:
+        raw = fh.read(limit + 1)
+    if len(raw) > limit:
+        raise BenchmarkError(
+            f"{what}: файл больше лимита {limit} байт ({path})"
+        )
+    return raw
+
+
 def _load_json_file(path: str | Path, what: str) -> Any:
     """Прочитать локальный JSON fail-closed: любая ошибка входа → BenchmarkError.
 
@@ -420,17 +445,22 @@ def _load_json_file(path: str | Path, what: str) -> Any:
     int в Python 3.11+), а на глубоко вложенном документе — RecursionError.
     Оба случая обязаны быть контролируемой ошибкой входа, а не трейсбеком;
     JSONDecodeError (подкласс ValueError) ловится отдельно ради точного
-    сообщения, UnicodeDecodeError — до ValueError.
+    сообщения, UnicodeDecodeError — до ValueError. Размер файла ограничен
+    ``MAX_JSON_FILE_BYTES`` (fail-closed, без чтения целиком).
     """
     file_path = Path(path)
     try:
-        text = file_path.read_text(encoding="utf-8")
+        raw = _read_file_capped(file_path, MAX_JSON_FILE_BYTES, what)
     except FileNotFoundError as exc:
         raise BenchmarkError(f"{what}: файл не найден: {file_path}") from exc
-    except UnicodeDecodeError as exc:
-        raise BenchmarkError(f"{what}: не читается UTF-8 текст ({file_path}): {exc}") from exc
+    except BenchmarkError:
+        raise
     except OSError as exc:
         raise BenchmarkError(f"{what}: не читается файл ({file_path}): {exc}") from exc
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BenchmarkError(f"{what}: не читается UTF-8 текст ({file_path}): {exc}") from exc
     try:
         return json.loads(text)
     except json.JSONDecodeError as exc:
@@ -854,6 +884,22 @@ def _extract_lab_report_json(text: str) -> dict[str, Any] | None:
     return candidates[-1] if candidates else None
 
 
+def _read_lab_output(fh: Any, stream: str, run_id: str) -> str:
+    """Прочитать вывод lab из файла не больше ``MAX_LAB_OUTPUT_BYTES`` байт.
+
+    Превышение — fail-closed ``BenchmarkError`` (гигантский вывод lab не
+    материализуется в памяти и не разбирается как отчёт).
+    """
+    fh.seek(0)
+    raw = fh.read(MAX_LAB_OUTPUT_BYTES + 1)
+    if len(raw) > MAX_LAB_OUTPUT_BYTES:
+        raise BenchmarkError(
+            f"JobBenchLabRunner: lab {stream} превышает лимит "
+            f"{MAX_LAB_OUTPUT_BYTES} байт (run_id={run_id}, fail-closed)"
+        )
+    return raw.decode("utf-8", "replace")
+
+
 def _lab_reason_text(parts: Iterable[Any]) -> str | None:
     bits: list[str] = []
     for part in parts:
@@ -1062,43 +1108,61 @@ class JobBenchLabRunner:
         # Отдельная сессия/группа процесса: по таймауту убиваем всю группу,
         # иначе внуки lab (harness2) удержат stdout/stderr-пайпы, и ожидание
         # продолжится уже после формального таймаута.
+        # Вывод lab идёт во временные файлы (не безлимитный PIPE в память):
+        # после завершения читается не больше MAX_LAB_OUTPUT_BYTES+1 байт.
         try:
-            proc = subprocess.Popen(
-                concrete_argv,
-                env=env,
-                cwd=str(self.cwd),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
+            out_fh = tempfile.TemporaryFile()
+            err_fh = tempfile.TemporaryFile()
         except OSError as exc:
             raise BenchmarkError(
-                f"JobBenchLabRunner: не удалось запустить lab {lab_path}: {redact_text(exc)}"
+                f"JobBenchLabRunner: не удалось создать временный файл вывода lab: "
+                f"{redact_text(exc)}"
             ) from exc
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
+                proc = subprocess.Popen(
+                    concrete_argv,
+                    env=env,
+                    cwd=str(self.cwd),
+                    stdout=out_fh,
+                    stderr=err_fh,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise BenchmarkError(
+                    f"JobBenchLabRunner: не удалось запустить lab {lab_path}: {redact_text(exc)}"
+                ) from exc
             try:
-                proc.communicate(timeout=10)
-            except Exception:
-                pass
-            raise BenchmarkError(
-                f"JobBenchLabRunner: lab превысил таймаут {timeout}с "
-                f"(run_id={run_id}, fail-closed)"
-            ) from exc
-        proc_stdout, proc_stderr, proc_rc = stdout, stderr, proc.returncode
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    pass
+                raise BenchmarkError(
+                    f"JobBenchLabRunner: lab превысил таймаут {timeout}с "
+                    f"(run_id={run_id}, fail-closed)"
+                ) from exc
+            proc_rc = proc.returncode
+            proc_stdout = _read_lab_output(out_fh, "stdout", run_id)
+            proc_stderr = _read_lab_output(err_fh, "stderr", run_id)
+        finally:
+            out_fh.close()
+            err_fh.close()
 
         report: dict[str, Any] | None = None
         report_file: Path | None = None
         if report_path.is_file():
             try:
-                data = json.loads(report_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
+                raw = _read_file_capped(
+                    report_path, MAX_JSON_FILE_BYTES, "JobBenchLabRunner: lab-отчёт"
+                )
+                data = json.loads(raw.decode("utf-8"))
+            except (OSError, ValueError, BenchmarkError) as exc:
                 raise BenchmarkError(
                     f"JobBenchLabRunner: lab-отчёт не читается ({report_path}): "
                     f"{redact_text(exc)} (fail-closed)"

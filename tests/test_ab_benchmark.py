@@ -1373,6 +1373,69 @@ class HostileInputTest(unittest.TestCase):
         self.assertIsNone(_extract_lab_report_json("[" * 200_000))
         self.assertIsNone(_extract_lab_report_json('{"a":' * 200_000))
 
+    def test_json_file_over_cap_fails_closed_subset_and_fixtures(self) -> None:
+        from scripts import ab_benchmark
+
+        data = subset_data()
+        path = self._file("subset.json", json.dumps(data))
+        with patch.object(ab_benchmark, "MAX_JSON_FILE_BYTES", 8):
+            with self.assertRaisesRegex(BenchmarkError, "больше лимита"):
+                load_subset(path)
+            with self.assertRaisesRegex(BenchmarkError, "больше лимита"):
+                load_fixture_results(
+                    self._file("fixtures.json", '{"results": [], "pad": "1234567890"}')
+                )
+        # Нормальный путь (в пределах капа) байт-в-байт даёт тот же результат.
+        self.assertEqual(load_subset(path).subset_sha256(), parse_subset(data).subset_sha256())
+
+    def test_lab_report_file_over_cap_fails_closed(self) -> None:
+        from scripts import ab_benchmark
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        tasks_file = d / "tasks.txt"
+        tasks_file.write_text(f"{T1}\n", encoding="utf-8")
+        stub = write_stub_lab(d / "harness2_lab.sh")
+        runner = JobBenchLabRunner(
+            stub,
+            lab_dir=d / "lab",
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "AB_STUB_CAPTURE": str(d / "capture.log"),
+                "AB_STUB_TASKS_FILE": str(tasks_file),
+                "AB_STUB_SCENARIO": "success",
+            },
+        )
+        subset = parse_subset(subset_data(tasks=[{"task_id": T1, "domain": DOMAIN}]))
+        with patch.object(ab_benchmark, "MAX_JSON_FILE_BYTES", 16):
+            with self.assertRaisesRegex(BenchmarkError, "больше лимита"):
+                runner.run_task(subset.tasks[0], "baseline", subset)
+
+    def test_lab_stdout_over_cap_fails_closed(self) -> None:
+        from scripts import ab_benchmark
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        tasks_file = d / "tasks.txt"
+        tasks_file.write_text(f"{T1}\n", encoding="utf-8")
+        stub = write_stub_lab(d / "harness2_lab.sh")
+        runner = JobBenchLabRunner(
+            stub,
+            lab_dir=d / "lab",
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "AB_STUB_CAPTURE": str(d / "capture.log"),
+                "AB_STUB_TASKS_FILE": str(tasks_file),
+                "AB_STUB_SCENARIO": "stdout_only",
+            },
+        )
+        subset = parse_subset(subset_data(tasks=[{"task_id": T1, "domain": DOMAIN}]))
+        with patch.object(ab_benchmark, "MAX_LAB_OUTPUT_BYTES", 16):
+            with self.assertRaisesRegex(BenchmarkError, "stdout превышает лимит"):
+                runner.run_task(subset.tasks[0], "baseline", subset)
+
     def test_lone_surrogate_replaced_not_crashing(self) -> None:
         subset = parse_subset(subset_data(tasks=[{"task_id": T1 + "\ud800", "domain": DOMAIN}]))
         task = subset.tasks[0]
