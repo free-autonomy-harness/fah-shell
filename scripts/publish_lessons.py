@@ -329,8 +329,9 @@ def render_experience(lessons: list[dict[str, Any]]) -> str:
                 ]
             )
         except Exception as exc:  # noqa: BLE001 - один битый legacy не роняет индекс
+            safe_exc = redact_quarantine_text(str(exc))
             print(
-                f"warning: skipping unrenderable lesson record ({exc})",
+                f"warning: skipping unrenderable lesson record ({safe_exc})",
                 file=sys.stderr,
             )
             continue
