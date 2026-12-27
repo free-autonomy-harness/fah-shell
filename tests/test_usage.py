@@ -548,5 +548,111 @@ class RenderTests(unittest.TestCase):
         self.assertIn("***", err.getvalue())
 
 
+
+class FailClosedAndSizeCapTests(unittest.TestCase):
+    def run_main(self, *argv: str) -> tuple[int, str, str]:
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = usage.main(list(argv))
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_missing_dir_is_error_not_empty_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "nonexistent"
+            for extra in ((), ("--json",)):
+                with self.subTest(extra=extra):
+                    rc, out, err = self.run_main("--dir", str(missing), *extra)
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn("is not a directory", err)
+                    self.assertIn("nonexistent", err)
+
+    def test_file_instead_of_dir_is_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            file_path = Path(tmp) / "usage.json"
+            file_path.write_text(json.dumps({"api_calls": 1}), encoding="utf-8")
+            rc, out, err = self.run_main("--dir", str(file_path))
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("is not a directory", err)
+
+    def test_missing_dir_secret_redacted_in_stderr(self) -> None:
+        secret = "nvapi-" + "F" * 24
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / f"usage-{secret}"
+            rc, _, err = self.run_main("--dir", str(missing))
+        self.assertEqual(rc, 2)
+        self.assertNotIn(secret, err)
+        self.assertIn("***", err)
+
+    def test_oversized_usage_file_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            payload = json.dumps({"api_calls": 7, "estimated_cost": 1.5})
+            write_usage(directory, "usage-big.json", payload)
+            write_usage(directory, "usage-ok.json", {"api_calls": 1})
+            cap = len(payload.encode("utf-8")) - 1
+            with mock.patch.object(usage, "MAX_USAGE_FILE_BYTES", cap):
+                report = usage.aggregate(directory)
+                rc, out, _ = self.run_main("--dir", str(directory), "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual([Path(r["file"]).name for r in report["rows"]],
+                         ["usage-ok.json"])
+        self.assertEqual(report["totals"]["api_calls"], 1)
+        self.assertEqual(json.loads(out)["rows"][0]["api_calls"], 1)
+
+    def test_file_at_exact_cap_is_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            payload = json.dumps({"api_calls": 3})
+            write_usage(directory, "usage-cap.json", payload)
+            cap = len(payload.encode("utf-8"))
+            with mock.patch.object(usage, "MAX_USAGE_FILE_BYTES", cap):
+                self.assertEqual(usage.load_usage(directory / "usage-cap.json"),
+                                 {"api_calls": 3})
+
+    def test_growing_file_past_cap_is_rejected(self) -> None:
+        # Файл вырос между stat и read: лишний байт сверх капа отсекает чтение.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usage.json"
+            path.write_text(json.dumps({"api_calls": 1}), encoding="utf-8")
+            fake_stat = mock.Mock(st_size=1)
+            with mock.patch.object(usage, "MAX_USAGE_FILE_BYTES", 4), \
+                    mock.patch.object(Path, "stat", return_value=fake_stat):
+                self.assertEqual(usage.load_usage(path), {})
+
+    def test_normal_path_byte_for_byte(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            write_usage(directory, "usage-a.json",
+                        {"route": "r1", "model": "m1", "api_calls": 2,
+                         "input_tokens": 10, "output_tokens": 4,
+                         "estimated_cost": 0.25})
+            rc_t, out_t, err_t = self.run_main("--dir", str(directory))
+            rc_j, out_j, err_j = self.run_main("--dir", str(directory), "--json")
+            expected_text = (
+                f"{'route':28} {'model':40} {'calls':>6} {'in':>10} "
+                f"{'out':>10} {'usd':>10}\n"
+                f"{'r1':28} {'m1':40} {2:6d} {10:10d} {4:10d} {0.25:10.4f}\n"
+                f"{'TOTAL':28} {'':40} {2:6d} {10:10d} {4:10d} {0.25:10.4f}\n"
+            )
+        file_str = str(Path(tmp) / "usage-a.json")
+        self.assertEqual((rc_t, rc_j, err_t, err_j), (0, 0, "", ""))
+        self.assertEqual(out_t, expected_text)
+        report = {
+            "rows": [{
+                "file": file_str, "route": "r1", "model": "m1",
+                "api_calls": 2, "input_tokens": 10, "output_tokens": 4,
+                "estimated_cost_usd": 0.25, "cost_missing": False,
+            }],
+            "totals": {
+                "api_calls": 2, "input_tokens": 10, "output_tokens": 4,
+                "estimated_cost_usd": 0.25, "cost_unknown_count": 0,
+            },
+        }
+        self.assertEqual(out_j,
+                         json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+
 if __name__ == "__main__":
     unittest.main()
