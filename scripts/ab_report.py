@@ -40,8 +40,10 @@ run -> запись, список записей с полем `run` или од
   наличии usage-записи — известное значение (бесплатный маршрут).
 
 Выбор assembler'а (T123, аддитивно): `decision`/`decision_source` — чей
-результат выбран и кем решено (контракт `candidate_report.py`: A|B|MERGED|
-REWRITTEN, "assembler"|"fallback"), `assembler` — компактная проекция секции
+результат выбран и кем решено (контракт `candidate_report.py`:
+`own_version` — собственная улучшенная версия assembler'а, либо
+"fallback"; `decision_source` — "assembler"|"fallback"), `assembler` —
+компактная проекция секции
 assembler (model/strategy/valid) из sidecar `candidate_report.json`,
 `assembler_verify` — tri-state вердикт шага ("pass"/"fail"/None). Источники —
 sidecar и явные поля outcomes/ab_report/dry_run/batch; нет данных — None
@@ -871,7 +873,8 @@ def assembler_fields_from_report(report: dict[str, Any]) -> dict[str, Any]:
 
     Имена сверены с producer'ом (``candidate_report.py``,
     ``harness2-candidate-report/v1``): ``decision`` — эффективное решение
-    (A|B|MERGED|REWRITTEN, включая fallback), ``decision_source`` —
+    (``own_version`` — собственный патч assembler'а, либо fallback-имя
+    кандидата), ``decision_source`` —
     "assembler"|"fallback", секция ``assembler`` несёт ``model``.
     Нечитаемый/чужой JSON sidecar не должен создавать поля: без валидного
     ``decision_source`` считаем выбор неизвестным (None), а не «нет выбора».
