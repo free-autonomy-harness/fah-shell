@@ -19,7 +19,9 @@
   `run` по офлайн-фикстурам).
 
 Импорт существующих модулей — только через публичный API: переиспользуются
-redaction-хелперы `scripts/ab_support.py` (`redact_text`/`redact_obj`).
+redaction-хелперы `scripts/ab_support.py` (`redact_text`/`redact_obj`) плюс
+канон `KEY=value`-маскирования из `publish_lessons.redact_quarantine_text`
+(секрет может не лежать в env).
 `ab_report.py`, `ab_compare.py`, `ab_quality.py` не импортируются и не
 меняются (T8/#25); `ab_benchmark.py` тоже не меняется.
 """
@@ -38,7 +40,38 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.ab_support import redact_obj, redact_text  # noqa: E402
+from scripts.ab_support import redact_text  # noqa: E402
+
+# Канон redaction из `publish_lessons.redact_quarantine_text` (P2 №2+№3):
+# env-секреты + высоконадёжные паттерны + `KEY=value`-присваивания, даже
+# если секрет не лежит в os.environ (`NVIDIA_API_KEY=hunter2`). Паттерн —
+# линейный (без O(n²) бэктрекинга), см. publish_lessons._ENV_ASSIGNMENT.
+_ENV_ASSIGNMENT = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r"(?=[A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PRIVATE_KEY))"
+    r"([A-Za-z0-9_.-]*\s*[=:]\s*)"
+    r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;&}\])\"']+)",
+    re.IGNORECASE,
+)
+
+
+def _redact_canonical(value: Any) -> str:
+    """redact_text + KEY=value → *** (секрет мог не быть в env)."""
+    out = redact_text(value)
+    return _ENV_ASSIGNMENT.sub(lambda m: m.group(1) + "***", out)
+
+
+def _redact_obj_canonical(value: Any) -> Any:
+    """Рекурсивно отредактировать строки в JSON-совместимой структуре."""
+    if isinstance(value, str):
+        return _redact_canonical(value)
+    if isinstance(value, list):
+        return [_redact_obj_canonical(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_obj_canonical(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _redact_obj_canonical(item) for key, item in value.items()}
+    return value
 
 SCHEMA_MANIFEST = "fah-shell-jobbench-bench-manifest/v1"
 SCHEMA_FIXTURES = "fah-shell-jobbench-bench-fixtures/v1"
@@ -429,7 +462,7 @@ def normalize_result(raw: Mapping[str, Any], task: BenchTask, leg: str) -> TaskR
     elif isinstance(patch_raw, str):
         # Патч хранится уже отредактированным: sha256/размер в отчёте обязаны
         # соответствовать именно тому тексту, который записан.
-        patch = redact_text(_safe_text(patch_raw))
+        patch = _redact_canonical(_safe_text(patch_raw))
     else:
         raise BenchError(f"{where}.patch: ожидается строка unified diff, получено {patch_raw!r}")
 
@@ -584,7 +617,7 @@ def build_report(
         "by_leg": by_leg,
         "comparison": comparison,
     }
-    return redact_obj(report)
+    return _redact_obj_canonical(report)
 
 
 class RunnerCallable(Protocol):
@@ -730,7 +763,7 @@ def write_report(report: Mapping[str, Any], out_dir: str | Path) -> dict[str, Pa
     out.mkdir(parents=True, exist_ok=True)
     json_path = out / REPORT_JSON
     markdown_path = out / REPORT_MARKDOWN
-    payload = redact_obj(dict(report))
+    payload = _redact_obj_canonical(dict(report))
     json_path.write_text(
         json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -827,7 +860,7 @@ def main(argv: list[str] | None = None) -> int:
                 "task_count": len(manifest.tasks),
                 "task_ids": manifest.task_ids,
             }
-            print(json.dumps(summary, indent=2, sort_keys=True, ensure_ascii=False))
+            print(json.dumps(_redact_obj_canonical(summary), indent=2, sort_keys=True, ensure_ascii=False))
             return 0
         report = run_benchmark(manifest, FixtureRunner.from_path(args.fixtures))
         paths = write_report(report, args.out_dir)
@@ -841,7 +874,7 @@ def main(argv: list[str] | None = None) -> int:
         # Lone surrogate в тексте ошибки (путь/сырое JSON-значение) не
         # кодируется в UTF-8 и роняет print на strict-stderr → санитизируем
         # перед печатью вместе с редактированием секретов.
-        message = _safe_text(redact_text(str(exc)))
+        message = _redact_canonical(_safe_text(str(exc)))
         print(f"error: {message}", file=sys.stderr)
         return 2
 
