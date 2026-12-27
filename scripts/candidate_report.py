@@ -93,7 +93,37 @@ class ReportError(Exception):
     """Fail-closed input error; the CLI turns it into exit code 2."""
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
 # --------------------------------------------------------------------------- helpers
+def _safe_text(value: str) -> str:
+    """Заменить lone surrogate на U+FFFD: строка остаётся валидным UTF-8.
+
+    JSON допускает escape вида ``"\\ud800"``, но такая строка не кодируется в
+    UTF-8 и позже роняет запись отчёта/печать. Замена (как ``errors=replace``
+    при чтении внешних данных) сохраняет длину смыслового текста и не даёт
+    трейсбека; валидный unicode не меняется. (Эталон: harness_bench._safe_text.)
+    """
+    return _SURROGATE_RE.sub("\ufffd", value)
+
+
+def _safe_obj(value: Any) -> Any:
+    """Рекурсивно применить ``_safe_text`` ко всем строкам отчёта."""
+    if isinstance(value, str):
+        return _safe_text(value)
+    if isinstance(value, list):
+        return [_safe_obj(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_safe_obj(item) for item in value)
+    if isinstance(value, dict):
+        return {
+            (_safe_text(key) if isinstance(key, str) else key): _safe_obj(item)
+            for key, item in value.items()
+        }
+    return value
+
+
 def _is_safe_regular_file(path: Path, root: Path) -> bool:
     """True только для обычного файла внутри root без symlink-компонентов.
 
@@ -131,7 +161,9 @@ def _read_json(path: Path, root: Path) -> Any:
         raise ReportError(f"missing: {path}") from exc
     except json.JSONDecodeError as exc:
         raise ReportError(f"invalid JSON in {path}: {exc}") from exc
-    except (OSError, UnicodeDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
+        # ValueError ловит UnicodeDecodeError и лимит int (5000+ цифр),
+        # RecursionError — глубоко вложенный JSON: fail-closed без traceback.
         raise ReportError(f"unreadable {path}: {exc}") from exc
 
 
@@ -407,7 +439,7 @@ def build_report(run_dir: Path) -> dict:
         "ranking": ranking,
         "final_patch": final_patch,
     }
-    return redact_obj(report)
+    return redact_obj(_safe_obj(report))
 
 
 # --------------------------------------------------------------------------- output
@@ -539,12 +571,15 @@ def main(argv: list[str] | None = None) -> int:
         report = build_report(args.run_dir)
         json_path, markdown_path = write_outputs(report, args.out)
     except ReportError as exc:
-        print(f"candidate_report: {redact_text(exc)}", file=sys.stderr)
+        print(
+            f"candidate_report: {_safe_text(redact_text(exc))}",
+            file=sys.stderr,
+        )
         return 2
 
     print(
         f"decision={report['decision']} source={report['decision_source']} "
-        f"-> {json_path}, {markdown_path}"
+        f"-> {_safe_text(str(json_path))}, {_safe_text(str(markdown_path))}"
     )
     return 0
 

@@ -896,5 +896,56 @@ class CandidateReportTest(unittest.TestCase):
         self.assertNotIn("Traceback", stderr)
 
 
+    # --- error-path / surrogate hardening (P3 №6) ------------------------
+    def test_huge_int_in_meta_fails_closed_without_traceback(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        huge = "9" * 5000
+        (self.run_dir / "A" / "meta.json").write_text(
+            '{"model": "m", "strategy": "s", "verify": {"verdict": "pass"}, "n": '
+            + huge
+            + "}",
+            encoding="utf-8",
+        )
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("candidate_report:", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_lone_surrogate_in_meta_is_sanitized_not_crashing(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _write(
+            self.run_dir / "A" / "meta.json",
+            '{"model": "m\\ud800x", "strategy": "s\\udfff", "verify": {"verdict": "pass", "attempts": 0}}',
+        )
+        rc, stdout, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        self.assertIn("decision=", stdout)
+        report = self.load_json()
+        row = next(r for r in report["candidates"] if r["name"] == "A")
+        self.assertEqual(row["model"], "m\ufffdx")
+        self.assertEqual(row["strategy"], "s\ufffd")
+        markdown = self.load_markdown()
+        self.assertNotIn("\ud800", markdown)
+        self.assertIn("\ufffd", markdown)
+
+    def test_surrogateescape_out_path_does_not_crash_print(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        bad = self.base / ("out\udcff")
+        with mock.patch.object(
+            cr, "write_outputs", return_value=(bad / "j.json", bad / "m.md")
+        ):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc = cr.main(["--run-dir", str(self.run_dir), "--out", str(self.out)])
+        self.assertEqual(rc, 0, stderr.getvalue())
+        captured = stdout.getvalue()
+        self.assertIn("decision=", captured)
+        self.assertIn("\ufffd", captured)
+
+
 if __name__ == "__main__":
     unittest.main()
