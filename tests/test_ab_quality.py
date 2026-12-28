@@ -68,6 +68,20 @@ class ComputeValidPrTest(unittest.TestCase):
             pr_exists=None, patch_size=3, patch_files=["src/a.py"],
             status="success", review_passed=True))
 
+    def test_valid_pr_false_on_empty_files_contradicting_patch_size(self) -> None:
+        # Пустой список файлов при положительном patch_size — противоречие:
+        # известный [] решает сам (fail-closed), а не проваливается в
+        # patch_size > 0 (fail-open).
+        result = ab_quality.compute_valid_pr(
+            pr_exists=True, patch_size=5, patch_files=[],
+            status="success", review_passed=True)
+        self.assertIsNot(result, True)
+        self.assertIs(result, False)
+        # Без списка файлов (None) решает patch_size, как раньше.
+        self.assertIs(ab_quality.compute_valid_pr(
+            pr_exists=True, patch_size=5, patch_files=None,
+            status="success", review_passed=True), True)
+
 
 class PatchStatsTest(unittest.TestCase):
     def test_patch_size_counts_insertions_deletions_and_files(self) -> None:
@@ -88,6 +102,17 @@ class PatchStatsTest(unittest.TestCase):
             "--- removed content\n"
         )
         self.assertEqual(ab_quality.parse_patch_text(patch), (3, ["f.py"]))
+
+    def test_diff_text_size_matches_parse_patch_text_on_hunk_headers(self) -> None:
+        """Один tokenizer: строки `---`/`+++` внутри hunk'а считаются как
+        удаление/добавление в обоих путях, а не 0 против 2."""
+        patch = "@@ -1,2 +1,2 @@\n--- comment\n+++ added\n context\n"
+        parse_size, _ = ab_quality.parse_patch_text(patch)
+        self.assertEqual(parse_size, 2)
+        self.assertEqual(ab_quality._diff_text_size(patch), parse_size)
+        self.assertEqual(
+            ab_quality.patch_size_from_sources([{"patch": patch}]), parse_size
+        )
 
     def test_patch_path_with_spaces(self) -> None:
         """Пробелы в имени файла не режут путь из diff --git."""
@@ -225,6 +250,18 @@ class ScalarHelpersTest(unittest.TestCase):
         # Точное имя файла остаётся точным совпадением.
         self.assertEqual(ab_quality.regression_from(files, ["src/a.py"]),
                          ["README.md", "src/nested/b.py", "tests/test_x.py"])
+
+    def test_regression_files_scope_normalizes_paths(self) -> None:
+        # Выход из scope через `..` — регрессия, а не ложный PASS.
+        self.assertEqual(ab_quality.regression_from(
+            ["src/../secret.py"], ["src/"]), ["src/../secret.py"])
+        # `./src/a.py` лексически в scope `src/`, а не ложная регрессия.
+        self.assertEqual(ab_quality.regression_from(
+            ["./src/a.py"], ["src/"]), [])
+        # Абсолютный путь и выход за корень не считаются in-scope.
+        self.assertEqual(ab_quality.regression_from(
+            ["/src/a.py", "../src/a.py"], ["src/"]),
+            ["../src/a.py", "/src/a.py"])
 
     def test_seed_or_none_and_sources(self) -> None:
         self.assertEqual(ab_quality.seed_or_none(0), 0)  # 0 валиден
