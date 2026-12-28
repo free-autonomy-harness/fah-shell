@@ -381,7 +381,10 @@ def _positive_int(value: Any, field: str) -> int:
         raise KeySelectionError(f"{field} must be a positive integer, got {value!r}")
     if isinstance(value, int):
         number = value
-    elif isinstance(value, str) and value.strip().isdigit():
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+        # Только ASCII-цифры: str.isdigit()/int() принимают Unicode-цифры
+        # (например «²» или арабо-индийские), что даёт ValueError вместо
+        # контрактного KeySelectionError.
         number = int(value.strip())
     else:
         raise KeySelectionError(f"{field} must be a positive integer, got {value!r}")
@@ -476,12 +479,16 @@ def select_key_name(
 def _discriminator(value: int | str) -> int:
     if isinstance(value, bool):
         raise KeySelectionError(f"discriminator must be an integer, got {value!r}")
-    try:
-        number = int(str(value).strip())
-    except (TypeError, ValueError):
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value.strip()):
+        # ASCII-only: int() принимает Unicode-цифры (например «٢»), а «²»
+        # даёт ValueError; контракт — всегда KeySelectionError.
+        number = int(value.strip())
+    else:
         raise KeySelectionError(
             f"discriminator must be an integer, got {value!r}"
-        ) from None
+        )
     if number < 0:
         raise KeySelectionError(f"discriminator must be >= 0, got {number}")
     return number

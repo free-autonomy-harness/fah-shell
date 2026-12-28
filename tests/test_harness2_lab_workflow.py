@@ -834,6 +834,68 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
             (self.lab / "runs" / "nocreds" / "jb" / "sanitized" / "harness2-report.json").exists()
         )
 
+    def test_non_nvidia_judge_host_does_not_fallback_to_solver_key(self):
+        # P4: judge на api.openai.com не имеет права пройти gate на
+        # solver NVIDIA-ключе: нужен явный HARNESS2_JUDGE_API_KEY.
+        proc = self._run(
+            "openai-judge-no-key",
+            extra_env={
+                "HARNESS2_JUDGE_BASE_URL": "https://api.openai.com/v1",
+                "HARNESS2_JUDGE_MODEL": "openai/gpt-4o-mini",
+            },
+        )
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertIn(
+            "A non-Gemini JobBench judge requires "
+            "HARNESS2_JUDGE_BASE_URL and HARNESS2_JUDGE_API_KEY (mode=run)",
+            proc.stderr,
+        )
+        self.assertNotIn(FAKE_SECRET, proc.stdout + proc.stderr)
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.check_marker.exists())
+        self.assertFalse(
+            (self.lab / "runs" / "openai-judge-no-key" / "jb").exists()
+        )
+
+    def test_non_nvidia_judge_host_accepts_explicit_judge_key(self):
+        proc = self._run(
+            "openai-judge-explicit-key",
+            extra_env={
+                "HARNESS2_JUDGE_BASE_URL": "https://api.openai.com/v1",
+                "HARNESS2_JUDGE_MODEL": "openai/gpt-4o-mini",
+                "HARNESS2_JUDGE_API_KEY": "judge-key-explicit",
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        manifest = json.loads(
+            (self.lab / "runs" / "openai-judge-explicit-key" / "lab-manifest.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(manifest["judge_base_url_host"], "api.openai.com")
+
+    def test_nvidia_judge_host_falls_back_to_solver_key(self):
+        # NVIDIA integrate (lab-default) — прежний контракт: fallback на
+        # solver-ключ без явного HARNESS2_JUDGE_API_KEY работает.
+        for base in (
+            "https://integrate.api.nvidia.com/v1",
+            "https://user:pass@integrate.api.nvidia.com/v1?token=x",
+        ):
+            with self.subTest(base=base):
+                run_id = "nvidia-judge-fallback"
+                if base.startswith("https://user"):
+                    run_id = "nvidia-judge-fallback-userinfo"
+                proc = self._run(
+                    run_id,
+                    extra_env={
+                        "HARNESS2_JUDGE_BASE_URL": base,
+                        "HARNESS2_JUDGE_MODEL": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                    },
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("harness2-judge ", self.calls.read_text(encoding="utf-8"))
+                self.assertNotIn(FAKE_SECRET, proc.stdout + proc.stderr)
+
     def test_install_check_helper_propagates_preflight_errors(self):
         (self.upstream / "harness2" / "preflight.py").write_text(
             "def check(adapter, *, judge=False):\n"
