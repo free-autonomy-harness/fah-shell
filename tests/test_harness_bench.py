@@ -859,6 +859,111 @@ class FixturesAndCliTest(unittest.TestCase):
             self.assertIn("error:", stderr.getvalue())
 
 
+class CheckRedactTest(unittest.TestCase):
+    """P3 №7 аудита: `check` и отчёт/патч не печатают секреты сырьём.
+
+    Секреты генерируются в рантайме (никаких литералов); нормальные данные
+    рендерятся/печатаются байт-в-байт как раньше.
+    """
+
+    def _manifest_with_name(self, name: str, task_id: str | None = None) -> dict:
+        return {
+            "schema": SCHEMA_MANIFEST,
+            "name": name,
+            "tasks": [
+                {
+                    "id": task_id or name,
+                    "issue_body": "issue body",
+                    "base_sha": BASE,
+                    "model_pin": MODEL,
+                    "seed": 42,
+                }
+            ],
+        }
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_check_redacts_ghp_token_in_manifest_name_and_task_id(self) -> None:
+        token = "ghp_" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7R8"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            path.write_text(
+                json.dumps(self._manifest_with_name(f"leak-{token}", f"{token}/t1")),
+                encoding="utf-8",
+            )
+            code, stdout, _ = self._run_cli(["check", "--manifest", str(path)])
+        self.assertEqual(code, 0)
+        self.assertNotIn(token, stdout)
+        self.assertIn("***", stdout)
+        summary = json.loads(stdout)
+        self.assertEqual(summary["name"], "leak-***")
+        self.assertEqual(summary["task_ids"], ["***/t1"])
+
+    def test_check_normal_manifest_output_is_byte_identical(self) -> None:
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = main(["check", "--manifest", str(DEFAULT_MANIFEST)])
+        self.assertEqual(code, 0)
+        manifest = load_manifest(DEFAULT_MANIFEST)
+        expected = json.dumps(
+            {
+                "name": manifest.name,
+                "sha256": manifest.sha256(),
+                "task_count": len(manifest.tasks),
+                "task_ids": manifest.task_ids,
+            },
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        self.assertEqual(stdout.getvalue(), expected + "\n")
+
+    def test_report_and_patch_redact_key_value_secret_not_in_env(self) -> None:
+        manifest = make_manifest()
+        secret_value = "hunter2-" + "a1b2c3d4e5f6a7b8"
+        patch = f"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+NVIDIA_API_KEY={secret_value}\n"
+        raw = raw_results(manifest, {}, **{
+            "demo/t1:baseline": {"patch": patch},
+            "demo/t1:retrieved": {"patch": patch},
+        })
+        report = build_report(manifest, raw)
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_report(report, Path(tmp) / "out")
+            json_text = paths["json"].read_text(encoding="utf-8")
+            markdown_text = paths["markdown"].read_text(encoding="utf-8")
+        for text in (json_text, markdown_text, json.dumps(report), render_markdown(report)):
+            self.assertNotIn(secret_value, text)
+            self.assertIn("NVIDIA_API_KEY=***", text)
+        self.assertEqual(report["rows"][0]["patch"], f"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+NVIDIA_API_KEY=***\n")
+
+    def test_write_report_redacts_passed_report_mapping(self) -> None:
+        manifest = make_manifest()
+        report = build_report(manifest, raw_results(manifest, {}))
+        report["rows"][0]["patch"] = "NVIDIA_API_KEY=hunter2-direct\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_report(report, Path(tmp) / "out")
+            json_text = paths["json"].read_text(encoding="utf-8")
+            markdown_text = paths["markdown"].read_text(encoding="utf-8")
+        self.assertNotIn("hunter2-direct", json_text)
+        self.assertNotIn("hunter2-direct", markdown_text)
+        self.assertIn("NVIDIA_API_KEY=***", json_text)
+
+    def test_error_message_redacts_key_value_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            payload = self._manifest_with_name("ok")
+            payload["tasks"][0]["base_sha"] = "NVIDIA_API_KEY=hunter2-in-error"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            code, _, stderr = self._run_cli(["check", "--manifest", str(path)])
+        self.assertEqual(code, 2)
+        self.assertNotIn("hunter2-in-error", stderr)
+        self.assertIn("NVIDIA_API_KEY=***", stderr)
+
+
 class NetworkGuardTest(unittest.TestCase):
     """Сеть запрещена: полный офлайн-путь не должен даже пытаться её открыть."""
 
