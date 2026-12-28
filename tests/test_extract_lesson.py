@@ -1507,9 +1507,14 @@ class HardeningTest(unittest.TestCase):
             def open(self, req, timeout: int = 0):
                 raise self.err
 
-        with mock.patch.object(extractor, "HTTP_OPENER", _ErrOpener(http_err)):
-            with self.assertRaises(extractor.ExtractError) as ctx:
-                extractor.post_json("https://example.invalid", {}, {}, 1)
+        try:
+            with mock.patch.object(extractor, "HTTP_OPENER", _ErrOpener(http_err)):
+                with self.assertRaises(extractor.ExtractError) as ctx:
+                    extractor.post_json("https://example.invalid", {}, {}, 1)
+        finally:
+            # HTTPError держит файловый объект ответа: без close() GC выдаёт
+            # ResourceWarning в stderr следующего теста (flake полного прогона).
+            http_err.close()
         self.assertNotIn(secret, str(ctx.exception))
         self.assertIn("401", str(ctx.exception))
 

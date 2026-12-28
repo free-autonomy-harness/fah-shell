@@ -644,6 +644,170 @@ class Harness2ReportTest(unittest.TestCase):
         self.assertEqual(rep["graded"], 0)
 
 
+class ShellAudit4HardeningTest(unittest.TestCase):
+    """shell-audit4 P2/P3: redaction leaks, JSONL/JSON hardening, int grades."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.root = self.base / "runs" / "jb"
+        self.root.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def report(self):
+        with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+            return hr.scan(self.root)
+
+    # --- P2 redaction leak --------------------------------------------------
+    def test_query_and_header_tokens_redacted_in_log_and_report(self):
+        ns = _ns(self.root)
+        token = "SUPERSECRETXYZ123"
+        pem_body = "PEMSECRETBODY0001"
+        _write(ns / "judged.json", json.dumps([_judged_row(n_passed=None)]))
+        log = _write(
+            ns / "judge.log",
+            "401 Unauthorized GET https://api.example/v1?api_key=SUPERSECRETXYZ123\n"
+            "x-api-key: HEADERSECRET999\n"
+            "Authorization: Bearer BEARERSECRET123456\n"
+            f"-----BEGIN RSA PRIVATE KEY-----\n{pem_body}\n",
+        )
+        with mock.patch.dict(os.environ, {"PATH": ""}, clear=True):
+            rep = hr.scan(self.root)
+            rendered = hr.render_report(rep)
+            blob = json.dumps(rep) + rendered
+            self.assertTrue(rep["errors"], rep)
+            self.assertNotIn(token, blob)
+            self.assertNotIn("HEADERSECRET999", blob)
+            self.assertNotIn("BEARERSECRET123456", blob)
+            self.assertNotIn(pem_body, blob)
+            self.assertIn("***", blob)
+            # fail-closed gate accepts the redacted file
+            hr.redact_file(log)
+            content = log.read_text(encoding="utf-8")
+            self.assertNotIn(token, content)
+            self.assertNotIn("HEADERSECRET999", content)
+            self.assertNotIn(pem_body, content)
+            self.assertIn("api_key=***", content)
+            self.assertIn("x-api-key: ***", content)
+
+    def test_unclosed_pem_body_is_masked(self):
+        body = "MIIEowIBAAKCAQEASECRETBODY"
+        out = hr.redact_text(f"leak: -----BEGIN RSA PRIVATE KEY-----\n{body}\n", [])
+        self.assertNotIn(body, out)
+        self.assertIn("***", out)
+        self.assertFalse(hr._contains_secret(out, []))
+
+    def test_normal_text_is_byte_identical(self):
+        text = "plain judge output 200 OK\npath=/tmp/x?reason=ok\n"
+        self.assertEqual(hr.redact_text(text, []), text)
+        self.assertFalse(hr._contains_secret(text, []))
+
+    def test_contains_secret_detects_query_and_header(self):
+        for bad in (
+            "https://api.example/v1?api_key=SUPERSECRETXYZ123",
+            "x-api-key: something",
+            "401 Unauthorized GET https://api.example/v1?api_key=SUPERSECRETXYZ123",
+        ):
+            with self.subTest(bad=bad):
+                self.assertTrue(hr._contains_secret(bad, []))
+
+    # --- P2 JSONL non-object row -------------------------------------------
+    def test_jsonl_non_object_line_does_not_crash_scan(self):
+        ns = _ns(self.root)
+        _write(ns / "judged.json", json.dumps([_judged_row(n_passed=3, n_criteria=4)]))
+        _write(
+            self.root / "dataset" / "x.jsonl",
+            '["timestamp"]\n'
+            '{"timestamp": 1000000}\n'
+            '{"timestamp": 1065000}\n',
+        )
+        rep = self.report()
+        self.assertEqual(rep["status"], "success")
+        self.assertEqual(rep["rows"], 1)
+        self.assertEqual(rep["graded"], 1)
+        self.assertEqual(rep["wall_s"], 65.0)
+
+    def test_trajectory_read_is_limited(self):
+        ns = _ns(self.root)
+        _write(ns / "judged.json", json.dumps([_judged_row(n_passed=3, n_criteria=4)]))
+        traj = self.root / "dataset" / "big.jsonl"
+        traj.parent.mkdir(parents=True, exist_ok=True)
+        with traj.open("w", encoding="utf-8") as fh:
+            fh.write('{"timestamp": 1000000}\n')
+            fh.write("x" * 2000 + "\n")
+            fh.write('{"timestamp": 1065000}\n')
+        with mock.patch.object(hr, "MAX_LOG_SCAN_BYTES", 64):
+            with mock.patch.object(hr, "scan", wraps=hr.scan):
+                rep = self.report()
+        # Хвост за лимитом не читается: второй timestamp не виден.
+        self.assertIsNotNone(rep["wall_s"])
+        self.assertNotEqual(rep["wall_s"], 65.0)
+
+    # --- P2 _is_graded integer ---------------------------------------------
+    def test_is_graded_requires_integers(self):
+        for row in (
+            _judged_row(n_passed=1.5, n_criteria=2),
+            _judged_row(n_passed=2, n_criteria=4.0),
+            _judged_row(n_passed=1e308, n_criteria=1e308),
+            _judged_row(n_passed=2.0, n_criteria=4.0),
+            _judged_row(n_passed=10**400, n_criteria=10**400),
+        ):
+            with self.subTest(row=row):
+                self.assertFalse(hr._is_graded(row))
+        for row in (
+            _judged_row(n_passed=0, n_criteria=1),
+            _judged_row(n_passed=3, n_criteria=4),
+            _judged_row(n_passed=4, n_criteria=4),
+        ):
+            with self.subTest(ok=row):
+                self.assertTrue(hr._is_graded(row))
+
+    def test_float_score_row_is_invalid_in_scan(self):
+        ns = _ns(self.root)
+        _write(
+            ns / "judged.json",
+            json.dumps([_judged_row(n_passed=1.5, n_criteria=2)]),
+        )
+        rep = self.report()
+        self.assertEqual(rep["graded"], 0)
+        self.assertIsNone(rep["score"])
+        self.assertEqual(rep["status"], "error")
+        self.assertTrue(any("invalid judged rows" in e for e in rep["errors"]), rep["errors"])
+
+    # --- P3 symlink + JSON size limit --------------------------------------
+    def test_symlinked_judged_json_outside_root_is_ignored(self):
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "judged.json").write_text(
+            json.dumps([_judged_row(n_passed=4, n_criteria=4)]), encoding="utf-8"
+        )
+        sub = self.root / "sub"
+        sub.mkdir()
+        (sub / "judged.json").symlink_to(outside / "judged.json")
+        (sub / "judge.log").write_text("429 too many requests\n", encoding="utf-8")
+        log_link = self.root / "linked.log"
+        log_link.symlink_to(outside / "judged.json")
+        rep = self.report()
+        self.assertEqual(rep["rows"], 0)
+        self.assertEqual(rep["graded"], 0)
+        self.assertIsNone(rep["score"])
+        self.assertNotEqual(rep["status"], "success")
+        self.assertEqual(rep["artifacts"]["judged"], 0)
+        # sub/judge.log — обычный файл, linked.log (symlink вне root) отброшен.
+        self.assertEqual(rep["artifacts"]["logs"], 1)
+
+    def test_oversized_json_artifact_is_skipped_with_error(self):
+        ns = _ns(self.root)
+        _write(ns / "judged.json", json.dumps([_judged_row(n_passed=3, n_criteria=4)]))
+        with mock.patch.object(hr, "MAX_JSON_SCAN_BYTES", 64):
+            rep = self.report()
+        self.assertEqual(rep["rows"], 0)
+        self.assertTrue(any("exceeds" in e for e in rep["errors"]), rep["errors"])
+        self.assertIsNone(rep["score"])
+
+
 class DurableRootDefaultTest(unittest.TestCase):
     """Durable lab: дефолтный корень отчёта — лаборатория, а не /tmp."""
 
