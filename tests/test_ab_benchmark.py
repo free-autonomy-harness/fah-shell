@@ -1090,6 +1090,32 @@ class JobBenchLabRunnerTest(unittest.TestCase):
         )
         self.assertEqual(self._captures()[0]["offline"], "0")
 
+    def test_second_tempfile_oserror_closes_first(self) -> None:
+        from scripts import ab_benchmark
+
+        closed: list[str] = []
+
+        class SpyTemp:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def close(self) -> None:
+                closed.append(self.name)
+
+        created = iter([SpyTemp("out")])
+
+        def fake_tempfile() -> SpyTemp:
+            try:
+                return next(created)
+            except StopIteration:
+                raise OSError("disk full") from None
+
+        runner = self._runner()
+        with patch.object(ab_benchmark.tempfile, "TemporaryFile", side_effect=fake_tempfile):
+            with self.assertRaisesRegex(BenchmarkError, "временный файл"):
+                runner.run_task(self.subset.tasks[0], "baseline", self.subset)
+        self.assertEqual(closed, ["out"])
+
 
 class LabMemoryModeScriptTest(unittest.TestCase):
     """Настоящий harness2_lab.sh в режиме path: сеть/clone/mkdir не нужны."""
@@ -1372,6 +1398,135 @@ class HostileInputTest(unittest.TestCase):
 
         self.assertIsNone(_extract_lab_report_json("[" * 200_000))
         self.assertIsNone(_extract_lab_report_json('{"a":' * 200_000))
+
+    def test_json_file_over_cap_fails_closed_subset_and_fixtures(self) -> None:
+        from scripts import ab_benchmark
+
+        data = subset_data()
+        path = self._file("subset.json", json.dumps(data))
+        with patch.object(ab_benchmark, "MAX_JSON_FILE_BYTES", 8):
+            with self.assertRaisesRegex(BenchmarkError, "больше лимита"):
+                load_subset(path)
+            with self.assertRaisesRegex(BenchmarkError, "больше лимита"):
+                load_fixture_results(
+                    self._file("fixtures.json", '{"results": [], "pad": "1234567890"}')
+                )
+        # Нормальный путь (в пределах капа) байт-в-байт даёт тот же результат.
+        self.assertEqual(load_subset(path).subset_sha256(), parse_subset(data).subset_sha256())
+
+    def test_read_file_capped_requests_at_most_limit_plus_one(self) -> None:
+        from scripts import ab_benchmark
+
+        class SpyHandle:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self.read_sizes: list[int] = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> bool:
+                return False
+
+            def read(self, size: int = -1) -> bytes:
+                self.read_sizes.append(size)
+                if size < 0:
+                    return self._data  # без размера материализовало бы всё
+                return self._data[:size]
+
+        path = self._file("capped.json", b"x" * 20)
+        ok_handle = SpyHandle(b"x" * 7)
+        over_handle = SpyHandle(b"x" * 20)
+        with patch.object(Path, "open", autospec=True, side_effect=[ok_handle, over_handle]) as opened:
+            raw = ab_benchmark._read_file_capped(path, 7, "test")
+            self.assertEqual(raw, b"x" * 7)
+            self.assertEqual(ok_handle.read_sizes, [8])
+            with self.assertRaisesRegex(BenchmarkError, "больше лимита"):
+                ab_benchmark._read_file_capped(path, 7, "test")
+            self.assertEqual(over_handle.read_sizes, [8])
+            self.assertEqual(opened.call_count, 2)
+            for call in opened.call_args_list:
+                self.assertEqual(call.args[0], path)
+                self.assertEqual(call.args[1], "rb")
+
+    def test_read_lab_output_requests_at_most_limit_plus_one(self) -> None:
+        from scripts import ab_benchmark
+
+        class SpyFile:
+            def __init__(self, data: bytes) -> None:
+                self._io = io.BytesIO(data)
+                self.read_sizes: list[int] = []
+                self.seeks: list[int] = []
+
+            def seek(self, offset: int) -> None:
+                self.seeks.append(offset)
+                self._io.seek(offset)
+
+            def read(self, size: int = -1) -> bytes:
+                self.read_sizes.append(size)
+                if size < 0:
+                    return self._io.read()  # без размера материализовало бы всё
+                return self._io.read(size)
+
+        ok_spy = SpyFile(b"x" * 7)
+        over_spy = SpyFile(b"x" * 20)
+        with patch.object(ab_benchmark, "MAX_LAB_OUTPUT_BYTES", 7):
+            out = ab_benchmark._read_lab_output(ok_spy, "stdout", "run-1")
+            self.assertEqual(out, "x" * 7)
+            self.assertEqual(ok_spy.seeks, [0])
+            self.assertEqual(ok_spy.read_sizes, [8])
+            with self.assertRaisesRegex(BenchmarkError, "stdout превышает лимит"):
+                ab_benchmark._read_lab_output(over_spy, "stdout", "run-1")
+            self.assertEqual(over_spy.seeks, [0])
+            self.assertEqual(over_spy.read_sizes, [8])
+
+    def test_lab_report_file_over_cap_fails_closed(self) -> None:
+        from scripts import ab_benchmark
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        tasks_file = d / "tasks.txt"
+        tasks_file.write_text(f"{T1}\n", encoding="utf-8")
+        stub = write_stub_lab(d / "harness2_lab.sh")
+        runner = JobBenchLabRunner(
+            stub,
+            lab_dir=d / "lab",
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "AB_STUB_CAPTURE": str(d / "capture.log"),
+                "AB_STUB_TASKS_FILE": str(tasks_file),
+                "AB_STUB_SCENARIO": "success",
+            },
+        )
+        subset = parse_subset(subset_data(tasks=[{"task_id": T1, "domain": DOMAIN}]))
+        with patch.object(ab_benchmark, "MAX_JSON_FILE_BYTES", 16):
+            with self.assertRaisesRegex(BenchmarkError, "больше лимита"):
+                runner.run_task(subset.tasks[0], "baseline", subset)
+
+    def test_lab_stdout_over_cap_fails_closed(self) -> None:
+        from scripts import ab_benchmark
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        tasks_file = d / "tasks.txt"
+        tasks_file.write_text(f"{T1}\n", encoding="utf-8")
+        stub = write_stub_lab(d / "harness2_lab.sh")
+        runner = JobBenchLabRunner(
+            stub,
+            lab_dir=d / "lab",
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "AB_STUB_CAPTURE": str(d / "capture.log"),
+                "AB_STUB_TASKS_FILE": str(tasks_file),
+                "AB_STUB_SCENARIO": "stdout_only",
+            },
+        )
+        subset = parse_subset(subset_data(tasks=[{"task_id": T1, "domain": DOMAIN}]))
+        with patch.object(ab_benchmark, "MAX_LAB_OUTPUT_BYTES", 16):
+            with self.assertRaisesRegex(BenchmarkError, "stdout превышает лимит"):
+                runner.run_task(subset.tasks[0], "baseline", subset)
 
     def test_lone_surrogate_replaced_not_crashing(self) -> None:
         subset = parse_subset(subset_data(tasks=[{"task_id": T1 + "\ud800", "domain": DOMAIN}]))

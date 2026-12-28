@@ -49,6 +49,13 @@ MAX_ARTIFACT_ZIP_BYTES = 256 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 512 * 1024 * 1024
 MAX_EXTRACTED_FILES = 2000
 MAX_EXTRACTED_FILE_BYTES = 128 * 1024 * 1024
+# Ответы GitHub API (JSON workflow run/artifacts/variables) — единицы КБ;
+# 4 МиБ с запасом. Не-raw ответ читается потоково через _read_limited, а не
+# целиком в память: враждебно огромный ответ — fail-closed HarnessError.
+MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024
+# Тело HTTP-ошибки уходит в GitHubError (там всё равно [:800]): читаем не
+# больше 64 КиБ, чтобы гигантское тело ошибки не материализовалось целиком.
+MAX_ERROR_BODY_BYTES = 64 * 1024
 _DOWNLOAD_TIMEOUT = 120
 _API_TIMEOUT = 60
 
@@ -302,10 +309,10 @@ class GitHub:
                 payload = (
                     _read_limited(response, MAX_ARTIFACT_ZIP_BYTES * 2)
                     if raw
-                    else response.read()
+                    else _read_limited(response, MAX_API_RESPONSE_BYTES)
                 )
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")
+            detail = exc.read(MAX_ERROR_BODY_BYTES).decode("utf-8", "replace")
             raise GitHubError(exc.code, detail, url) from exc
         except urllib.error.URLError as exc:
             raise HarnessError(f"network error for {url}: {exc.reason}") from exc

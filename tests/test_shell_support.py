@@ -128,6 +128,71 @@ class ReadLimitedTest(unittest.TestCase):
         with self.assertRaises(HarnessError):
             shell_support._read_limited(Response(), 10)
 
+    def test_json_github_request_uses_limited_read(self) -> None:
+        class Response:
+            headers = {}
+
+            def __init__(self, data: bytes) -> None:
+                self._io = io.BytesIO(data)
+
+            def read(self, size: int = -1) -> bytes:
+                return self._io.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> bool:
+                return False
+
+        gh = GitHub(token="t")
+        with mock.patch.object(shell_support, "_HTTP_OPENER") as opener, \
+                mock.patch.object(shell_support, "MAX_API_RESPONSE_BYTES", 4):
+            opener.open.return_value = Response(b'{"x": 1}')  # 8 > limit 4
+            with self.assertRaises(HarnessError):
+                gh._request("GET", "/repos/o/r/actions/runs/1")
+
+    def test_json_github_request_normal_payload_byte_exact(self) -> None:
+        class Response:
+            headers = {}
+
+            def __init__(self, data: bytes) -> None:
+                self._io = io.BytesIO(data)
+
+            def read(self, size: int = -1) -> bytes:
+                return self._io.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> bool:
+                return False
+
+        payload = {"id": 1, "name": "agent / sandbox issue-1", "conclusion": "success"}
+        gh = GitHub(token="t")
+        with mock.patch.object(shell_support, "_HTTP_OPENER") as opener:
+            opener.open.return_value = Response(json.dumps(payload).encode("utf-8"))
+            self.assertEqual(gh._request("GET", "/repos/o/r/actions/runs/1"), payload)
+
+    def test_http_error_body_read_capped(self) -> None:
+        import urllib.error
+
+        class ErrorResponse(io.BytesIO):
+            def read(self, size: int = -1) -> bytes:
+                self.last_size = size
+                return super().read(size)
+
+        body = b"x" * 100
+        exc = urllib.error.HTTPError(
+            "https://api.github.com/x", 500, "err", {}, ErrorResponse(body)
+        )
+        gh = GitHub(token="t")
+        with mock.patch.object(shell_support, "_HTTP_OPENER") as opener, \
+                mock.patch.object(shell_support, "MAX_ERROR_BODY_BYTES", 16):
+            opener.open.side_effect = exc
+            with self.assertRaises(shell_support.GitHubError) as caught:
+                gh._request("GET", "/repos/o/r/actions/runs/1")
+        self.assertEqual(caught.exception.body, "x" * 16)
+
     def test_raw_github_request_uses_limited_read(self) -> None:
         class Response:
             headers = {}
