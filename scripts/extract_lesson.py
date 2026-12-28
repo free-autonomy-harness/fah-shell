@@ -141,6 +141,22 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
 
 
+def _parse_json_float(text: str) -> float:
+    """Разобрать JSON-число с плавающей точкой, только конечное.
+
+    Валидный по RFC 8259 литерал ``1e400`` Python ``json.loads`` разбирает как
+    ``inf`` (``-1e400`` как ``-inf``), минуя ``parse_constant``: тот вызывается
+    только для токенов NaN/Infinity/-Infinity. Non-finite float затем уезжает
+    в json.dumps как литерал ``Infinity`` (или в quarantine/снапшот). Поэтому
+    любое переполнение float — fail-closed ValueError (вызывающий код
+    превращает его в ExtractError).
+    """
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text!r} is not allowed")
+    return value
+
+
 def _finite_json(value: Any) -> Any:
     """Заменить non-finite float на None: facts.json обязан быть строгим JSON.
 
@@ -234,7 +250,7 @@ def _read_regular_bounded(path: Path, limit: int) -> bytes:
 def _read_json(path: Path) -> Any:
     try:
         raw = _read_regular_bounded(path, MAX_JSON_FILE_BYTES)
-        value = json.loads(raw.decode("utf-8"))
+        value = json.loads(raw.decode("utf-8"), parse_float=_parse_json_float)
     except (ExtractError, OSError, ValueError, RecursionError) as exc:
         # ValueError покрывает JSONDecodeError и UnicodeDecodeError;
         # RecursionError — патологически вложенный JSON артефакта; OSError —
@@ -533,7 +549,11 @@ def post_json(
         reason = redact_text(str(exc.reason))
         raise ExtractError(f"NVIDIA API unavailable: {reason}") from exc
     try:
-        data = json.loads(raw, parse_constant=_reject_json_constant)
+        data = json.loads(
+            raw,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_json_float,
+        )
     except (ValueError, RecursionError) as exc:
         # ValueError покрывает JSONDecodeError и UnicodeDecodeError;
         # RecursionError — патологически вложенный ответ API.
@@ -603,7 +623,11 @@ def parse_lessons(raw: str) -> list[dict[str, Any]]:
     if not text:
         raise ExtractError("model response is empty")
     try:
-        data = json.loads(text, parse_constant=_reject_json_constant)
+        data = json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_json_float,
+        )
     except (ValueError, RecursionError) as exc:
         # ValueError покрывает и JSONDecodeError, и лимит длины int из
         # json (гигантское число в ответе модели); RecursionError — глубокая
@@ -982,6 +1006,7 @@ def _load_existing_draft(path: Path) -> list[dict[str, Any]]:
         raw = json.loads(
             path.read_text(encoding="utf-8"),
             parse_constant=_reject_json_constant,
+            parse_float=_parse_json_float,
         )
     except (OSError, ValueError, RecursionError) as exc:
         raise ExtractError(
