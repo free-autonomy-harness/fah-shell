@@ -253,9 +253,13 @@ def main(argv: list[str] | None = None) -> int:
                            allow_nan=False) + "\n",
                 encoding="utf-8",
             )
-        except OSError as exc:
-            print(f"error: cannot write report {redact_text(args.report)}: "
-                  f"{redact_text(exc)}", file=sys.stderr)
+        except (OSError, ValueError) as exc:
+            # OSError — сбой записи; ValueError — json.dumps(allow_nan=False)
+            # на не-конечной метрике (inf/nan не JSON по RFC 8259). Оба случая
+            # — exit 2 без traceback, как и обещает контракт скрипта.
+            print(f"error: cannot write report (strict JSON) "
+                  f"{redact_text(args.report)}: {redact_text(exc)}",
+                  file=sys.stderr)
             return 2
     print(render_markdown(report), end="")
     return 1 if report["over_budget"] else 0

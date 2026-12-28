@@ -348,6 +348,46 @@ class ProbeBudgetTest(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("cannot write report", err)
 
+    def test_report_value_error_in_dumps_is_config_error(self) -> None:
+        # json.dumps(allow_nan=False) на не-конечной метрике бросает ValueError:
+        # main() обязан вернуть 2 (без traceback), а не падать исключением.
+        make_run(self.dir, "run-retrieved", memory={"enabled": True}, cost=0.25)
+        report = {
+            "probe_modes": ["playbook", "retrieved", "full"],
+            "stats": {"runs": 1, "runs_without_meta": 0, "non_probe_runs": 0},
+            "probes": [{"run": "run-retrieved", "mode": "retrieved",
+                        "cost_usd": float("inf")}],
+            "probe_count": 1,
+            "probe_cost_usd": 0.25,
+        }
+        report_path = self.dir.parent / "probe_budget_strict.json"
+        with mock.patch.object(probe_budget, "build_report", return_value=report):
+            rc, out, err = self.run_main("--artifacts", str(self.dir),
+                                         "--budget", "5",
+                                         "--report", str(report_path))
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("cannot write report (strict JSON)", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(report_path.exists())
+
+    def test_report_normal_write_is_strict_json(self) -> None:
+        # Обычный --report пишется как строгий JSON без литералов Infinity/NaN.
+        make_run(self.dir, "run-retrieved", memory={"enabled": True}, cost=0.25)
+        report_path = self.dir.parent / "probe_budget_ok.json"
+        rc, out, err = self.run_main("--artifacts", str(self.dir),
+                                     "--budget", "5",
+                                     "--report", str(report_path))
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("проб: 1", out)
+        raw = report_path.read_text(encoding="utf-8")
+        self.assertNotIn("Infinity", raw)
+        self.assertNotIn("NaN", raw)
+        data = json.loads(raw, parse_constant=lambda token: self.fail(token))
+        self.assertEqual(data["probe_cost_usd"], 0.25)
+        self.assertEqual(data["budget_source"], "--budget")
+
     def test_missing_artifacts_dir_is_config_error(self) -> None:
         # Отсутствующий каталог — ошибка конфигурации (2), а не «в бюджете».
         missing = self.dir.parent / "nope"
