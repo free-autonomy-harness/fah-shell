@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import posixpath
 import re
 from pathlib import Path
 from typing import Any
@@ -183,11 +184,8 @@ def list_from_sources(
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 
 
-def parse_patch_text(text: str) -> tuple[int, list[str]]:
-    """(patch_size, patch_files) из unified diff.
-
-    patch_size — insertions+deletions (строки +/- без +++/--- заголовков);
-    patch_files — пути из `diff --git`/`+++ b/...` в порядке появления.
+def _tokenize_diff(text: str) -> tuple[int, list[str]]:
+    """Единый tokenizer unified diff: (patch_size, patch_files).
 
     Границы hunk'а берутся из его заголовка `@@ -a,b +c,d @@`: внутри hunk'а
     любая строка — строка патча, даже если она начинается с `+++ `/`--- `
@@ -254,6 +252,15 @@ def parse_patch_text(text: str) -> tuple[int, list[str]]:
     return size, files
 
 
+def parse_patch_text(text: str) -> tuple[int, list[str]]:
+    """(patch_size, patch_files) из unified diff.
+
+    patch_size — insertions+deletions (строки +/- без +++/--- заголовков);
+    patch_files — пути из `diff --git`/`+++ b/...` в порядке появления.
+    """
+    return _tokenize_diff(text)
+
+
 def patch_stats_from_dir(run_dir: Path) -> tuple[int | None, list[str] | None]:
     """(patch_size, patch_files) из patch.diff/patch прогона; (None, None),
     если файла патча нет. Пустой файл — известное (0, []), как в load_patch."""
@@ -282,13 +289,7 @@ def _diff_text_size(text: str) -> int | None:
         line.startswith(("diff --git ", "@@", "--- ", "+++ ")) for line in lines
     ):
         return None
-    additions = sum(
-        1 for line in lines if line.startswith("+") and not line.startswith("+++")
-    )
-    deletions = sum(
-        1 for line in lines if line.startswith("-") and not line.startswith("---")
-    )
-    return additions + deletions
+    return _tokenize_diff(text)[0]
 
 
 def _patch_size_value(value: Any) -> int | None:
@@ -483,12 +484,12 @@ def compute_valid_pr(
 ) -> bool | None:
     """valid_pr по определению #208; None — хотя бы один компонент неизвестен
     и ни один не False."""
-    if patch_files:
-        patch_component: bool | None = True
+    # Явный список файлов решает сам: пустой список — это False, даже если
+    # рядом лежит противоречивый patch_size > 0 (fail-closed, не fail-open).
+    if patch_files is not None:
+        patch_component: bool | None = bool(patch_files)
     elif patch_size is not None:
         patch_component = patch_size > 0
-    elif patch_files is not None:
-        patch_component = False
     else:
         patch_component = None
     status_component: bool | None
@@ -509,11 +510,41 @@ def regression_from(patch_files: list[str] | None,
     if patch_files is None or scope_files is None:
         return None
 
+    def normalize_path(path: str) -> str | None:
+        """Лексически нормализованный относительный путь; выход за корень
+        или абсолютный путь — None (запрещены, а не «в scope»)."""
+        normalized = posixpath.normpath(path)
+        if (
+            normalized in ("", ".", "..")
+            or normalized.startswith("/")
+            or normalized.startswith("../")
+        ):
+            return None
+        return normalized
+
+    def normalize_pattern(pattern: str) -> str | None:
+        normalized = posixpath.normpath(pattern)
+        if (
+            normalized in ("", "..")
+            or normalized.startswith("/")
+            or normalized.startswith("../")
+        ):
+            return None
+        return normalized
+
     def allowed(path: str) -> bool:
+        normalized = normalize_path(path)
+        if normalized is None:
+            return False
         for pattern in scope_files:
-            if pattern.endswith("/") and path.startswith(pattern):
-                return True
-            if fnmatch.fnmatchcase(path, pattern):
+            norm_pattern = normalize_pattern(pattern)
+            if norm_pattern is None:
+                continue
+            if pattern.endswith("/"):
+                if normalized.startswith(norm_pattern.rstrip("/") + "/"):
+                    return True
+                continue
+            if fnmatch.fnmatchcase(normalized, norm_pattern):
                 return True
         return False
 
