@@ -79,6 +79,12 @@ import re
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.ab_support import QUERY_SECRET_RE  # noqa: E402
+
 SCHEMA = "harness2-lab-report/v2"
 SCHEMA_V1 = "harness2-lab-report/v1"
 LAB_FIELDS = (
@@ -104,7 +110,8 @@ MAX_ERRORS = 20
 MAX_ERROR_LEN = 300
 MAX_MISSING_CRITERIA = 20
 MAX_CRITERION_LEN = 240
-MAX_LOG_SCAN_BYTES = 4 * 1024 * 1024  # per log file
+MAX_LOG_SCAN_BYTES = 4 * 1024 * 1024  # per log/trajectory file
+MAX_JSON_SCAN_BYTES = 4 * 1024 * 1024  # per JSON artifact file
 
 _SECRET_NAME_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", re.IGNORECASE)
 # Multi-key: любой алиас провайдерского ключа (NVIDIA_API_KEY[_N],
@@ -121,11 +128,22 @@ _SHAPE_RES = [
     re.compile(r"github_pat_[A-Za-z0-9_]{8,}"),
     re.compile(r"xox[baprs]-[A-Za-z0-9\-]{8,}"),
     re.compile(r"AKIA[0-9A-Z]{8,}"),
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    # Закрытый PEM или незакрытый (BEGIN без END) — тело до конца текста.
+    re.compile(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?"
+        r"(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)"
+    ),
     re.compile(r"PRIVATE KEY"),
     re.compile(r"Bearer\s+[A-Za-z0-9._\-]{8,}", re.IGNORECASE),
     re.compile(r"AIza[A-Za-z0-9_\-]{8,}"),
 ]
+# Query-токены переиспользуют канонический regex из ab_support; заголовки
+# x-api-key/api_key и т.п. закрывают тот же класс утечек в логах.
+_QUERY_SECRET_RE = QUERY_SECRET_RE
+_HEADER_SECRET_RE = re.compile(
+    r"(?i)(\b(?:x-api-key|x-auth-token|x-api-token|api[_-]?key)\s*:\s*)"
+    r"([^\s\"'`,;<>]+)"
+)
 
 _REASON_PATTERNS = [
     ("429", re.compile(r"(\b429\b|rate[ _-]?limit|too many requests|throttl)", re.I)),
@@ -164,6 +182,8 @@ def redact_text(text: str, secrets: list[str] | None = None) -> str:
             out = out.replace(secret, "***")
     for rex in _SHAPE_RES:
         out = rex.sub("***", out)
+    out = _QUERY_SECRET_RE.sub(lambda m: m.group(1) + "***", out)
+    out = _HEADER_SECRET_RE.sub(lambda m: m.group(1) + "***", out)
     return out
 
 
@@ -181,7 +201,16 @@ def _contains_secret(text: str, secrets: list[str]) -> bool:
     """Return True when a known secret or a credential-shaped token remains."""
     if any(secret and secret in text for secret in secrets):
         return True
-    return any(rex.search(text) for rex in _SHAPE_RES)
+    if any(rex.search(text) for rex in _SHAPE_RES):
+        return True
+    for match in _QUERY_SECRET_RE.finditer(text):
+        value = match.group(0)[len(match.group(1)):]
+        if value.strip("*"):
+            return True
+    for match in _HEADER_SECRET_RE.finditer(text):
+        if match.group(2).strip("*"):
+            return True
+    return False
 
 
 def redact_file(path: Path) -> int:
@@ -205,16 +234,23 @@ def redact_file(path: Path) -> int:
 # --------------------------------------------------------------------------- helpers
 def _read_json(path: Path):
     try:
-        return json.loads(path.read_text(encoding="utf-8")), None
+        with path.open("rb") as fh:
+            raw = fh.read(MAX_JSON_SCAN_BYTES + 1)
     except FileNotFoundError:
         return None, f"missing: {path}"
+    except OSError as exc:
+        return None, f"unreadable {path}: {exc}"
+    if len(raw) > MAX_JSON_SCAN_BYTES:
+        return None, f"unreadable JSON {path}: file exceeds {MAX_JSON_SCAN_BYTES} bytes"
+    try:
+        return json.loads(raw.decode("utf-8")), None
     except json.JSONDecodeError as exc:
         return None, f"unreadable JSON {path}: {exc}"
     except UnicodeDecodeError as exc:
         # Файл с не-UTF-8 байтами не должен ронять весь отчёт.
         return None, f"unreadable JSON {path}: {exc}"
-    except OSError as exc:
-        return None, f"unreadable {path}: {exc}"
+    except (RecursionError, ValueError) as exc:
+        return None, f"unreadable JSON {path}: {exc}"
 
 
 def _read_log(path: Path) -> str:
@@ -473,11 +509,33 @@ def _criteria_breakdown(
     )
 
 
+def _is_safe_artifact(path: Path, root: Path) -> bool:
+    """Обычный файл внутри root без symlink-компонентов (как candidate_report)."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        rel = path.relative_to(root)
+        current = root
+        for part in rel.parts:
+            current = current / part
+            if current.is_symlink():
+                return False
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
 def _iter_files(root: Path):
     try:
-        yield from (p for p in root.rglob("*") if p.is_file())
+        candidates = list(root.rglob("*"))
     except OSError:
         return
+    for path in candidates:
+        try:
+            if _is_safe_artifact(path, root):
+                yield path
+        except OSError:
+            continue
 
 
 def _matched_lines(text: str, limit: int = 5):
@@ -707,7 +765,7 @@ def scan(root: Path) -> dict:
     if invalid_score_rows:
         entry = (
             f"invalid judged rows: {len(invalid_score_rows)} row(s) with "
-            "n_passed/n_criteria outside 0..n_criteria or non-numeric/bool"
+            "n_passed/n_criteria outside 0..n_criteria or non-integer/bool"
         )
         if entry not in errors:
             errors.append(entry)
@@ -747,22 +805,24 @@ def scan(root: Path) -> dict:
     return _redact_obj(report, collect_secrets())
 
 
-def _is_score_number(value) -> bool:
-    """Число, но не bool: True/False, NaN и Infinity не являются счётом критериев."""
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
+def _is_score_int(value) -> bool:
+    """Счётчик критериев — целое (не bool) и представимое конечным float."""
+    if not isinstance(value, int) or isinstance(value, bool):
         return False
     try:
-        return math.isfinite(value)
+        return math.isfinite(float(value))
     except OverflowError:
         return False
 
 
 def _is_graded(row: dict) -> bool:
-    """Строка даёт дробь только при конечных 0 <= n_passed <= n_criteria."""
-    n_passed, n_criteria = row.get("n_passed"), row.get("n_criteria")
-    if not (_is_score_number(n_passed) and _is_score_number(n_criteria)):
+    """Строка даёт дробь только при целых 0 <= n_passed <= n_criteria."""
+    if not isinstance(row, dict):
         return False
-    return math.isfinite(n_passed) and math.isfinite(n_criteria) and n_criteria > 0 and 0 <= n_passed <= n_criteria
+    n_passed, n_criteria = row.get("n_passed"), row.get("n_criteria")
+    if not (_is_score_int(n_passed) and _is_score_int(n_criteria)):
+        return False
+    return n_criteria > 0 and 0 <= n_passed <= n_criteria
 
 
 def _invalid_score_row(row: dict) -> bool:
@@ -773,8 +833,11 @@ def _invalid_score_row(row: dict) -> bool:
 
 
 def _frac(row: dict) -> float:
-    n_passed = float(row["n_passed"])
-    n_criteria = float(row["n_criteria"])
+    try:
+        n_passed = float(row["n_passed"])
+        n_criteria = float(row["n_criteria"])
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("score components must be numbers") from exc
     if not (math.isfinite(n_passed) and math.isfinite(n_criteria)) or n_criteria <= 0:
         raise ValueError("score components must be finite with positive n_criteria")
     frac = n_passed / n_criteria
@@ -858,25 +921,30 @@ def _wall_seconds(root: Path, artifacts: dict) -> float | None:
     lo = hi = None
     for path in artifacts["trajectories"]:
         try:
-            with path.open("r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line or '"timestamp"' not in line:
-                        continue
-                    try:
-                        ts = json.loads(line).get("timestamp")
-                    except json.JSONDecodeError:
-                        continue
-                    if (
-                        isinstance(ts, (int, float))
-                        and not isinstance(ts, bool)
-                        and math.isfinite(ts)
-                        and ts > 0
-                    ):
-                        lo = ts if lo is None else min(lo, ts)
-                        hi = ts if hi is None else max(hi, ts)
+            with path.open("rb") as fh:
+                raw = fh.read(MAX_LOG_SCAN_BYTES)
+            text = raw.decode("utf-8", errors="replace")
         except OSError:
             continue
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or '"timestamp"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            ts = row.get("timestamp")
+            if (
+                isinstance(ts, (int, float))
+                and not isinstance(ts, bool)
+                and math.isfinite(ts)
+                and ts > 0
+            ):
+                lo = ts if lo is None else min(lo, ts)
+                hi = ts if hi is None else max(hi, ts)
     if lo is not None and hi is not None:
         wall = round((hi - lo) / 1000.0, 1)
         if math.isfinite(wall):

@@ -645,5 +645,159 @@ class MetaReviewReportTest(unittest.TestCase):
                 self.assertNotIn(pattern, source)
 
 
+class ShellAudit4MetaReviewTest(unittest.TestCase):
+    """shell-audit4 P2: atomic pair, top-level validation, deep JSON, surrogate."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.result_path = self.base / "meta-review-result.json"
+        self.out = self.base / "out"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def run_cli(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = mrr.main(["--result", str(self.result_path), "--out", str(self.out)])
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def write_raw(self, text: str) -> None:
+        self.result_path.write_text(text, encoding="utf-8")
+
+    # --- P2 atomic pair rollback -------------------------------------------
+    def test_failed_second_replace_keeps_old_pair_and_removes_tmp(self):
+        self.out.mkdir()
+        old_json = b'{"old": "json"}\n'
+        old_md = b"# old markdown\n"
+        (self.out / mrr.JSON_NAME).write_bytes(old_json)
+        (self.out / mrr.MARKDOWN_NAME).write_bytes(old_md)
+        self.write_raw(json.dumps(_result()))
+        calls = {"n": 0}
+        real_replace = os.replace
+
+        def flaky_replace(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("second replace failed")
+            return real_replace(src, dst)
+
+        with mock.patch.object(mrr.os, "replace", side_effect=flaky_replace):
+            rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot write output", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual((self.out / mrr.JSON_NAME).read_bytes(), old_json)
+        self.assertEqual((self.out / mrr.MARKDOWN_NAME).read_bytes(), old_md)
+        names = sorted(path.name for path in self.out.iterdir())
+        self.assertEqual(names, sorted([mrr.JSON_NAME, mrr.MARKDOWN_NAME]))
+
+    def test_failed_second_replace_without_old_removes_both(self):
+        self.out.mkdir()
+        self.write_raw(json.dumps(_result()))
+        calls = {"n": 0}
+        real_replace = os.replace
+
+        def flaky_replace(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("second replace failed")
+            return real_replace(src, dst)
+
+        with mock.patch.object(mrr.os, "replace", side_effect=flaky_replace):
+            rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot write output", stderr)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_successful_write_replaces_pair_without_tmp(self):
+        self.out.mkdir()
+        (self.out / mrr.JSON_NAME).write_text("old", encoding="utf-8")
+        self.write_raw(json.dumps(_result()))
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        report = json.loads((self.out / mrr.JSON_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(report["result"]["verdict"], "approve")
+        self.assertIn("# Harness² meta-review report", (self.out / mrr.MARKDOWN_NAME).read_text(encoding="utf-8"))
+        names = sorted(path.name for path in self.out.iterdir())
+        self.assertEqual(names, sorted([mrr.JSON_NAME, mrr.MARKDOWN_NAME]))
+
+    # --- P2 top-level validation -------------------------------------------
+    def test_bad_top_level_verdict_conclusion_pr_fail_closed(self):
+        cases = [
+            ("verdict", "banana"),
+            ("verdict", 1),
+            ("conclusion", "banana"),
+            ("conclusion", 0),
+            ("pr", "abc"),
+            ("pr", True),
+            ("pr", -3),
+            ("pr", 1.5),
+        ]
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                payload = _result()
+                payload[field] = value
+                self.write_raw(json.dumps(payload))
+                rc, _, stderr = self.run_cli()
+                self.assertEqual(rc, 2)
+                self.assertIn(field, stderr)
+                self.assertNotIn("Traceback", stderr)
+                self.assertFalse(self.out.exists())
+
+    def test_pr_digit_string_is_accepted(self):
+        payload = _result()
+        payload["pr"] = "42"
+        self.write_raw(json.dumps(payload))
+        report = mrr.build_report(payload)
+        self.assertEqual(report["result"]["pr"], 42)
+
+    # --- P2 deep JSON / lone surrogate -------------------------------------
+    def test_deeply_nested_json_is_report_error_not_recursion(self):
+        self.write_raw("[" * 200000 + "]" * 200000)
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("meta_review_report:", stderr)
+        self.assertIn("invalid JSON", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_deeply_nested_json_via_build_report_parser(self):
+        with self.assertRaises(mrr.ReportError):
+            mrr._parse_json_text("{\"a\":" * 100000 + "1" + "}" * 100000, "inline")
+
+    def test_lone_surrogate_in_candidate_model_writes_valid_utf8_no_tmp(self):
+        payload = _result(
+            candidates=[
+                _candidate(1, "model/\ud800one", "focused", "approve"),
+                _candidate(2, "model/two", "adversarial", "approve"),
+            ]
+        )
+        self.write_raw(json.dumps(payload))
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        self.assertNotIn("Traceback", stderr)
+        for name in (mrr.JSON_NAME, mrr.MARKDOWN_NAME):
+            data = (self.out / name).read_bytes()
+            with self.subTest(output=name):
+                data.decode("utf-8")  # strict: valid UTF-8, no raw surrogate
+        names = sorted(path.name for path in self.out.iterdir())
+        self.assertEqual(names, sorted([mrr.JSON_NAME, mrr.MARKDOWN_NAME]))
+        report = json.loads((self.out / mrr.JSON_NAME).read_text(encoding="utf-8"))
+        self.assertIn("\ufffd", report["harness2"]["candidates"][0]["model"])
+
+    def test_unwritable_second_file_failure_removes_tmp(self):
+        self.out.mkdir()
+        # markdown path is a directory -> os.replace(tmp, dir) fails on 2nd replace
+        (self.out / mrr.MARKDOWN_NAME).mkdir()
+        self.write_raw(json.dumps(_result()))
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2)
+        names = sorted(path.name for path in self.out.iterdir())
+        self.assertEqual(names, [mrr.MARKDOWN_NAME])
+        self.assertFalse((self.out / mrr.JSON_NAME).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

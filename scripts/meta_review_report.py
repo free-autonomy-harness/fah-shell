@@ -59,6 +59,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -87,6 +88,9 @@ AGREEMENTS = (
     AGREEMENT_SPLIT,
     AGREEMENT_OVERRIDES,
 )
+#: Top-level conclusion domain emitted by the engine.
+CONCLUSIONS = ("success", "failure")
+
 #: Reviewer verdict domain (``meta_review.parse_verdict`` + unavailable).
 VERDICT_APPROVE = "approve"
 VERDICT_REJECT = "reject"
@@ -132,6 +136,24 @@ RESULT_FIELDS = (
 )
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _safe_text(value: str) -> str:
+    """Заменить lone surrogate на U+FFFD: строка остаётся валидным UTF-8."""
+    return _SURROGATE_RE.sub("\ufffd", value)
+
+
+def _safe_obj(value: Any) -> Any:
+    if isinstance(value, str):
+        return _safe_text(value)
+    if isinstance(value, list):
+        return [_safe_obj(item) for item in value]
+    if isinstance(value, dict):
+        return {_safe_text(str(key)): _safe_obj(item) for key, item in value.items()}
+    return value
+
+
 class ReportError(Exception):
     """Fail-closed input error; the CLI turns it into exit code 2."""
 
@@ -142,6 +164,8 @@ def _parse_json_text(text: str, where: str) -> Any:
         return json.loads(text)
     except json.JSONDecodeError as exc:
         raise ReportError(f"invalid JSON in {where}: {exc}") from exc
+    except RecursionError as exc:
+        raise ReportError(f"invalid JSON in {where}: nested too deeply") from exc
     except (TypeError, ValueError) as exc:
         raise ReportError(f"invalid JSON in {where}: {exc}") from exc
 
@@ -444,24 +468,62 @@ def _parse_block(
 
 
 # --------------------------------------------------------------------------- report
+def _top_verdict(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ReportError(
+            f"result: '{KEY_VERDICT}' must be one of {'/'.join(VERDICTS)}"
+        )
+    verdict = value.strip().lower()
+    if verdict == "":
+        return None
+    if verdict not in VERDICTS:
+        raise ReportError(
+            f"result: '{KEY_VERDICT}' must be one of {'/'.join(VERDICTS)}"
+        )
+    return verdict
+
+
+def _top_conclusion(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ReportError(
+            f"result: '{KEY_CONCLUSION}' must be one of {'/'.join(CONCLUSIONS)}"
+        )
+    conclusion = value.strip().lower()
+    if conclusion == "":
+        return None
+    if conclusion not in CONCLUSIONS:
+        raise ReportError(
+            f"result: '{KEY_CONCLUSION}' must be one of {'/'.join(CONCLUSIONS)}"
+        )
+    return conclusion
+
+
+def _top_pr(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ReportError(f"result: '{KEY_PR}' must be an integer")
+    if isinstance(value, int):
+        pr_value = value
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+        pr_value = int(value.strip())
+    else:
+        raise ReportError(f"result: '{KEY_PR}' must be an integer")
+    if pr_value < 0:
+        raise ReportError(f"result: '{KEY_PR}' must be a non-negative integer")
+    return pr_value
+
+
 def _result_projection(result: dict[str, Any]) -> dict[str, Any]:
-    verdict = result.get(KEY_VERDICT)
-    verdict_norm = (
-        verdict.strip().lower()
-        if isinstance(verdict, str) and verdict.strip()
-        else None
-    )
-    conclusion = result.get(KEY_CONCLUSION)
-    conclusion_norm = (
-        conclusion.strip().lower()
-        if isinstance(conclusion, str) and conclusion.strip()
-        else None
-    )
+    verdict_norm = _top_verdict(result.get(KEY_VERDICT))
+    conclusion_norm = _top_conclusion(result.get(KEY_CONCLUSION))
     repo = result.get(KEY_REPO)
     repo_norm = repo.strip() if isinstance(repo, str) and repo.strip() else None
-    pr_value = result.get(KEY_PR)
-    if isinstance(pr_value, bool) or not isinstance(pr_value, int):
-        pr_value = None
+    pr_value = _top_pr(result.get(KEY_PR))
     degraded = result.get(KEY_DEGRADED)
     if not isinstance(degraded, bool):
         degraded = None
@@ -580,7 +642,7 @@ def build_report(result: Any, *, source: str = "result") -> dict[str, Any]:
         KEY_HARNESS2: harness2,
         "ai_summary": _ai_summary(projection, block),
     }
-    return redact_obj(report)
+    return _safe_obj(redact_obj(report))
 
 
 def build_report_from_path(path: str | Path | None) -> dict[str, Any]:
@@ -688,34 +750,53 @@ def render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _restore_file(path: Path, old: bytes | None) -> None:
+    """Rollback one output file to its pre-call bytes (or absence)."""
+    try:
+        if old is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(old)
+    except OSError:
+        pass
+
+
 def write_outputs(report: dict, out_dir: Path) -> tuple[Path, Path]:
-    """Write both artifacts as a pair; a failure never leaves a partial pair."""
+    """Write both artifacts as a pair; a failure never leaves a partial pair.
+
+    Оба старых файла запоминаются до замены: при ошибке второго rename
+    оба возвращаются к прежнему содержимому (или отсутствию), tmp чистятся
+    в finally.
+    """
+    report = _safe_obj(report)
     json_path = out_dir / JSON_NAME
     markdown_path = out_dir / MARKDOWN_NAME
     json_tmp = out_dir / f".{JSON_NAME}.tmp"
     markdown_tmp = out_dir / f".{MARKDOWN_NAME}.tmp"
-    json_text = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
-    markdown_text = render_markdown(report) + "\n"
-    json_replaced = False
+    json_old = markdown_old = None
+    replaced: list[tuple[Path, bytes | None]] = []
     try:
+        json_text = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+        markdown_text = render_markdown(report) + "\n"
         out_dir.mkdir(parents=True, exist_ok=True)
+        json_old = json_path.read_bytes() if json_path.is_file() else None
+        markdown_old = markdown_path.read_bytes() if markdown_path.is_file() else None
         json_tmp.write_text(json_text, encoding="utf-8")
         markdown_tmp.write_text(markdown_text, encoding="utf-8")
         os.replace(json_tmp, json_path)
-        json_replaced = True
+        replaced.append((json_path, json_old))
         os.replace(markdown_tmp, markdown_path)
-    except OSError as exc:
+        replaced.append((markdown_path, markdown_old))
+    except (OSError, ValueError, TypeError) as exc:
+        for path, old in replaced:
+            _restore_file(path, old)
+        raise ReportError(f"cannot write output to {out_dir}: {exc}") from exc
+    finally:
         for path in (json_tmp, markdown_tmp):
             try:
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
-        if json_replaced:
-            try:
-                json_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise ReportError(f"cannot write output to {out_dir}: {exc}") from exc
     return json_path, markdown_path
 
 
@@ -741,7 +822,10 @@ def main(argv: list[str] | None = None) -> int:
         report = build_report_from_path(args.result)
         json_path, markdown_path = write_outputs(report, args.out)
     except ReportError as exc:
-        print(f"meta_review_report: {redact_text(exc)}", file=sys.stderr)
+        print(
+            f"meta_review_report: {_safe_text(redact_text(exc))}",
+            file=sys.stderr,
+        )
         return 2
 
     block = report[KEY_HARNESS2]
