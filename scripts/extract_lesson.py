@@ -28,6 +28,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
 import urllib.error
@@ -77,6 +78,14 @@ MAX_LESSONS = 2
 # на такой глубине падает RecursionError. Реальные meta/usage/draft/ответ
 # модели вложены на единицы уровней, 100 — с большим запасом.
 MAX_JSON_DEPTH = 100
+# Предел размера одного JSON-файла артефакта (meta/usage/state): реальные
+# артефакты — единицы КБ, 4 МиБ с большим запасом. Файл больше лимита не
+# читается целиком (fail-closed): враждебно огромный meta.json не должен
+# съесть память.
+MAX_JSON_FILE_BYTES = 4 * 1024 * 1024
+# Предел размера файла ответа (route-*-answer.md): 1 МиБ с запасом против
+# реальных ответов; дальше — отказ, файл не читается целиком.
+MAX_ANSWER_FILE_BYTES = 1 * 1024 * 1024
 
 class ExtractError(RuntimeError):
     """Ошибка извлечения: урок не создан (fail-closed)."""
@@ -168,13 +177,69 @@ def _too_deep(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
     return False
 
 
+def _is_safe_artifact_file(path: Path, root: Path) -> bool:
+    """True только для обычного файла внутри root без symlink-компонентов.
+
+    Сверено с эталоном usage._is_safe_usage_path: symlink-файл, любой
+    symlink-родитель или выход resolve() за пределы root отсекаются
+    fail-closed.
+    """
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        rel = path.relative_to(root)
+        current = root
+        for part in rel.parts:
+            current = current / part
+            if current.is_symlink():
+                return False
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _read_regular_bounded(path: Path, limit: int) -> bytes:
+    """Прочитать обычный файл не больше limit байт (fail-closed на symlink).
+
+    lstat отсекает symlink/не-обычный файл до open; O_NOFOLLOW + O_NONBLOCK
+    закрывают гонку подмены (symlink→ELOOP, FIFO не блокирует); fstat
+    подтверждает обычный файл. Файл больше limit байт не читается целиком.
+    """
+    if path.is_symlink():
+        raise ExtractError(f"refusing symlink file: {path}")
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise ExtractError(f"refusing symlink file: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ExtractError(f"not a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ExtractError(f"not a regular file: {path}")
+        if st.st_size > limit:
+            raise ExtractError(f"file too large ({st.st_size} > {limit} bytes): {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > limit:
+        raise ExtractError(f"file too large (> {limit} bytes): {path}")
+    return raw
+
+
 def _read_json(path: Path) -> Any:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError) as exc:
+        raw = _read_regular_bounded(path, MAX_JSON_FILE_BYTES)
+        value = json.loads(raw.decode("utf-8"))
+    except (ExtractError, OSError, ValueError, RecursionError) as exc:
         # ValueError покрывает JSONDecodeError и UnicodeDecodeError;
-        # RecursionError — патологически вложенный JSON артефакта. Любой из
-        # них обязан стать ExtractError, не трейсбеком.
+        # RecursionError — патологически вложенный JSON артефакта; OSError —
+        # недоступный файл. Любой из них обязан стать ExtractError, не
+        # трейсбеком.
         raise ExtractError(f"cannot read JSON {path}: {exc}") from exc
     if _too_deep(value):
         raise ExtractError(
@@ -216,6 +281,9 @@ def _verify_rows(meta: dict[str, Any]) -> list[dict[str, Any]]:
 def _usage_rows(artifact_dir: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for path in sorted(artifact_dir.glob("usage*.json")):
+        if not _is_safe_artifact_file(path, artifact_dir):
+            # symlink/каталог/выход за пределы артефакта — не читаем.
+            continue
         try:
             data = _read_json(path)
         except ExtractError:
@@ -243,10 +311,15 @@ def _final_summary(artifact_dir: Path) -> str:
     """Финальный ответ агента (`route-*-answer.md`) или summary из state."""
     answers = sorted(artifact_dir.glob("route-*-answer.md"))
     for path in reversed(answers):
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
+        if not _is_safe_artifact_file(path, artifact_dir):
+            # symlink/каталог/выход за пределы артефакта — пропускаем.
             continue
+        try:
+            raw = _read_regular_bounded(path, MAX_ANSWER_FILE_BYTES)
+        except (OSError, ExtractError):
+            # Битый/огромный ответ — берём следующий кандидат или state.
+            continue
+        text = raw.decode("utf-8", errors="replace").strip()
         if text:
             return _truncate(redact_text(text), MAX_SUMMARY_CHARS)
     state_path = artifact_dir / "harness-state.json"
