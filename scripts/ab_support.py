@@ -93,7 +93,12 @@ class GitHubError(HarnessError):
         self.status = status
         self.body = body
         self.url = url
-        super().__init__(f"GitHub API {status} for {url}: {body[:800]}")
+        # Сырое тело ответа может содержать токен/env-секрет: редактим ДО
+        # обрезки до 800 символов, чтобы секрет на границе среза не утёк
+        # частично (redact_text определён выше и не зависит от GitHubError).
+        super().__init__(
+            f"GitHub API {status} for {url}: {redact_text(body)[:800]}"
+        )
 
 
 class GitHub:
