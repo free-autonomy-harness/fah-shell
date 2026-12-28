@@ -30,7 +30,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+import os
 import re
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,6 +79,11 @@ def _redact_obj_canonical(value: Any) -> Any:
 SCHEMA_MANIFEST = "fah-shell-jobbench-bench-manifest/v1"
 SCHEMA_FIXTURES = "fah-shell-jobbench-bench-fixtures/v1"
 SCHEMA_REPORT = "fah-shell-jobbench-bench-report/v1"
+
+# Предел размера JSON-входа (манифест/фикстуры): реальные файлы — единицы КБ,
+# 4 МиБ с большим запасом. Файл больше лимита не читается целиком (fail-closed),
+# как в extract_lesson.MAX_JSON_FILE_BYTES / ab_benchmark.MAX_JSON_FILE_BYTES.
+MAX_JSON_FILE_BYTES = 4 * 1024 * 1024
 
 # Порядок ног фиксирован и одинаков для каждой задачи: пара baseline→retrieved
 # идёт подряд, задачи — в порядке манифеста.
@@ -305,26 +313,89 @@ def parse_manifest(data: Any) -> BenchManifest:
     return BenchManifest(name=name, tasks=tuple(tasks))
 
 
+def _reject_json_constant(token: str) -> Any:
+    """Отклонить NaN/Infinity/-Infinity: вход бенча — строгий JSON."""
+    raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
+
+
+def _parse_json_float(text: str) -> float:
+    """Разобрать JSON-float, только конечный (1e400 → inf → отказ).
+
+    ``parse_constant`` не ловит переполнение валидного литерала ``1e400``:
+    Python ``json.loads`` молча отдаёт ``inf``, поэтому нужен ``parse_float``
+    с проверкой ``math.isfinite`` (канон extract_lesson PR #100).
+    """
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text!r} is not allowed")
+    return value
+
+
+def _read_regular_bounded(path: Path, limit: int, what: str) -> bytes:
+    """Прочитать обычный файл не больше limit байт (fail-closed на symlink).
+
+    lstat отсекает symlink/не-обычный файл до open; O_NOFOLLOW + O_NONBLOCK
+    закрывают гонку подмены (symlink→ELOOP, FIFO не блокирует); fstat
+    подтверждает обычный файл. Файл больше limit байт не читается целиком
+    (читается максимум limit+1 байт).
+    """
+    if path.is_symlink():
+        raise BenchError(f"{what}: refusing symlink file: {path}")
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise BenchError(f"{what}: refusing symlink file: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise BenchError(f"{what}: not a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BenchError(f"{what}: not a regular file: {path}")
+        if st.st_size > limit:
+            raise BenchError(
+                f"{what}: файл больше лимита {limit} байт ({path})"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > limit:
+        raise BenchError(f"{what}: файл больше лимита {limit} байт ({path})")
+    return raw
+
+
 def _load_json_file(path: str | Path, what: str) -> Any:
     """Прочитать локальный JSON fail-closed: любая ошибка входа → BenchError.
 
-    ``json.loads`` на гигантском целом числе поднимает ValueError (лимит цифр
-    int в Python 3.11+), а на глубоко вложенном документе — RecursionError.
-    Оба случая обязаны быть контролируемой ошибкой входа, а не трейсбеком;
-    JSONDecodeError (подкласс ValueError) ловится отдельно ради точного
-    сообщения.
+    Symlink/не-обычный файл и файл больше ``MAX_JSON_FILE_BYTES`` отклоняются
+    до чтения целиком (как в extract_lesson._read_regular_bounded). Строгий
+    JSON: NaN/Infinity-литералы и float-переполнение (``1e400`` → ``inf``)
+    запрещены. ``json.loads`` на гигантском целом числе поднимает ValueError
+    (лимит цифр int в Python 3.11+), а на глубоко вложенном документе —
+    RecursionError; оба случая — контролируемая ошибка входа, не трейсбек.
     """
     file_path = Path(path)
     try:
-        text = file_path.read_text(encoding="utf-8")
+        raw = _read_regular_bounded(file_path, MAX_JSON_FILE_BYTES, what)
     except FileNotFoundError as exc:
         raise BenchError(f"{what}: файл не найден: {file_path}") from exc
-    except UnicodeDecodeError as exc:
-        raise BenchError(f"{what}: не читается UTF-8 текст ({file_path}): {exc}") from exc
+    except BenchError:
+        raise
     except OSError as exc:
         raise BenchError(f"{what}: не читается файл ({file_path}): {exc}") from exc
     try:
-        return json.loads(text)
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BenchError(f"{what}: не читается UTF-8 текст ({file_path}): {exc}") from exc
+    try:
+        return json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_json_float,
+        )
     except json.JSONDecodeError as exc:
         raise BenchError(f"{what}: не читается JSON ({file_path}): {exc}") from exc
     except RecursionError as exc:
