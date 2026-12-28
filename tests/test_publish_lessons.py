@@ -1944,6 +1944,115 @@ class FactsCommandTest(unittest.TestCase):
             report["verify_checks"], [{"name": "unit-tests", "ok": True}]
         )
 
+    def test_facts_redact_key_value_not_from_env(self) -> None:
+        # №4: KEY=value, которого нет в os.environ, всё равно маскируется
+        # (канон redact_quarantine_value), раньше facts.json содержал hunter2.
+        meta = json.loads((self.artifact / "meta.json").read_text(encoding="utf-8"))
+        meta["attempts"] = [
+            {"kind": "route", "route": "minimax", "model": "m", "exit": 1,
+             "error": "NVIDIA_API_KEY=hunter2 failed"},
+            {"kind": "route", "route": "minimax", "model": "m", "exit": 1,
+             "error": "SUBQ_API_KEY=subq-secret-value-123 failed"},
+        ]
+        meta["error"] = "GET https://x.invalid/?token=querytoken123"
+        (self.artifact / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        report = facts(
+            gh=self.StubGitHub(self.artifact),
+            work_repo="org/repo",
+            run_id=123,
+            out_path=self.out,
+        )
+        blob = self.out.read_text(encoding="utf-8")
+        self.assertNotIn("hunter2", blob)
+        self.assertNotIn("subq-secret-value-123", blob)
+        self.assertNotIn("querytoken123", blob)
+        self.assertIn("***", blob)
+        self.assertNotIn("hunter2", json.dumps(report))
+
+    def test_facts_huge_int_meta_is_harness_error(self) -> None:
+        # №5: ValueError от гигантского integer-литерала — контролируемая ошибка.
+        (self.artifact / "meta.json").write_text(
+            '{"status": "success", "n": ' + "9" * 5000 + "}",
+            encoding="utf-8",
+        )
+        with self.assertRaises(HarnessError) as ctx:
+            facts(
+                gh=self.StubGitHub(self.artifact),
+                work_repo="org/repo",
+                run_id=123,
+                out_path=self.out,
+            )
+        self.assertNotIsInstance(ctx.exception.__cause__, RecursionError)
+
+    def test_facts_non_utf8_meta_is_harness_error(self) -> None:
+        (self.artifact / "meta.json").write_bytes(b'{"status": "\xff\xfe"}')
+        with self.assertRaises(HarnessError):
+            facts(
+                gh=self.StubGitHub(self.artifact),
+                work_repo="org/repo",
+                run_id=123,
+                out_path=self.out,
+            )
+
+    def test_facts_nan_and_inf_become_null_strict_json(self) -> None:
+        # №5: NaN/Infinity в полях, попадающих в facts (subagents, verify_checks,
+        # usage), не должны давать литералы NaN/Infinity в facts.json.
+        meta = json.loads((self.artifact / "meta.json").read_text(encoding="utf-8"))
+        meta["subagents"] = {"calls": float("nan"), "failed": float("inf")}
+        meta["attempts"][0]["verify"] = [
+            {"name": "unit-tests", "ok": True, "duration_s": float("nan")}
+        ]
+        (self.artifact / "meta.json").write_text(
+            json.dumps(meta, allow_nan=True), encoding="utf-8"
+        )
+        (self.artifact / "usage-nan.json").write_text(
+            json.dumps({"model": "m", "api_calls": float("nan"), "total_tokens": 5}),
+            encoding="utf-8",
+        )
+        report = facts(
+            gh=self.StubGitHub(self.artifact),
+            work_repo="org/repo",
+            run_id=123,
+            out_path=self.out,
+        )
+        text = self.out.read_text(encoding="utf-8")
+        self.assertNotIn("NaN", text)
+        self.assertNotIn("Infinity", text)
+        # Строгий JSON-парсер (без parse_constant) обязан принять файл.
+        parsed = json.loads(text)
+        self.assertIsNone(parsed["subagents"]["calls"])
+        self.assertIsNone(parsed["subagents"]["failed"])
+        self.assertIsNone(parsed["verify_checks"][0]["duration_s"])
+        self.assertEqual(report["subagents"]["calls"], None)
+
+    def test_facts_lone_surrogate_meta_does_not_crash(self) -> None:
+        # №5: lone surrogate \ud800 в meta → U+FFFD при чтении, write не падает.
+        meta = json.loads((self.artifact / "meta.json").read_text(encoding="utf-8"))
+        meta["model"] = "m\ud800x"
+        (self.artifact / "meta.json").write_text(
+            json.dumps(meta), encoding="utf-8"
+        )
+        report = facts(
+            gh=self.StubGitHub(self.artifact),
+            work_repo="org/repo",
+            run_id=123,
+            out_path=self.out,
+        )
+        self.assertEqual(report["meta_model"], "m\ufffdx")
+
+    def test_facts_usage_huge_int_is_skipped_not_crashing(self) -> None:
+        # usage-loop теперь тоже ловит ValueError/RecursionError — файл пропущен.
+        (self.artifact / "usage-bad.json").write_text(
+            '{"model": "m", "n": ' + "9" * 5000 + "}", encoding="utf-8"
+        )
+        report = facts(
+            gh=self.StubGitHub(self.artifact),
+            work_repo="org/repo",
+            run_id=123,
+            out_path=self.out,
+        )
+        self.assertTrue(all(row["file"] != "usage-bad.json" for row in report["usage"]))
+
 
 class KeptByReasonUniqueTest(unittest.TestCase):
     """Fuzz-находка: причина перечисляет id один раз, порядок детерминирован."""
