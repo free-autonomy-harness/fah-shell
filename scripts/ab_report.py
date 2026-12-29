@@ -63,7 +63,9 @@ Harness² agreement (fah-verify#77, PR3, аддитивно): строка пр�
 Агрегаты `by_mode` не выдают частичное за целое: `total_cost_usd` —
 "unknown", если стоимость известна не у всех прогонов режима
 (`known_cost_usd_total` — сумма известных), а счётчики `*_unknown`
-показывают, сколько прогонов исключено из каждой метрики. `retry_reasons` —
+показывают, сколько прогонов исключено из каждой метрики. Сумма известных
+стоимостей, переполнившая float (конечные слагаемые вида 1e308+1e308),
+тоже "unknown" (как у usage.aggregate), а не Infinity. `retry_reasons` —
 отсортированный список причин повторов.
 
 Старые поля (wall_time_s, attempts, merged/reverted, merged_rate/revert_rate)
@@ -1296,6 +1298,28 @@ def build_report(
                 values.append(value)
         return values
 
+    def finite_cost_total(values: list[int | float], *, empty: Any) -> Any:
+        """Сумма известных стоимостей: «unknown», если сумма переполнилась.
+
+        Слагаемые конечны (numeric_values отфильтровал inf/NaN), но их сумма
+        может выйти за float (1e308 + 1e308 = inf): литерал Infinity ломает
+        --report (allow_nan=False). Честнее «неизвестно», чем inf в отчёте —
+        как usage.aggregate поступает с total прогона. Арифметика fsum+isfinite
+        как в ab_benchmark._mode_metrics, но семантика разная: бенчмарк
+        re-raise'ит BenchmarkError (ошибка данных), а отчёт нормализует
+        переполнение сюда же в COST_UNKNOWN («unknown»). Пустой список даёт
+        `empty` (прежний смысл: 0 для by_mode, None для by_features).
+        """
+        if not values:
+            return empty
+        try:
+            total = math.fsum(values)
+        except OverflowError:
+            return COST_UNKNOWN
+        if not math.isfinite(total):
+            return COST_UNKNOWN
+        return round(total, 4)
+
     def quality_avg(items: list[dict[str, Any]], field: str) -> float | None:
         values = numeric_values(items, field)
         return round(sum(values) / len(values), 2) if values else None
@@ -1357,7 +1381,7 @@ def build_report(
         known_retries = numeric_values(items, "retries")
         known_patch_sizes = numeric_values(items, "patch_size")
         cost_unknown = len(items) - len(known_costs)
-        known_cost_total = round(sum(known_costs), 4)
+        known_cost_total = finite_cost_total(known_costs, empty=0)
         merge_values = merge_outcomes(items)
         regressions = [item.get("regression_files") for item in items]
         known_regressions = [value for value in regressions if isinstance(value, list)]
@@ -1410,7 +1434,8 @@ def build_report(
             # Строгая сумма: частично известная стоимость не выдаётся за
             # полную. known_cost_usd_total показывает фактически известное.
             "total_cost_usd": (
-                known_cost_total if known_costs and not cost_unknown else COST_UNKNOWN
+                known_cost_total if known_costs and not cost_unknown
+                else COST_UNKNOWN
             ),
             "known_cost_usd_total": known_cost_total,
             "cost_usd_known": len(known_costs),
@@ -1493,7 +1518,7 @@ def build_report(
             "regression_known": regression_known,
             "avg_attempts": avg(items, "attempts"),
             "avg_wall_time_s": avg(items, "wall_time_s"),
-            "total_cost_usd": round(sum(known_costs), 4) if known_costs else None,
+            "total_cost_usd": finite_cost_total(known_costs, empty=None),
             "cost_known_runs": len(known_costs),
             "avg_lessons_selected": avg(items, "lessons_selected"),
         }
@@ -1819,7 +1844,12 @@ def main(argv: list[str] | None = None) -> int:
         markdown = render_markdown(report)
         if args.markdown:
             args.markdown.write_text(markdown, encoding="utf-8")
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
+        # ValueError приносит json.dumps(allow_nan=False): метрика отчёта
+        # осталась inf/NaN (сумма конечных слагаемых переполнилась:
+        # 1e308 + 1e308 = inf). Это ошибка данных на шаге записи отчёта:
+        # сообщение в stderr и exit 2 без traceback (контракт docstring),
+        # а не сырой падёж мимо except OSError.
         print(f"error: cannot write report: {redact_text(exc)}", file=sys.stderr)
         return 2
     print(markdown, end="")

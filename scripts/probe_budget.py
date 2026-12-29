@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -144,12 +145,28 @@ def scan_runs(artifact_dir: Path) -> tuple[list[dict[str, Any]], dict[str, int]]
 
 def build_report(artifact_dir: Path) -> dict[str, Any]:
     probes, stats = scan_runs(artifact_dir)
+    # Сумма конечных стоимостей прогонов может переполнить float
+    # (1e308 + 1e308 = inf): литерал Infinity в --report — не JSON по RFC 8259
+    # (json.dumps с allow_nan=False откажет). Арифметика fsum+isfinite — как в
+    # ab_report.finite_cost_total/ab_benchmark._mode_metrics; здесь fail-closed,
+    # как scan_runs выше: ошибка данных (2), а не отчёт с бесконечной стоимостью.
+    try:
+        total_cost = math.fsum(number(p["cost_usd"]) for p in probes)
+    except OverflowError as exc:
+        raise BudgetError(
+            f"probe cost sum overflowed float range ({exc})"
+        ) from exc
+    if not math.isfinite(total_cost):
+        raise BudgetError(
+            f"probe cost sum overflowed float range ({total_cost!r})"
+        )
+    total_cost = round(total_cost, 4)
     report = {
         "probe_modes": list(EXPERIMENT_MODES),
         "stats": stats,
         "probes": probes,
         "probe_count": len(probes),
-        "probe_cost_usd": round(sum(number(p["cost_usd"]) for p in probes), 4),
+        "probe_cost_usd": total_cost,
     }
     return redact_obj(report)
 
@@ -232,12 +249,17 @@ def main(argv: list[str] | None = None) -> int:
         try:
             args.report.parent.mkdir(parents=True, exist_ok=True)
             args.report.write_text(
-                json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                json.dumps(report, indent=2, ensure_ascii=False,
+                           allow_nan=False) + "\n",
                 encoding="utf-8",
             )
-        except OSError as exc:
-            print(f"error: cannot write report {redact_text(args.report)}: "
-                  f"{redact_text(exc)}", file=sys.stderr)
+        except (OSError, ValueError) as exc:
+            # OSError — сбой записи; ValueError — json.dumps(allow_nan=False)
+            # на не-конечной метрике (inf/nan не JSON по RFC 8259). Оба случая
+            # — exit 2 без traceback, как и обещает контракт скрипта.
+            print(f"error: cannot write report (strict JSON) "
+                  f"{redact_text(args.report)}: {redact_text(exc)}",
+                  file=sys.stderr)
             return 2
     print(render_markdown(report), end="")
     return 1 if report["over_budget"] else 0
