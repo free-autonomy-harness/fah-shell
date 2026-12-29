@@ -323,11 +323,25 @@ def write_text_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def _dump_strict_json(payload: Any, *, what: str) -> str:
+    """Сериализовать строгий JSON (allow_nan=False) или HarnessError.
+
+    ValueError от allow_nan=False (в payload просочился non-finite float)
+    оборачивается в HarnessError с обезличенным сообщением: контролируемый
+    fail-closed без трейсбека и без эха данных (repr числа не печатаем).
+    """
+    try:
+        return (
+            json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+        )
+    except ValueError as exc:
+        raise HarnessError(
+            f"{what}: non-finite float in payload; refusing to write non-strict JSON"
+        ) from exc
+
+
 def write_atomic(path: Path, payload: dict[str, Any]) -> None:
-    write_text_atomic(
-        path,
-        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-    )
+    write_text_atomic(path, _dump_strict_json(payload, what="write_atomic"))
 
 
 def _finite_json(value: Any) -> Any:
@@ -409,16 +423,10 @@ def quarantine(
         while target.exists():
             target = directory / f"{safe}-{counter}.json"
             counter += 1
-        target.write_text(
-            json.dumps(
-                {"lesson": safe_raw, "error": safe_error},
-                indent=2,
-                ensure_ascii=False,
-                allow_nan=False,
-            )
-            + "\n",
-            encoding="utf-8",
+        text = _dump_strict_json(
+            {"lesson": safe_raw, "error": safe_error}, what="quarantine"
         )
+        target.write_text(text, encoding="utf-8")
         written.append(str(target))
     return written
 

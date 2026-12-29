@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -112,6 +113,91 @@ class PublishOverflowFloatTest(unittest.TestCase):
         report = self._publish()
         self.assertEqual(len(report["added"]), 1)
         self.assertIn("test-lesson", self.snapshot.read_text(encoding="utf-8"))
+
+    def test_write_atomic_rejects_non_finite_without_creating_file(self) -> None:
+        target = self.root / "out.json"
+        for bad in (float("inf"), float("-inf"), float("nan")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(HarnessError):
+                    pl.write_atomic(target, {"x": bad})
+                self.assertFalse(target.exists())
+                self.assertFalse(target.with_suffix(".json.tmp").exists())
+
+    def test_write_atomic_non_finite_does_not_overwrite_existing(self) -> None:
+        target = self.root / "existing.json"
+        original = '{"x": 1}\n'
+        target.write_text(original, encoding="utf-8")
+        with self.assertRaises(HarnessError):
+            pl.write_atomic(target, {"x": float("inf")})
+        self.assertEqual(target.read_text(encoding="utf-8"), original)
+
+    def test_write_atomic_finite_payload_written(self) -> None:
+        target = self.root / "ok.json"
+        pl.write_atomic(target, {"x": 1.5})
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"x": 1.5})
+
+    def test_quarantine_rejects_non_finite_without_file(self) -> None:
+        with self.assertRaises(HarnessError):
+            pl.quarantine(
+                [({"id": "bad-lesson", "score": float("inf")}, "invalid")],
+                self.quarantine,
+            )
+        self.assertEqual(list(self.quarantine.glob("*.json")), [])
+        for path in self.quarantine.iterdir():
+            self.assertNotIn("Infinity", path.read_text(encoding="utf-8"))
+
+    def test_quarantine_finite_payload_written(self) -> None:
+        written = pl.quarantine(
+            [({"id": "bad-lesson", "score": 1.5}, "invalid")],
+            self.quarantine,
+        )
+        self.assertEqual(len(written), 1)
+        data = json.loads(Path(written[0]).read_text(encoding="utf-8"))
+        self.assertEqual(data["lesson"]["id"], "bad-lesson")
+        self.assertEqual(data["lesson"]["score"], 1.5)
+
+    def test_publish_non_finite_in_bad_is_harness_error(self) -> None:
+        # Искусственный non-finite в bad (мимо парсера): публикация обязана
+        # упасть контролируемым HarnessError, а не ValueError/трейсбеком.
+        self.draft.write_text(json.dumps([valid_lesson()]), encoding="utf-8")
+        real_classify = pl.classify_draft
+
+        def fake_classify(*args, **kwargs):
+            valid, duplicate, conflicts, kinds, _bad, content_dup = real_classify(
+                *args, **kwargs
+            )
+            return (
+                valid,
+                duplicate,
+                conflicts,
+                kinds,
+                [({"id": "bad-lesson", "score": float("inf")}, "invalid")],
+                content_dup,
+            )
+
+        with mock.patch.object(pl, "classify_draft", side_effect=fake_classify):
+            with self.assertRaises(HarnessError):
+                self._publish()
+        self.assertFalse(self.snapshot.exists())
+        self.assertEqual(list(self.quarantine.glob("*.json")), [])
+
+    def test_publish_non_finite_in_lessons_is_harness_error(self) -> None:
+        # Искусственный non-finite в valid-уроках: запись снапшота —
+        # контролируемый HarnessError (не ValueError от allow_nan=False).
+        self.draft.write_text(json.dumps([valid_lesson()]), encoding="utf-8")
+        real_classify = pl.classify_draft
+
+        def fake_classify(*args, **kwargs):
+            valid, duplicate, conflicts, kinds, bad, content_dup = real_classify(
+                *args, **kwargs
+            )
+            poisoned = [dict(item, extra=float("inf")) for item in valid]
+            return poisoned, duplicate, conflicts, kinds, bad, content_dup
+
+        with mock.patch.object(pl, "classify_draft", side_effect=fake_classify):
+            with self.assertRaises(HarnessError):
+                self._publish()
+        self.assertFalse(self.snapshot.exists())
 
 
 class ExistingDraftBoundedSymlinkTest(unittest.TestCase):
