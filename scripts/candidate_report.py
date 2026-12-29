@@ -46,6 +46,12 @@ The fallback winner is written as ``fallback_decision`` (only when the
 fallback is actually used; ``decision``/``decision_source`` always describe
 the effective decision).
 
+``build_report`` also emits an additive ``comparison`` block (schema
+unchanged): a deterministic A/B/assembler comparison derived only from the
+validated report data (verify verdicts, attempts-free patch sha256 equality).
+The exact rules are documented on ``build_comparison``; ``render_markdown``
+prints the block as a ``## Comparison`` section.
+
 Outputs (inside ``--out``):
   - ``candidate_report.json`` -- schema ``harness2-candidate-report/v1``;
   - ``candidate_report.md``   -- markdown summary and candidate table.
@@ -393,6 +399,197 @@ def rank_candidates(candidates: list[dict]) -> list[dict]:
     return ranking
 
 
+def _candidate_verdict(candidate: dict | None) -> str | None:
+    """Normalized verify verdict of one candidate, or None when missing."""
+    if not isinstance(candidate, dict):
+        return None
+    verify = candidate.get("verify")
+    if not isinstance(verify, dict):
+        return None
+    verdict = verify.get("verdict")
+    if isinstance(verdict, str) and verdict.strip().lower() in VERDICTS:
+        return verdict.strip().lower()
+    return None
+
+
+def _candidate_patch_sha256(candidate: dict | None) -> str | None:
+    """Patch sha256 of one candidate; a missing patch has no hash (None).
+
+    An explicitly empty patch (``bytes == 0``) without a stored hash is not
+    treated as missing: its computed sha256 (hash of empty bytes) is used.
+    """
+    if not isinstance(candidate, dict):
+        return None
+    patch = candidate.get("patch")
+    if not isinstance(patch, dict):
+        return None
+    sha = patch.get("sha256")
+    if isinstance(sha, str) and sha:
+        return sha
+    size = patch.get("bytes")
+    if isinstance(size, int) and not isinstance(size, bool) and size == 0:
+        return hashlib.sha256(b"").hexdigest()
+    return None
+
+
+def build_comparison(
+    candidates: list[dict],
+    assembler: dict | None,
+    decision_source: str | None,
+) -> dict:
+    """Deterministic A/B/assembler comparison derived only from report data.
+
+    Pure data computation: only validated fields already present in the
+    report are inspected (verify verdicts and patch sha256 values); nothing
+    is executed, read or fetched.
+
+    Rules (fail-closed on missing data):
+
+    - ``candidates_agree`` is true only when both candidates exist, their
+      verify verdicts are equal, and -- when both patch sha256 values are
+      present -- those sha256 values are also equal.  If either patch hash
+      is absent (None), agreement falls back to the verdict comparison only
+      and ``summary`` names the candidate with the missing patch.  Missing
+      or invalid verdicts never agree.
+    - ``assembler_vs_candidates``: no assembler output at all ->
+      ``"no_assembler"``; assembler present but not the effective source
+      (invalid assembler or ``decision_source != "assembler"``) ->
+      ``"fallback"``.  For a valid assembler patch with both candidate
+      patch hashes available: sha256 equals both candidates ->
+      ``"matches_both"``, equals A only -> ``"matches_a"``, equals B only
+      -> ``"matches_b"``, equals neither -> ``"own_distinct"``.  If a hash
+      needed for the comparison is missing, no match is claimed and
+      ``"fallback"`` is used.
+    - ``assembler_patch_equals`` mirrors that sha256 equality as
+      ``"both"`` / ``"A"`` / ``"B"`` / ``"none"``; it is ``None`` (JSON
+      ``null``) when there is no valid, comparable assembler patch.
+    - An empty patch (``bytes == 0``) is not special-cased as missing: its
+      computed sha256 is compared like any other hash.  A patch absent from
+      the candidate dict has sha256 ``None`` and is noted in ``summary``.
+    - ``verify`` copies the normalized verdicts for convenience and
+      ``summary`` is a short deterministic human-readable line.
+    """
+    by_name = {
+        candidate.get("name"): candidate
+        for candidate in candidates or []
+        if isinstance(candidate, dict)
+        and candidate.get("name") in CANDIDATE_NAMES
+    }
+    candidate_a = by_name.get("A")
+    candidate_b = by_name.get("B")
+    verdict_a = _candidate_verdict(candidate_a)
+    verdict_b = _candidate_verdict(candidate_b)
+    sha_a = _candidate_patch_sha256(candidate_a)
+    sha_b = _candidate_patch_sha256(candidate_b)
+
+    verdicts_equal = verdict_a is not None and verdict_a == verdict_b
+    patches_present = sha_a is not None and sha_b is not None
+    if patches_present:
+        candidates_agree = verdicts_equal and sha_a == sha_b
+    else:
+        candidates_agree = verdicts_equal
+
+    if assembler is None:
+        assembler_vs_candidates = "no_assembler"
+        assembler_patch_equals = None
+    elif (
+        not isinstance(assembler, dict)
+        or not assembler.get("valid")
+        or decision_source != "assembler"
+    ):
+        assembler_vs_candidates = "fallback"
+        assembler_patch_equals = None
+    else:
+        patch = assembler.get("patch")
+        asm_sha = patch.get("sha256") if isinstance(patch, dict) else None
+        if not (isinstance(asm_sha, str) and asm_sha and patches_present):
+            # Fail closed: a valid assembler patch is compared only when
+            # its sha256 and both candidate patch hashes are present.
+            assembler_vs_candidates = "fallback"
+            assembler_patch_equals = None
+        elif asm_sha == sha_a and asm_sha == sha_b:
+            assembler_vs_candidates = "matches_both"
+            assembler_patch_equals = "both"
+        elif asm_sha == sha_a:
+            assembler_vs_candidates = "matches_a"
+            assembler_patch_equals = "A"
+        elif asm_sha == sha_b:
+            assembler_vs_candidates = "matches_b"
+            assembler_patch_equals = "B"
+        else:
+            assembler_vs_candidates = "own_distinct"
+            assembler_patch_equals = "none"
+
+    verify = {"A": verdict_a, "B": verdict_b}
+    missing_patches = [
+        name for name, sha in (("A", sha_a), ("B", sha_b)) if sha is None
+    ]
+    if verdict_a is None or verdict_b is None:
+        missing_verdicts = [
+            name
+            for name, verdict in (("A", verdict_a), ("B", verdict_b))
+            if verdict is None
+        ]
+        candidate_part = f"A/B verify missing: {', '.join(missing_verdicts)}"
+        if missing_patches:
+            candidate_part += f"; patch missing: {', '.join(missing_patches)}"
+    elif verdict_a != verdict_b:
+        candidate_part = f"A/B differ (verify {verdict_a} vs {verdict_b})"
+        if missing_patches:
+            candidate_part += f"; patch missing: {', '.join(missing_patches)}"
+    elif missing_patches:
+        candidate_part = (
+            f"A/B agree on verify {verdict_a} by verdict only "
+            f"(patch missing: {', '.join(missing_patches)})"
+        )
+    elif sha_a == sha_b:
+        candidate_part = f"A/B agree (verify {verdict_a}, identical patch)"
+    else:
+        candidate_part = f"A/B agree on verify {verdict_a} but patches differ"
+
+    assembler_parts = {
+        "no_assembler": "no assembler output",
+        "matches_a": "assembler patch equals candidate A",
+        "matches_b": "assembler patch equals candidate B",
+        "matches_both": "assembler patch equals both candidates",
+        "own_distinct": "assembler own version distinct from both",
+    }
+    if assembler_vs_candidates == "fallback":
+        valid_assembler = (
+            isinstance(assembler, dict)
+            and bool(assembler.get("valid"))
+            and decision_source == "assembler"
+        )
+        if valid_assembler:
+            # Valid decision but incomplete comparison data: name the
+            # missing patch hashes instead of claiming a match.
+            patch = assembler.get("patch")
+            asm_sha = patch.get("sha256") if isinstance(patch, dict) else None
+            missing = (
+                ["assembler"]
+                if not (isinstance(asm_sha, str) and asm_sha)
+                else []
+            )
+            missing.extend(missing_patches)
+            assembler_part = (
+                "assembler patch hash missing: " + ", ".join(missing)
+                if missing
+                else "assembler fallback"
+            )
+        else:
+            assembler_part = "assembler fallback"
+    else:
+        assembler_part = assembler_parts[assembler_vs_candidates]
+
+    return {
+        "candidates_agree": candidates_agree,
+        "assembler_vs_candidates": assembler_vs_candidates,
+        "assembler_patch_equals": assembler_patch_equals,
+        "verify": verify,
+        "summary": f"{candidate_part}; {assembler_part}",
+    }
+
+
 def build_report(run_dir: Path) -> dict:
     """Validate the run directory and build the (redacted) report document."""
     candidates = collect_candidates(run_dir)
@@ -427,6 +624,7 @@ def build_report(run_dir: Path) -> dict:
         "bytes": chosen["bytes"],
         "sha256": chosen["sha256"],
     }
+    comparison = build_comparison(candidates, assembler, decision_source)
 
     report = {
         "schema": SCHEMA,
@@ -438,6 +636,9 @@ def build_report(run_dir: Path) -> dict:
         "fallback_decision": fallback_decision,
         "ranking": ranking,
         "final_patch": final_patch,
+        # Additive key (schema stays harness2-candidate-report/v1), placed
+        # last so all pre-existing fields keep their order and bytes.
+        "comparison": comparison,
     }
     return redact_obj(_safe_obj(report))
 
@@ -508,6 +709,23 @@ def render_markdown(report: dict) -> str:
             lines.append("- Assembler patch: none")
         for note in assembler.get("notes") or []:
             lines.append(f"- Note: {_cell(note)}")
+
+    lines.extend(["", "## Comparison", ""])
+    comparison = report.get("comparison")
+    if not isinstance(comparison, dict) or not comparison:
+        lines.append("No comparison data.")
+    else:
+        agree = comparison.get("candidates_agree")
+        lines.append(f"- Candidates agree: {'yes' if agree else 'no'}")
+        lines.append(
+            "- Assembler vs candidates: "
+            f"{_cell(comparison.get('assembler_vs_candidates', 'n/a'))}"
+        )
+        equals = comparison.get("assembler_patch_equals")
+        lines.append(
+            f"- Assembler patch equals: {_cell(equals) if equals else 'n/a'}"
+        )
+        lines.append(f"- Summary: {_cell(comparison.get('summary', 'n/a'))}")
     lines.append("")
     return "\n".join(lines)
 

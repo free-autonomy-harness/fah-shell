@@ -947,5 +947,319 @@ class CandidateReportTest(unittest.TestCase):
         self.assertIn("\ufffd", captured)
 
 
+class CandidateComparisonTest(unittest.TestCase):
+    """Additive ``comparison`` block: deterministic A/B/assembler comparison."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.run_dir = self.base / "run"
+        self.run_dir.mkdir()
+        self.out = self.base / "out"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def report(self) -> dict:
+        return cr.build_report(self.run_dir)
+
+    def run_cli(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = cr.main(["--run-dir", str(self.run_dir), "--out", str(self.out)])
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def load_markdown(self) -> str:
+        return (self.out / "candidate_report.md").read_text(encoding="utf-8")
+
+    def test_no_assembler_comparison_is_additive_only(self):
+        _candidate(self.run_dir, "A", verdict="pass", attempts=0)
+        _candidate(self.run_dir, "B", verdict="fail", attempts=2)
+        report = self.report()
+        # Additive key only: schema and all pre-existing fields keep their
+        # values, order and names ("comparison" is the only new top-level key).
+        self.assertEqual(report["schema"], "harness2-candidate-report/v1")
+        self.assertEqual(
+            list(report),
+            [
+                "schema",
+                "run_dir",
+                "candidates",
+                "assembler",
+                "decision",
+                "decision_source",
+                "fallback_decision",
+                "ranking",
+                "final_patch",
+                "comparison",
+            ],
+        )
+        without_comparison = {
+            key: value for key, value in report.items() if key != "comparison"
+        }
+        self.assertEqual(
+            set(without_comparison),
+            {
+                "schema",
+                "run_dir",
+                "candidates",
+                "assembler",
+                "decision",
+                "decision_source",
+                "fallback_decision",
+                "ranking",
+                "final_patch",
+            },
+        )
+        self.assertIsNone(without_comparison["assembler"])
+        self.assertEqual(without_comparison["decision"], "A")
+        self.assertEqual(without_comparison["decision_source"], "fallback")
+        self.assertEqual(without_comparison["fallback_decision"], "A")
+        comparison = report["comparison"]
+        self.assertEqual(
+            comparison,
+            {
+                "candidates_agree": False,
+                "assembler_vs_candidates": "no_assembler",
+                "assembler_patch_equals": None,
+                "verify": {"A": "pass", "B": "fail"},
+                "summary": (
+                    "A/B differ (verify pass vs fail); no assembler output"
+                ),
+            },
+        )
+
+    def test_invalid_assembler_uses_fallback_semantics(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(self.run_dir, decision="NOPE", patch="+orphan\n")
+        comparison = self.report()["comparison"]
+        self.assertEqual(comparison["assembler_vs_candidates"], "fallback")
+        self.assertIsNone(comparison["assembler_patch_equals"])
+        self.assertIn("assembler fallback", comparison["summary"])
+
+    def test_own_distinct_assembler_and_disagreeing_candidates(self):
+        _candidate(self.run_dir, "A", verdict="pass", attempts=0)
+        _candidate(self.run_dir, "B", verdict="fail", attempts=1)
+        _assembler(
+            self.run_dir,
+            decision="own_version",
+            patch="+assembler own distinct patch\n",
+        )
+        report = self.report()
+        self.assertEqual(report["decision_source"], "assembler")
+        comparison = report["comparison"]
+        self.assertFalse(comparison["candidates_agree"])
+        self.assertEqual(comparison["assembler_vs_candidates"], "own_distinct")
+        self.assertEqual(comparison["assembler_patch_equals"], "none")
+        self.assertEqual(comparison["verify"], {"A": "pass", "B": "fail"})
+        self.assertEqual(
+            comparison["summary"],
+            "A/B differ (verify pass vs fail); "
+            "assembler own version distinct from both",
+        )
+
+    def test_assembler_patch_matches_a(self):
+        _candidate(self.run_dir, "A", patch="+patch a\n")
+        _candidate(self.run_dir, "B", patch="+patch b\n")
+        _assembler(self.run_dir, decision="own_version", patch="+patch a\n")
+        comparison = self.report()["comparison"]
+        self.assertEqual(comparison["assembler_vs_candidates"], "matches_a")
+        self.assertEqual(comparison["assembler_patch_equals"], "A")
+        self.assertFalse(comparison["candidates_agree"])
+        self.assertIn("assembler patch equals candidate A", comparison["summary"])
+
+    def test_assembler_patch_matches_b(self):
+        _candidate(self.run_dir, "A", patch="+patch a\n")
+        _candidate(self.run_dir, "B", patch="+patch b\n")
+        _assembler(self.run_dir, decision="own_version", patch="+patch b\n")
+        comparison = self.report()["comparison"]
+        self.assertEqual(comparison["assembler_vs_candidates"], "matches_b")
+        self.assertEqual(comparison["assembler_patch_equals"], "B")
+        self.assertIn("assembler patch equals candidate B", comparison["summary"])
+
+    def test_identical_candidates_and_assembler_match_both(self):
+        same_patch = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+same\n"
+        _candidate(self.run_dir, "A", verdict="pass", attempts=0, patch=same_patch)
+        _candidate(self.run_dir, "B", verdict="pass", attempts=0, patch=same_patch)
+        _assembler(self.run_dir, decision="own_version", patch=same_patch)
+        report = self.report()
+        comparison = report["comparison"]
+        self.assertTrue(comparison["candidates_agree"])
+        self.assertEqual(comparison["assembler_vs_candidates"], "matches_both")
+        self.assertEqual(comparison["assembler_patch_equals"], "both")
+        self.assertEqual(comparison["verify"], {"A": "pass", "B": "pass"})
+        self.assertEqual(
+            comparison["summary"],
+            "A/B agree (verify pass, identical patch); "
+            "assembler patch equals both candidates",
+        )
+        # The final patch still comes from the assembler; the comparison
+        # block never changes the decision fields.
+        self.assertEqual(report["decision"], "own_version")
+        self.assertEqual(report["final_patch"]["source"], "assembler")
+
+    def test_equal_verdicts_but_different_patches_do_not_agree(self):
+        _candidate(self.run_dir, "A", verdict="pass", patch="+patch a\n")
+        _candidate(self.run_dir, "B", verdict="pass", patch="+patch b\n")
+        comparison = self.report()["comparison"]
+        self.assertFalse(comparison["candidates_agree"])
+        self.assertEqual(comparison["assembler_vs_candidates"], "no_assembler")
+        self.assertEqual(
+            comparison["summary"],
+            "A/B agree on verify pass but patches differ; no assembler output",
+        )
+
+    def test_empty_patch_uses_computed_empty_sha256(self):
+        import hashlib
+
+        empty_sha = hashlib.sha256(b"").hexdigest()
+        candidates = [
+            {
+                "name": "A",
+                "verify": {"verdict": "pass", "attempts": 0},
+                "patch": {"bytes": 0, "lines": 0},
+            },
+            {
+                "name": "B",
+                "verify": {"verdict": "pass", "attempts": 0},
+                "patch": {"bytes": 0, "sha256": empty_sha},
+            },
+        ]
+        comparison = cr.build_comparison(candidates, None, "fallback")
+        self.assertTrue(comparison["candidates_agree"])
+        self.assertIn("identical patch", comparison["summary"])
+
+    def test_missing_patch_agrees_by_verdict_only_and_is_noted(self):
+        candidates = [
+            {
+                "name": "A",
+                "verify": {"verdict": "pass", "attempts": 0},
+                "patch": {"sha256": "a" * 64, "bytes": 1},
+            },
+            {
+                "name": "B",
+                "verify": {"verdict": "pass", "attempts": 0},
+            },
+        ]
+        comparison = cr.build_comparison(candidates, None, "fallback")
+        self.assertTrue(comparison["candidates_agree"])
+        self.assertEqual(comparison["assembler_vs_candidates"], "no_assembler")
+        self.assertIn("by verdict only (patch missing: B)", comparison["summary"])
+
+    def test_missing_patch_hash_fails_closed_for_assembler_match(self):
+        assembler = {
+            "valid": True,
+            "patch": {"sha256": "a" * 64, "bytes": 1, "empty": False},
+        }
+        candidates = [
+            {
+                "name": "A",
+                "verify": {"verdict": "pass", "attempts": 0},
+                "patch": {"sha256": "a" * 64, "bytes": 1},
+            },
+            {
+                "name": "B",
+                "verify": {"verdict": "pass", "attempts": 0},
+            },
+        ]
+        comparison = cr.build_comparison(candidates, assembler, "assembler")
+        self.assertEqual(comparison["assembler_vs_candidates"], "fallback")
+        self.assertIsNone(comparison["assembler_patch_equals"])
+        self.assertIn("assembler patch hash missing: B", comparison["summary"])
+        # Fail-closed on missing verify verdicts too.
+        comparison = cr.build_comparison(
+            [{"name": "A", "patch": {"sha256": "a" * 64}}, {"name": "B"}],
+            None,
+            "fallback",
+        )
+        self.assertFalse(comparison["candidates_agree"])
+        self.assertEqual(comparison["verify"], {"A": None, "B": None})
+        self.assertIn("A/B verify missing: A, B", comparison["summary"])
+
+    def test_markdown_contains_comparison_section(self):
+        _candidate(self.run_dir, "A", verdict="pass", attempts=0)
+        _candidate(self.run_dir, "B", verdict="pass", attempts=1)
+        _assembler(self.run_dir, decision="own_version", patch="+own\n")
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        markdown = self.load_markdown()
+        self.assertIn("## Comparison", markdown)
+        self.assertIn("## Assembler", markdown)
+        self.assertLess(markdown.index("## Assembler"), markdown.index("## Comparison"))
+        self.assertIn("- Candidates agree: no", markdown)
+        self.assertIn("- Assembler vs candidates: own_distinct", markdown)
+        self.assertIn("- Assembler patch equals: none", markdown)
+        self.assertIn(
+            "- Summary: A/B agree on verify pass but patches differ; "
+            "assembler own version distinct from both",
+            markdown,
+        )
+        # The existing candidate table stays intact.
+        self.assertIn("| Rank | Name | Model | Strategy |", markdown)
+        self.assertIn("| 1 | A |", markdown)
+
+    def test_markdown_handles_missing_comparison_and_escapes_cells(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        report = self.report()
+        old_report = {
+            key: value for key, value in report.items() if key != "comparison"
+        }
+        markdown = cr.render_markdown(old_report)
+        self.assertIn("## Comparison", markdown)
+        self.assertIn("No comparison data.", markdown)
+
+        report["comparison"] = {
+            "candidates_agree": True,
+            "assembler_vs_candidates": "matches_both",
+            "assembler_patch_equals": "both",
+            "verify": {"A": "pass", "B": "pass"},
+            "summary": "line with | pipe\nand newline",
+        }
+        markdown = cr.render_markdown(report)
+        self.assertIn("- Candidates agree: yes", markdown)
+        self.assertIn("- Assembler vs candidates: matches_both", markdown)
+        self.assertIn("- Assembler patch equals: both", markdown)
+        self.assertIn("- Summary: line with \\| pipe and newline", markdown)
+
+    def test_comparison_is_deterministic_and_order_independent(self):
+        other = self.base / "run-reversed"
+        other.mkdir()
+        same_patch = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+own\n"
+        _assembler(
+            other, decision="own_version", patch=same_patch, model="asm-model"
+        )
+        _candidate(other, "B", verdict="pass", attempts=1, patch=same_patch)
+        _candidate(other, "A", verdict="pass", attempts=0, patch=same_patch)
+        _candidate(self.run_dir, "A", verdict="pass", attempts=0, patch=same_patch)
+        _candidate(self.run_dir, "B", verdict="pass", attempts=1, patch=same_patch)
+        _assembler(
+            self.run_dir, decision="own_version", patch=same_patch, model="asm-model"
+        )
+        self.assertEqual(
+            self.report()["comparison"],
+            cr.build_report(other)["comparison"],
+        )
+
+    def test_comparison_does_not_leak_secrets(self):
+        with mock.patch.dict(os.environ, {"COMPARISON_TEST_TOKEN": SECRET}):
+            _candidate(self.run_dir, "A", model=f"model-a-{SECRET}")
+            _candidate(self.run_dir, "B")
+            _assembler(
+                self.run_dir,
+                decision="own_version",
+                patch="+own\n",
+                rationale=f"token is {SECRET}",
+            )
+            rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        payload = (self.out / "candidate_report.json").read_text(encoding="utf-8")
+        markdown = self.load_markdown()
+        for text in (payload, markdown):
+            self.assertNotIn(SECRET, text)
+        self.assertNotIn(SECRET, self.report()["comparison"]["summary"])
+
+
 if __name__ == "__main__":
     unittest.main()
