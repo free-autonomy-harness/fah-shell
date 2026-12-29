@@ -18,10 +18,20 @@ import re
 from pathlib import Path
 from typing import Any
 
+MAX_JSON_ANY_BYTES = 4 * 1024 * 1024
+
+
 def load_json_any(path: Path) -> Any:
-    """JSON любого типа или None; битый файл — отсутствие evidence, не crash."""
+    """JSON любого типа или None; битый/symlink/огромный файл — отсутствие
+    evidence, не crash и не чтение внешнего файла через symlink."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as fh:
+            raw = fh.read(MAX_JSON_ANY_BYTES + 1)
+        if len(raw) > MAX_JSON_ANY_BYTES:
+            return None
+        return json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
 
@@ -266,12 +276,16 @@ def patch_stats_from_dir(run_dir: Path) -> tuple[int | None, list[str] | None]:
     если файла патча нет. Пустой файл — известное (0, []), как в load_patch."""
     for name in ("patch.diff", "patch"):
         path = Path(run_dir) / name
-        if path.is_file():
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                return None, None
-            return parse_patch_text(text)
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            with path.open("rb") as fh:
+                raw = fh.read(MAX_JSON_ANY_BYTES + 1)
+        except OSError:
+            return None, None
+        if len(raw) > MAX_JSON_ANY_BYTES:
+            return None, None
+        return parse_patch_text(raw.decode("utf-8", errors="replace"))
     return None, None
 
 
