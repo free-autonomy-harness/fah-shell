@@ -256,9 +256,7 @@ def load_fah_config(path: str | Path | None = None) -> dict:
             loaded = yaml.safe_load(fh)
         if isinstance(loaded, dict):
             data = loaded
-    except (Exception, RecursionError):
-        # RecursionError не наследует Exception; остальное (ImportError PyYAML,
-        # YAMLError, битый UTF-8) — историческое поведение {} без файла.
+    except Exception:
         data = {}
     if path is None:
         _FAH_CONFIG_CACHE = data
