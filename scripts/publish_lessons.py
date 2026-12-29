@@ -31,6 +31,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
 import traceback
@@ -55,6 +56,12 @@ from scripts.shell_support import (  # noqa: E402
 )
 
 MAX_LESSONS = 1000
+# Пределы разбора JSON-входа пода (draft/snapshot/артефакт facts) — тот же
+# контракт, что extract_lesson.MAX_JSON_DEPTH/MAX_JSON_FILE_BYTES (PR #93):
+# вложенность глубже лимита и файлы больше лимита не должны ронять процесс
+# RecursionError/OOM на рекурсивной редакции.
+MAX_JSON_DEPTH = 100
+MAX_JSON_FILE_BYTES = 4 * 1024 * 1024
 
 
 def load_validator(work_scripts: Path) -> Any:
@@ -110,15 +117,97 @@ def _clean_unpaired_surrogates(value: Any) -> Any:
     return value
 
 
+def _reject_json_constant(token: str) -> Any:
+    """Отклонить NaN/Infinity/-Infinity: draft/snapshot — строгий JSON."""
+    raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
+
+
+def _too_deep(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
+    """True, если структура вложена глубже limit (итеративно, без рекурсии)."""
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if depth > limit:
+            return True
+        if isinstance(item, dict):
+            stack.extend((child, depth + 1) for child in item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend((child, depth + 1) for child in item)
+    return False
+
+
+def _is_safe_artifact_file(path: Path, root: Path) -> bool:
+    """True только для обычного файла внутри root без symlink-компонентов.
+
+    Сверено с эталоном extract_lesson._is_safe_artifact_file / usage:
+    symlink-файл, symlink-родитель или выход resolve() за пределы root
+    отсекаются fail-closed.
+    """
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        rel = path.relative_to(root)
+        current = root
+        for part in rel.parts:
+            current = current / part
+            if current.is_symlink():
+                return False
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _read_regular_bounded(path: Path, limit: int) -> bytes:
+    """Прочитать обычный файл не больше limit байт (fail-closed на symlink).
+
+    lstat отсекает symlink/не-обычный файл до open; O_NOFOLLOW + O_NONBLOCK
+    закрывают гонку подмены; fstat подтверждает обычный файл. Файл больше
+    limit байт не читается целиком.
+    """
+    if path.is_symlink():
+        raise HarnessError(f"refusing symlink file: {path}")
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise HarnessError(f"refusing symlink file: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise HarnessError(f"not a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise HarnessError(f"not a regular file: {path}")
+        if st.st_size > limit:
+            raise HarnessError(f"file too large ({st.st_size} > {limit} bytes): {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > limit:
+        raise HarnessError(f"file too large (> {limit} bytes): {path}")
+    return raw
+
+
 def load_draft(path: Path) -> list[dict[str, Any]]:
     # Битый JSON: ValueError покрывает JSONDecodeError и UnicodeDecodeError
     # (невалидные байты), а также ValueError от гигантского integer-литерала;
     # RecursionError — патологическую вложенность. Всё это контролируемая
     # ошибка ввода, а не трейсбек.
     try:
-        raw = _clean_unpaired_surrogates(
-            json.loads(path.read_text(encoding="utf-8"))
+        raw_bytes = _read_regular_bounded(path, MAX_JSON_FILE_BYTES)
+        parsed = json.loads(
+            raw_bytes.decode("utf-8"),
+            parse_constant=_reject_json_constant,
         )
+        if _too_deep(parsed):
+            raise HarnessError(
+                f"draft {path} is nested deeper than {MAX_JSON_DEPTH}"
+            )
+        raw = _clean_unpaired_surrogates(parsed)
+    except HarnessError:
+        raise
     except (OSError, ValueError, RecursionError) as exc:
         raise HarnessError(f"draft {path} is not valid JSON: {exc}") from exc
     if isinstance(raw, dict):
@@ -134,9 +223,18 @@ def load_snapshot(path: Path) -> dict[str, Any]:
     # См. load_draft: ValueError (JSONDecodeError/UnicodeDecodeError/огромный
     # int) и RecursionError (вложенность) — это битый JSON, а не трейсбек.
     try:
-        raw = _clean_unpaired_surrogates(
-            json.loads(path.read_text(encoding="utf-8"))
+        raw_bytes = _read_regular_bounded(path, MAX_JSON_FILE_BYTES)
+        parsed = json.loads(
+            raw_bytes.decode("utf-8"),
+            parse_constant=_reject_json_constant,
         )
+        if _too_deep(parsed):
+            raise HarnessError(
+                f"snapshot {path} is nested deeper than {MAX_JSON_DEPTH}"
+            )
+        raw = _clean_unpaired_surrogates(parsed)
+    except HarnessError:
+        raise
     except (OSError, ValueError, RecursionError) as exc:
         raise HarnessError(f"snapshot {path} is not valid JSON: {exc}") from exc
     if (
@@ -1183,26 +1281,46 @@ def facts(
         meta_path = tmp / "meta.json"
         if not meta_path.exists():
             raise HarnessError(f"run {run_id}: artifact has no meta.json")
-        try:
-            meta = _clean_unpaired_surrogates(
-                json.loads(meta_path.read_text(encoding="utf-8"))
+        if not _is_safe_artifact_file(meta_path, tmp):
+            raise HarnessError(
+                f"run {run_id}: meta.json is not a safe regular file"
             )
-        except (OSError, ValueError, RecursionError) as exc:
-            # ValueError покрывает JSONDecodeError/UnicodeDecodeError и
-            # гигантский int; RecursionError — патологическую вложенность.
+        try:
+            meta_raw = _read_regular_bounded(meta_path, MAX_JSON_FILE_BYTES)
+        except (OSError, HarnessError) as exc:
+            raise HarnessError(
+                f"run {run_id}: cannot read meta.json: {exc}"
+            ) from exc
+        try:
+            # NaN/Infinity в meta допустимы на входе: _finite_json ниже
+            # превращает их в null (строгий JSON на выходе, PR #92).
+            meta_parsed = json.loads(meta_raw.decode("utf-8"))
+        except (ValueError, RecursionError) as exc:
+            # ValueError покрывает JSONDecodeError/UnicodeDecodeError,
+            # гигантский int и non-standard константы; RecursionError —
+            # патологическую вложенность.
             raise HarnessError(
                 f"run {run_id}: meta.json is not valid JSON: {exc}"
             ) from exc
+        if _too_deep(meta_parsed):
+            raise HarnessError(
+                f"run {run_id}: meta.json is nested deeper than {MAX_JSON_DEPTH}"
+            )
+        meta = _clean_unpaired_surrogates(meta_parsed)
         if not isinstance(meta, dict):
             raise HarnessError(f"run {run_id}: meta.json must be an object")
 
         usage_rows: list[dict[str, Any]] = []
         for path in sorted(tmp.glob("usage*.json")):
+            if not _is_safe_artifact_file(path, tmp):
+                continue
             try:
-                data = _clean_unpaired_surrogates(
-                    json.loads(path.read_text(encoding="utf-8"))
-                )
-            except (OSError, ValueError, RecursionError):
+                usage_raw = _read_regular_bounded(path, MAX_JSON_FILE_BYTES)
+                usage_parsed = json.loads(usage_raw.decode("utf-8"))
+                if _too_deep(usage_parsed):
+                    continue
+                data = _clean_unpaired_surrogates(usage_parsed)
+            except (OSError, ValueError, RecursionError, HarnessError):
                 continue
             if isinstance(data, dict):
                 usage_rows.append(
@@ -1214,10 +1332,14 @@ def facts(
                         "failure": data.get("failure"),
                     }
                 )
+        raw_attempts = meta.get("attempts")
+        if not isinstance(raw_attempts, list):
+            # attempts в артефакте не гарантированно список (int/dict/str),
+            # как и в extract_lesson._as_list — не падаем TypeError.
+            raw_attempts = []
         checks: list[dict[str, Any]] = []
-        for attempt in meta.get("attempts") or []:
+        for attempt in raw_attempts:
             if not isinstance(attempt, dict):
-                # attempts в артефакте не гарантированно список объектов.
                 continue
             if isinstance(attempt.get("verify"), list):
                 checks.extend(attempt["verify"])
@@ -1239,7 +1361,7 @@ def facts(
                     "exit": a.get("exit"),
                     "error": a.get("error"),
                 }
-                for a in (meta.get("attempts") or [])
+                for a in raw_attempts
                 if isinstance(a, dict)
             ],
             "verify_checks": checks,
