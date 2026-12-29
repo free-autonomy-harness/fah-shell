@@ -1745,16 +1745,17 @@ class SchemaParityTest(unittest.TestCase):
     ref в workflow — exact commit из fah-work main (замерженный канон), а не
     head открытого PR; отдельный CI-шаг проверяет, что он предок origin/main."""
 
-    # Текущий пин: fah-work main 9d53f71. WORK_PARITY_REF должен совпадать с
+    # Текущий пин: fah-work main 232c837. WORK_PARITY_REF должен совпадать с
     # ref в .github/workflows/test.yml (это проверяет
     # test_workflow_pin_matches_parity_contract).
-    WORK_PARITY_REF = "9d53f716f1dbb699cbb8422e024ad13e63f3d2ed"
+    WORK_PARITY_REF = "232c837a3feb17a57fb6202e11e884048a4c1a85"
     # sha256 fah-work scripts/structured_memory.py на этом коммите. Меняется
     # только вместе с реальным изменением work-копии, не при бампе ref:
-    # на 9d53f71 ttl_days-валидация принимает bool как int (=_is_int) —
-    # контент retrieval-копии изменился с 8ce5ac3.
+    # на 232c837 контент retrieval-копии изменился с 9d53f71 (fah-work #180 +
+    # #189: CONTENT_FIELDS/content_key, require_provenance, tolerant-режим
+    # load_snapshot и fail-closed supersedes только по валидным урокам).
     WORK_PARITY_SHA256 = (
-        "49a732a50dcad01c551bf849284cc1747282c23ff278ebf2075e34366ad94fc5"
+        "49a23551bb3739fd099b3489a81e2f8421d53ecc608f54ae5a94bcacc7f1d1cb"
     )
 
     def test_workflow_pin_matches_parity_contract(self) -> None:
