@@ -1711,10 +1711,9 @@ class SnapshotGcTest(MemoryHarness):
         self.assertEqual(report["gc"]["kept_by_reason"]["last_lesson_floor"], [])
 
     def test_floor_guarantees_snapshot_not_retrieval(self) -> None:
-        # LOW ревью: floor возвращает урок в снапшот, но retrieval может его
-        # не отдать. Здесь legacy-запись (схемно невалидна, поэтому не
-        # кандидат GC) с валидной датой и supersedes держит old-id вне
-        # выдачи. Задокументированное ограничение, а не гарантия retrieval.
+        # Floor возвращает урок в снапшот; retrieval отдаёт old-id: legacy-запись
+        # схемно невалидна, поэтому её supersedes не применяется (fail-closed:
+        # невалидный урок не может заместить валидный).
         self.write_snapshot(
             [
                 days_ago(400, id="old-id", ttl_days=1000),
@@ -1732,7 +1731,8 @@ class SnapshotGcTest(MemoryHarness):
         self.assertEqual(
             [item.get("id") for item in snapshot], ["old-id", "legacy"]
         )
-        self.assertEqual(MEMORY.eligible_lessons(snapshot, now=NOW), [])
+        eligible = MEMORY.eligible_lessons(snapshot, now=NOW)
+        self.assertEqual([item.get("id") for item in eligible], ["old-id"])
 
 
 class SchemaParityTest(unittest.TestCase):
