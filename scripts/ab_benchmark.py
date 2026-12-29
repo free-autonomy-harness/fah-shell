@@ -64,6 +64,7 @@ import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -423,14 +424,81 @@ def parse_subset(data: Any) -> BenchmarkSubset:
     )
 
 
+def _reject_json_constant(token: str) -> Any:
+    """Отклонить NaN/Infinity/-Infinity: вход бенчмарка — строгий JSON."""
+    raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
+
+
+def _parse_json_float(text: str) -> float:
+    """Разобрать JSON-float, только конечный (1e400 → inf → отказ).
+
+    ``parse_constant`` не ловит переполнение валидного литерала ``1e400``:
+    Python ``json.loads`` молча отдаёт ``inf``, поэтому нужен ``parse_float``
+    с проверкой ``math.isfinite`` (канон extract_lesson PR #100).
+    """
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text!r} is not allowed")
+    return value
+
+
 def _read_file_capped(path: Path, limit: int, what: str) -> bytes:
     """Прочитать локальный файл не больше ``limit`` байт (fail-closed).
 
     Читается максимум ``limit + 1`` байт: превышение (включая гонку роста
     файла после stat) ловится по длине, гигантский файл не читается целиком.
+    Symlink/не-обычный файл отклоняется до open (как в extract_lesson PR #93).
     """
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        raise BenchmarkError(
+            f"{what}: не читается файл ({path}): {exc}"
+        ) from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise BenchmarkError(f"{what}: refusing symlink file: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise BenchmarkError(f"{what}: not a regular file: {path}")
     with path.open("rb") as fh:
         raw = fh.read(limit + 1)
+    if len(raw) > limit:
+        raise BenchmarkError(
+            f"{what}: файл больше лимита {limit} байт ({path})"
+        )
+    return raw
+
+
+def _read_regular_bounded(path: Path, limit: int, what: str) -> bytes:
+    """Прочитать обычный файл не больше ``limit`` байт без symlink-гонки.
+
+    lstat отсекает symlink/не-обычный файл до open; O_NOFOLLOW + O_NONBLOCK
+    закрывают гонку подмены (symlink→ELOOP, FIFO не блокирует); fstat
+    подтверждает обычный файл. Файл больше limit байт не читается целиком
+    (как extract_lesson._read_regular_bounded, PR #93).
+    """
+    if path.is_symlink():
+        raise BenchmarkError(f"{what}: refusing symlink file: {path}")
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise BenchmarkError(f"{what}: refusing symlink file: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise BenchmarkError(f"{what}: not a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BenchmarkError(f"{what}: not a regular file: {path}")
+        if st.st_size > limit:
+            raise BenchmarkError(
+                f"{what}: файл больше лимита {limit} байт ({path})"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if len(raw) > limit:
         raise BenchmarkError(
             f"{what}: файл больше лимита {limit} байт ({path})"
@@ -441,16 +509,18 @@ def _read_file_capped(path: Path, limit: int, what: str) -> bytes:
 def _load_json_file(path: str | Path, what: str) -> Any:
     """Прочитать локальный JSON fail-closed: любая ошибка входа → BenchmarkError.
 
-    ``json.loads`` на гигантском целом числе поднимает ValueError (лимит цифр
-    int в Python 3.11+), а на глубоко вложенном документе — RecursionError.
-    Оба случая обязаны быть контролируемой ошибкой входа, а не трейсбеком;
-    JSONDecodeError (подкласс ValueError) ловится отдельно ради точного
-    сообщения, UnicodeDecodeError — до ValueError. Размер файла ограничен
-    ``MAX_JSON_FILE_BYTES`` (fail-closed, без чтения целиком).
+    Symlink/не-обычный файл и файл больше ``MAX_JSON_FILE_BYTES`` отклоняются
+    до чтения целиком (канон extract_lesson._read_regular_bounded). Строгий
+    JSON: NaN/Infinity-литералы и float-переполнение (``1e400`` → ``inf``)
+    запрещены. ``json.loads`` на гигантском целом числе поднимает ValueError
+    (лимит цифр int в Python 3.11+), а на глубоко вложенном документе —
+    RecursionError; оба случая обязаны быть контролируемой ошибкой входа, а не
+    трейсбеком. JSONDecodeError (подкласс ValueError) ловится отдельно ради
+    точного сообщения, UnicodeDecodeError — до ValueError.
     """
     file_path = Path(path)
     try:
-        raw = _read_file_capped(file_path, MAX_JSON_FILE_BYTES, what)
+        raw = _read_regular_bounded(file_path, MAX_JSON_FILE_BYTES, what)
     except FileNotFoundError as exc:
         raise BenchmarkError(f"{what}: файл не найден: {file_path}") from exc
     except BenchmarkError:
@@ -462,7 +532,11 @@ def _load_json_file(path: str | Path, what: str) -> Any:
     except UnicodeDecodeError as exc:
         raise BenchmarkError(f"{what}: не читается UTF-8 текст ({file_path}): {exc}") from exc
     try:
-        return json.loads(text)
+        return json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_json_float,
+        )
     except json.JSONDecodeError as exc:
         raise BenchmarkError(f"{what}: не читается JSON ({file_path}): {exc}") from exc
     except RecursionError as exc:
@@ -1161,10 +1235,14 @@ class JobBenchLabRunner:
         report_file: Path | None = None
         if report_path.is_file():
             try:
-                raw = _read_file_capped(
+                raw = _read_regular_bounded(
                     report_path, MAX_JSON_FILE_BYTES, "JobBenchLabRunner: lab-отчёт"
                 )
-                data = json.loads(raw.decode("utf-8"))
+                data = json.loads(
+                    raw.decode("utf-8"),
+                    parse_constant=_reject_json_constant,
+                    parse_float=_parse_json_float,
+                )
             except (OSError, ValueError, BenchmarkError) as exc:
                 raise BenchmarkError(
                     f"JobBenchLabRunner: lab-отчёт не читается ({report_path}): "
