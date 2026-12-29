@@ -533,7 +533,9 @@ class SeedAndManifestTest(LabFixture):
             {
                 "HARNESS2_JUDGE_BASE_URL": (
                     "https://user:pass@judge.example.com:8443/v1?token=secret"
-                )
+                ),
+                # Не-NVIDIA judge host: solver-ключ не fallback, нужен явный.
+                "HARNESS2_JUDGE_API_KEY": "judge-key-explicit",
             }
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

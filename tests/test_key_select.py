@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -191,6 +192,58 @@ class KeyLimitTest(unittest.TestCase):
 
     def test_no_keys_means_no_slots(self) -> None:
         self.assertEqual(keys.queue_slots("nvidia", "service", {}, CONFIG), 0)
+
+    def test_unicode_digit_limits_raise_key_selection_error(self) -> None:
+        # P4: str.isdigit()/int() принимали Unicode-цифры («²», «٢») и
+        # бросали ValueError/неверно парсили вместо KeySelectionError.
+        for bad in ("²", "٣", "１", "12²"):
+            with self.subTest(limit=bad):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "fah.config.yml"
+                    path.write_text(
+                        "providers:\n  nvidia:\n    limit: " + repr(bad) + "\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(keys.KeySelectionError):
+                        keys.load_config(path)
+                with self.assertRaises(keys.KeySelectionError):
+                    keys.per_key_limit(
+                        "nvidia",
+                        CONFIG,
+                        {"NVIDIA_API_KEY_2": "a", "HARNESS_KEY_LIMIT_NVIDIA": bad},
+                    )
+
+    def test_unicode_digit_discriminators_raise_key_selection_error(self) -> None:
+        env = {"NVIDIA_API_KEY_2": "a"}
+        for bad in ("²", "٢", "1²", "١٢"):
+            with self.subTest(discriminator=bad):
+                with self.assertRaises(keys.KeySelectionError):
+                    keys.select_key_name("nvidia", "service", bad, env, CONFIG)
+
+    def test_ascii_limits_and_discriminators_are_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fah.config.yml"
+            path.write_text(
+                "providers:\n  nvidia:\n    limit: ' 5 '\n  subq:\n    limit: 7\n",
+                encoding="utf-8",
+            )
+            loaded = keys.load_config(path)
+        self.assertEqual(loaded["providers"]["nvidia"]["limit"], 5)
+        self.assertEqual(loaded["providers"]["subq"]["limit"], 7)
+        self.assertEqual(keys.per_key_limit("nvidia", loaded, {}), 5)
+        self.assertEqual(
+            keys.per_key_limit("nvidia", loaded, {"HARNESS_KEY_LIMIT_NVIDIA": " 3 "}),
+            3,
+        )
+        env = {"NVIDIA_API_KEY_2": "a", "NVIDIA_API_KEY_4": "b"}
+        self.assertEqual(
+            keys.select_key_name("nvidia", "service", " 1 ", env, CONFIG),
+            "NVIDIA_API_KEY_4",
+        )
+        self.assertEqual(
+            keys.select_key_name("nvidia", "service", 1, env, CONFIG),
+            "NVIDIA_API_KEY_4",
+        )
 
 
 class RepoConfigTest(unittest.TestCase):

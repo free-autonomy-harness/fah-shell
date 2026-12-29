@@ -109,7 +109,29 @@ fi
 # credentials не получают; в mode=run judge-ключ экспортируется только после
 # gate-проверки ниже и только для judge-aware `harness2-check`/модельных
 # команд, а ключ solver'а (NVIDIA_API_KEY) — после check, для solver/judge/report.
-JUDGE_KEY_VALUE="${HARNESS2_JUDGE_API_KEY:-$SOLVER_KEY_VALUE}"
+#
+# Judge-ключ: явный HARNESS2_JUDGE_API_KEY приоритетен всегда. Fallback на
+# solver-ключ (Q2 NVIDIA) допустим ТОЛЬКО когда judge ходит на NVIDIA
+# integrate endpoint (lab-default https://integrate.api.nvidia.com/v1). Для
+# любого другого judge host (api.openai.com и т.п.) solver-ключ — чужой
+# секрет: без явного HARNESS2_JUDGE_API_KEY judge-гейт обязан упасть, а не
+# пройти на ключе solver'а.
+_judge_base_url="${HARNESS2_JUDGE_BASE_URL:-https://integrate.api.nvidia.com/v1}"
+# Host считаем parameter expansion без subshell/внешних команд: до снятия
+# сырых ключей не должно быть лишних дочерних процессов с env.
+_judge_host="${_judge_base_url#*://}"
+_judge_host="${_judge_host%%/*}"
+_judge_host="${_judge_host%%\?*}"
+_judge_host="${_judge_host%%#*}"
+_judge_host="${_judge_host##*@}"
+if [ -n "${HARNESS2_JUDGE_API_KEY:-}" ]; then
+  JUDGE_KEY_VALUE="$HARNESS2_JUDGE_API_KEY"
+elif [ "$_judge_host" = "integrate.api.nvidia.com" ]; then
+  JUDGE_KEY_VALUE="$SOLVER_KEY_VALUE"
+else
+  JUDGE_KEY_VALUE=""
+fi
+unset _judge_base_url _judge_host
 export -n SOLVER_KEY_VALUE JUDGE_KEY_VALUE
 for _raw_key_name in "${!NVIDIA_API_KEY@}" "${!SUBQ_API_KEY@}"; do
   unset "$_raw_key_name"
@@ -530,8 +552,10 @@ fi
 
 # mode=run: требование judge env сохраняется. Для не-Gemini судьи
 # HARNESS2_JUDGE_BASE_URL и ключ судьи нужны до любых модельных вызовов;
-# BASE_URL здесь уже имеет lab-default (NVIDIA endpoint), ключ берётся из
-# HARNESS2_JUDGE_API_KEY либо fallback на NVIDIA_API_KEY (см. начало скрипта).
+# BASE_URL здесь уже имеет lab-default (NVIDIA endpoint). Ключ берётся из
+# HARNESS2_JUDGE_API_KEY; fallback на NVIDIA_API_KEY допустим только для
+# NVIDIA integrate host (см. начало скрипта), иначе JUDGE_KEY_VALUE пуст и
+# gate ниже падает.
 case "$HARNESS2_JUDGE_MODEL" in
   gemini*) ;;
   *)
