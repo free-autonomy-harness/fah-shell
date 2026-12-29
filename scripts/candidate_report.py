@@ -67,6 +67,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -89,6 +90,19 @@ PATCH_FILE = "patch.diff"
 DECISION_FILE = "decision.md"
 JSON_NAME = "candidate_report.json"
 MARKDOWN_NAME = "candidate_report.md"
+
+# Run directories are untrusted container output: every read is bounded and
+# fail-closed.  Limits mirror the neighboring harness readers (usage.py,
+# extract_lesson.py, harness2_report.py, ab_benchmark.py) and are patchable
+# in tests: meta.json is a few hundred bytes, 4 MiB and depth 100 leave a
+# wide margin; 1 MiB covers long DECISION rationales; patches are streamed
+# in small chunks and capped at 64 MiB (memory stays flat, absurd inputs are
+# refused instead of being materialised).
+MAX_JSON_FILE_BYTES = 4 * 1024 * 1024
+MAX_JSON_DEPTH = 100
+MAX_TEXT_FILE_BYTES = 1 * 1024 * 1024
+MAX_PATCH_FILE_BYTES = 64 * 1024 * 1024
+PATCH_STREAM_CHUNK_BYTES = 64 * 1024
 
 # DECISION is a data marker at the start of a line; only the first token is
 # the decision, the rest of the line (if any) is kept in the raw text.
@@ -159,18 +173,86 @@ def _require_safe_file(path: Path, root: Path) -> None:
         raise ReportError(f"unsafe path (symlink or outside run dir): {path}")
 
 
+class _ReadTooLarge(OSError):
+    """Bounded read exceeded its byte cap (fail-closed, no full read)."""
+
+
+def _open_regular_nofollow(path: Path) -> int:
+    """Open ``path`` read-only without following symlinks or blocking on FIFOs.
+
+    Complements ``_require_safe_file`` against a symlink swap between the
+    walk check and the open: ``O_NOFOLLOW`` turns a swapped symlink into
+    ELOOP, ``O_NONBLOCK`` keeps a FIFO from blocking, and the ``fstat``
+    check confirms the opened descriptor is a regular file.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"not a regular file: {path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_bounded(path: Path, limit: int) -> bytes:
+    """Read at most ``limit`` bytes: ``limit + 1`` are requested, never more.
+
+    An oversized file is refused before its content is materialised in
+    memory, including a file that grows after a previous stat.
+    """
+    fd = _open_regular_nofollow(path)
+    with os.fdopen(fd, "rb") as fh:
+        raw = fh.read(limit + 1)
+    if len(raw) > limit:
+        raise _ReadTooLarge(f"file exceeds {limit} bytes")
+    return raw
+
+
+def _too_deep(value: Any) -> bool:
+    """True if the parsed JSON structure is nested deeper than the cap.
+
+    Iterative (no recursion) so a hostile document cannot exhaust the stack
+    here; matches the guard used by usage.py / extract_lesson.py.
+    """
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if depth > MAX_JSON_DEPTH:
+            return True
+        if isinstance(item, dict):
+            stack.extend((child, depth + 1) for child in item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend((child, depth + 1) for child in item)
+    return False
+
+
 def _read_json(path: Path, root: Path) -> Any:
     _require_safe_file(path, root)
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        raw = _read_bounded(path, MAX_JSON_FILE_BYTES)
     except FileNotFoundError as exc:
         raise ReportError(f"missing: {path}") from exc
+    except OSError as exc:
+        raise ReportError(f"unreadable {path}: {exc}") from exc
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ReportError(f"unreadable {path}: {exc}") from exc
+    try:
+        value = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ReportError(f"invalid JSON in {path}: {exc}") from exc
-    except (OSError, ValueError, RecursionError) as exc:
-        # ValueError ловит UnicodeDecodeError и лимит int (5000+ цифр),
-        # RecursionError — глубоко вложенный JSON: fail-closed без traceback.
+    except (ValueError, RecursionError) as exc:
+        # ValueError ловит лимит int (5000+ цифр), RecursionError — глубоко
+        # вложенный JSON: fail-closed без traceback.
         raise ReportError(f"unreadable {path}: {exc}") from exc
+    if _too_deep(value):
+        raise ReportError(
+            f"unreadable {path}: JSON nested deeper than {MAX_JSON_DEPTH} levels"
+        )
+    return value
 
 
 def _non_empty_str(meta: dict, key: str, where: Path) -> str:
@@ -195,21 +277,68 @@ def _verify(meta: dict, where: Path) -> dict:
     return {"verdict": verdict.strip().lower(), "attempts": attempts}
 
 
+def _stream_patch(path: Path, limit: int) -> dict:
+    """Measure and hash a patch in bounded chunks; never hold it in memory.
+
+    The returned values are byte-identical to ``len(raw)``,
+    ``len(raw.splitlines())`` and ``sha256(raw)`` for a fully read file
+    (``bytes.splitlines`` only breaks on CR/LF/CRLF).  Exceeding ``limit``
+    raises ``_ReadTooLarge`` before more than ``limit + 1`` bytes are read.
+    """
+    digest = hashlib.sha256()
+    size = 0
+    breaks = 0
+    prev_cr = False
+    last_byte: int | None = None
+    non_whitespace = False
+    fd = _open_regular_nofollow(path)
+    with os.fdopen(fd, "rb") as fh:
+        while True:
+            remaining = limit + 1 - size
+            chunk = fh.read(min(PATCH_STREAM_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > limit:
+                raise _ReadTooLarge(f"file exceeds {limit} bytes")
+            digest.update(chunk)
+            breaks += (
+                chunk.count(b"\n") + chunk.count(b"\r") - chunk.count(b"\r\n")
+            )
+            if prev_cr and chunk[:1] == b"\n":
+                # CRLF split across the chunk boundary is one line break.
+                breaks -= 1
+            prev_cr = chunk.endswith(b"\r")
+            last_byte = chunk[-1]
+            if not non_whitespace and chunk.strip():
+                non_whitespace = True
+    # bytes.splitlines() semantics: a trailing CR/LF does not open a new
+    # line, an empty file has zero lines, and all other files end with a
+    # final (possibly empty) line after the last break.
+    lines = 0 if size == 0 else breaks + (0 if last_byte in (10, 13) else 1)
+    return {
+        "bytes": size,
+        "lines": lines,
+        "sha256": digest.hexdigest(),
+        "empty": not non_whitespace,
+    }
+
+
 def _patch_summary(path: Path, root: Path) -> dict:
     """Size/hash of a candidate patch; empty patches fail closed."""
     _require_safe_file(path, root)
     try:
-        raw = path.read_bytes()
+        stats = _stream_patch(path, MAX_PATCH_FILE_BYTES)
     except FileNotFoundError as exc:
         raise ReportError(f"missing: {path}") from exc
     except OSError as exc:
         raise ReportError(f"unreadable {path}: {exc}") from exc
-    if not raw.strip():
+    if stats["empty"]:
         raise ReportError(f"empty patch: {path}")
     return {
-        "bytes": len(raw),
-        "lines": len(raw.splitlines()),
-        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": stats["bytes"],
+        "lines": stats["lines"],
+        "sha256": stats["sha256"],
     }
 
 
@@ -307,9 +436,15 @@ def read_assembler(run_dir: Path) -> dict | None:
     if decision_exists:
         _require_safe_file(decision_path, run_dir)
         try:
-            text = decision_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            notes.append(f"unreadable assembler decision: {exc}")
+            raw = _read_bounded(decision_path, MAX_TEXT_FILE_BYTES)
+        except FileNotFoundError as exc:
+            raise ReportError(f"missing: {decision_path}") from exc
+        except OSError as exc:
+            raise ReportError(f"unreadable {decision_path}: {exc}") from exc
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ReportError(f"unreadable {decision_path}: {exc}") from exc
 
     lines = text.splitlines()
     matches = [
@@ -332,13 +467,7 @@ def read_assembler(run_dir: Path) -> dict | None:
     if patch_exists:
         _require_safe_file(patch_path, run_dir)
         try:
-            raw = patch_path.read_bytes()
-            patch = {
-                "bytes": len(raw),
-                "lines": len(raw.splitlines()),
-                "sha256": hashlib.sha256(raw).hexdigest(),
-                "empty": not raw.strip(),
-            }
+            patch = _stream_patch(patch_path, MAX_PATCH_FILE_BYTES)
         except OSError as exc:
             notes.append(f"unreadable assembler patch: {exc}")
             patch_error = True

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -945,6 +946,264 @@ class CandidateReportTest(unittest.TestCase):
         captured = stdout.getvalue()
         self.assertIn("decision=", captured)
         self.assertIn("\ufffd", captured)
+
+
+class CandidateReportBoundsTest(unittest.TestCase):
+    """Bounded fail-closed reads for untrusted run-directory inputs."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.run_dir = self.base / "run"
+        self.run_dir.mkdir()
+        self.out = self.base / "out"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def run_cli(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = cr.main(["--run-dir", str(self.run_dir), "--out", str(self.out)])
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def assert_clean_exit_2(self, needle: str) -> str:
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2, stderr)
+        self.assertIn("candidate_report:", stderr)
+        self.assertIn(needle, stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertFalse(self.out.exists(), "no output may be written on failure")
+        return stderr
+
+    # --- meta.json -------------------------------------------------------
+    def test_oversized_meta_fails_closed_without_truncation(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        meta = {
+            "model": "model-a",
+            "strategy": "strategy-a",
+            "verify": {"verdict": "pass", "attempts": 0},
+            "pad": "x" * 2000,
+        }
+        _write(self.run_dir / "A" / "meta.json", json.dumps(meta))
+        with mock.patch.object(cr, "MAX_JSON_FILE_BYTES", 512):
+            stderr = self.assert_clean_exit_2("exceeds 512 bytes")
+        self.assertIn("unreadable", stderr)
+        self.assertIn("meta.json", stderr)
+
+    def test_meta_at_cap_is_accepted(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        meta_path = self.run_dir / "A" / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["pad"] = "x" * 100
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        size = meta_path.stat().st_size
+        with mock.patch.object(cr, "MAX_JSON_FILE_BYTES", size):
+            rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        self.assertTrue((self.out / "candidate_report.json").is_file())
+
+    def test_oversized_assembler_meta_fails_closed(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(self.run_dir, decision="own_version", patch="+own\n")
+        _write(
+            self.run_dir / "assembler" / "meta.json",
+            json.dumps({"model": "asm-model", "pad": "x" * 2000}),
+        )
+        with mock.patch.object(cr, "MAX_JSON_FILE_BYTES", 512):
+            self.assert_clean_exit_2("exceeds 512 bytes")
+
+    def test_deeply_nested_meta_fails_closed_without_traceback(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        # 10000 levels exceed the json parser recursion limit.
+        _write(self.run_dir / "A" / "meta.json", "[" * 10000 + "]" * 10000)
+        self.assert_clean_exit_2("unreadable")
+
+    def test_meta_over_depth_guard_fails_closed(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        # Root object is depth 1 and the leaf scalar adds one more, so
+        # MAX_JSON_DEPTH - 1 nested dicts put the leaf at MAX_JSON_DEPTH + 1.
+        nested: object = 1
+        for _ in range(cr.MAX_JSON_DEPTH - 1):
+            nested = {"n": nested}
+        _write(
+            self.run_dir / "A" / "meta.json",
+            '{"model": "m", "strategy": "s", '
+            '"verify": {"verdict": "pass", "attempts": 0}, '
+            f'"extra": {json.dumps(nested)}}}',
+        )
+        self.assert_clean_exit_2(f"nested deeper than {cr.MAX_JSON_DEPTH}")
+
+    def test_meta_at_depth_guard_is_accepted(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        # Leaf at exactly MAX_JSON_DEPTH: accepted, report unchanged.
+        nested: object = 1
+        for _ in range(cr.MAX_JSON_DEPTH - 2):
+            nested = {"n": nested}
+        _write(
+            self.run_dir / "A" / "meta.json",
+            '{"model": "m", "strategy": "s", '
+            '"verify": {"verdict": "pass", "attempts": 0}, '
+            f'"extra": {json.dumps(nested)}}}',
+        )
+        report = cr.build_report(self.run_dir)
+        self.assertEqual(report["decision"], "A")
+
+    def test_invalid_utf8_meta_fails_closed(self):
+        _candidate(self.run_dir, "B")
+        _write(self.run_dir / "A" / "patch.diff", "+x\n")
+        (self.run_dir / "A" / "meta.json").write_bytes(
+            b'{"model": "\xff", "strategy": "s", '
+            b'"verify": {"verdict": "pass", "attempts": 0}}'
+        )
+        self.assert_clean_exit_2("unreadable")
+
+    def test_invalid_utf8_assembler_meta_fails_closed(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(self.run_dir, decision="own_version", patch="+own\n")
+        (self.run_dir / "assembler" / "meta.json").write_bytes(
+            b'{"model": "asm-\xff"}'
+        )
+        self.assert_clean_exit_2("unreadable")
+
+    # --- decision.md -----------------------------------------------------
+    def test_oversized_decision_fails_closed(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(
+            self.run_dir,
+            decision="own_version",
+            rationale="r" * 2000,
+            patch="+own\n",
+        )
+        with mock.patch.object(cr, "MAX_TEXT_FILE_BYTES", 512):
+            stderr = self.assert_clean_exit_2("exceeds 512 bytes")
+        self.assertIn("decision.md", stderr)
+
+    def test_invalid_utf8_decision_fails_closed(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(self.run_dir, decision="own_version", patch="+own\n")
+        (self.run_dir / "assembler" / "decision.md").write_bytes(
+            b"DECISION: own_version\nrationale \xff\n"
+        )
+        stderr = self.assert_clean_exit_2("unreadable")
+        self.assertIn("decision.md", stderr)
+
+    def test_decision_at_cap_is_accepted(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(self.run_dir, decision="own_version", patch="+own\n")
+        decision = self.run_dir / "assembler" / "decision.md"
+        decision.write_text("DECISION: own_version\nrationale\n", encoding="utf-8")
+        size = decision.stat().st_size
+        with mock.patch.object(cr, "MAX_TEXT_FILE_BYTES", size):
+            rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        self.assertEqual(
+            json.loads((self.out / "candidate_report.json").read_text(encoding="utf-8"))[
+                "decision"
+            ],
+            "own_version",
+        )
+
+    # --- patch.diff ------------------------------------------------------
+    def test_oversized_candidate_patch_fails_closed(self):
+        _candidate(self.run_dir, "A", patch="+a\n" * 400)
+        _candidate(self.run_dir, "B")
+        with mock.patch.object(cr, "MAX_PATCH_FILE_BYTES", 512):
+            stderr = self.assert_clean_exit_2("exceeds 512 bytes")
+        self.assertIn("patch.diff", stderr)
+
+    def test_oversized_assembler_patch_is_never_trusted(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        _assembler(
+            self.run_dir,
+            decision="own_version",
+            patch="+own\n" * 400,
+        )
+        with mock.patch.object(cr, "MAX_PATCH_FILE_BYTES", 512):
+            report = cr.build_report(self.run_dir)
+        assembler = report["assembler"]
+        self.assertFalse(assembler["valid"])
+        self.assertIsNone(assembler["patch"])
+        self.assertEqual(report["decision_source"], "fallback")
+        self.assertTrue(
+            any("unreadable assembler patch" in note for note in assembler["notes"])
+        )
+        self.assertTrue(
+            any("exceeds 512 bytes" in note for note in assembler["notes"])
+        )
+
+    def test_patch_at_cap_is_measured_exactly(self):
+        _candidate(self.run_dir, "A")
+        _candidate(self.run_dir, "B")
+        raw = b"--- a/f\r\n+++ b/f\r\n@@ -1 +1 @@\r\n-old\r\n+new\r"
+        patch_path = self.run_dir / "A" / "patch.diff"
+        patch_path.write_bytes(raw)
+        with mock.patch.object(
+            cr, "MAX_PATCH_FILE_BYTES", len(raw)
+        ), mock.patch.object(cr, "PATCH_STREAM_CHUNK_BYTES", 2):
+            report = cr.build_report(self.run_dir)
+        row = next(r for r in report["candidates"] if r["name"] == "A")
+        self.assertEqual(
+            row["patch"],
+            {
+                "bytes": len(raw),
+                "lines": len(raw.splitlines()),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            },
+        )
+
+    def test_patch_stream_metrics_match_splitlines_across_chunks(self):
+        _candidate(self.run_dir, "A")
+        raw_variants = [
+            b"",
+            b"\n",
+            b"\r",
+            b"\r\n",
+            b"\n\r",
+            b"\r\r",
+            b"a\r\nb\rc\n",
+            b" \n\t\n",
+            b"a\rb\nc\r\nd\x0be\x0cf",
+            b"+line\r\n" * 50,
+        ]
+        patch_path = self.run_dir / "A" / "patch.diff"
+        for raw in raw_variants:
+            for chunk in (1, 2, 3, 7, 64):
+                with self.subTest(raw=raw, chunk=chunk):
+                    patch_path.write_bytes(raw)
+                    with mock.patch.object(cr, "PATCH_STREAM_CHUNK_BYTES", chunk):
+                        stats = cr._stream_patch(
+                            patch_path, cr.MAX_PATCH_FILE_BYTES
+                        )
+                    self.assertEqual(stats["bytes"], len(raw))
+                    self.assertEqual(stats["lines"], len(raw.splitlines()))
+                    self.assertEqual(
+                        stats["sha256"], hashlib.sha256(raw).hexdigest()
+                    )
+                    self.assertEqual(stats["empty"], not raw.strip())
+
+    def test_bounded_read_refuses_symlink_and_fifo(self):
+        target = self.base / "outside.bin"
+        target.write_bytes(b"x" * 16)
+        link = self.base / "link.bin"
+        link.symlink_to(target)
+        with self.assertRaises(OSError):
+            cr._read_bounded(link, 1024)
+        fifo = self.base / "pipe.bin"
+        os.mkfifo(fifo)
+        with self.assertRaises(OSError):
+            cr._read_bounded(fifo, 1024)
 
 
 class CandidateComparisonTest(unittest.TestCase):
