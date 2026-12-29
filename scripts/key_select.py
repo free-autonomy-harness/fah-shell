@@ -345,7 +345,9 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         ) from None
     try:
         data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+    except (OSError, yaml.YAMLError, UnicodeDecodeError, RecursionError):
+        # Битый UTF-8 (UnicodeDecodeError) и патологически вложенный YAML
+        # (RecursionError) — та же контрактная ошибка, что и битый YAML.
         raise KeySelectionError(f"{config_path.name} is not readable YAML") from None
     if data is None:
         return {}
