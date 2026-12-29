@@ -74,6 +74,18 @@ class RedirectOriginTest(unittest.TestCase):
             shell_support._origin("https://api.github.com/x"),
         )
 
+    def test_distinct_invalid_ports_are_not_same_origin(self) -> None:
+        origin_a = shell_support._origin("https://api.github.com:99999/x")
+        origin_b = shell_support._origin("https://api.github.com:88888/x")
+        canon = shell_support._origin("https://api.github.com/x")
+        self.assertNotEqual(origin_a, origin_b)
+        self.assertNotEqual(origin_a, canon)
+        self.assertNotEqual(origin_b, canon)
+
+    def test_http_to_https_same_host_drops_authorization(self) -> None:
+        headers = _redirect("http://api.github.com/a", "https://api.github.com/a")
+        self.assertNotIn("authorization", headers)
+
 
 class JsonBoundsTest(unittest.TestCase):
     def test_shell_support_request_huge_int_is_harness_error(self) -> None:

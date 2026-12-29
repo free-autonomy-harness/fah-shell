@@ -134,22 +134,22 @@ def redact_by_secret_key(
 
 # ------------------------------------------------------------------- redirect
 _DEFAULT_PORTS = {"http": 80, "https": 443}
-_INVALID_PORT = object()
 
 
-def _origin(url: str) -> tuple[str, str, object]:
+def _origin(url: str) -> tuple[str, str, int | object]:
     """(scheme, hostname, port) с нормализацией регистра/дефолтных портов.
 
-    Невалидный/вне диапазона порт даёт уникальный sentinel: такой URL
-    никогда не считается same-origin (fail-closed, без подмены дефолтом).
+    Невалидный/вне диапазона порт даёт свежий уникальный sentinel на каждый
+    вызов: два разных невалидных порта не равны ни друг другу, ни
+    каноническому origin (fail-closed, без подмены дефолтом).
     """
     parts = urllib.parse.urlsplit(url)
     try:
         port = parts.port
     except ValueError:
-        port = _INVALID_PORT
+        port = object()
     if port is None:
-        port = _DEFAULT_PORTS.get(parts.scheme.lower(), _INVALID_PORT)
+        port = _DEFAULT_PORTS.get(parts.scheme.lower(), object())
     return (parts.scheme.lower(), (parts.hostname or "").lower(), port)
 
 
