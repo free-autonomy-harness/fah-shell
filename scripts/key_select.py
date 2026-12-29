@@ -256,7 +256,9 @@ def load_fah_config(path: str | Path | None = None) -> dict:
             loaded = yaml.safe_load(fh)
         if isinstance(loaded, dict):
             data = loaded
-    except Exception:
+    except (Exception, RecursionError):
+        # RecursionError не наследует Exception; остальное (ImportError PyYAML,
+        # YAMLError, битый UTF-8) — историческое поведение {} без файла.
         data = {}
     if path is None:
         _FAH_CONFIG_CACHE = data
@@ -345,7 +347,9 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         ) from None
     try:
         data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+    except (OSError, yaml.YAMLError, UnicodeDecodeError, RecursionError):
+        # Битый UTF-8 (UnicodeDecodeError) и патологически вложенный YAML
+        # (RecursionError) — та же контрактная ошибка, что и битый YAML.
         raise KeySelectionError(f"{config_path.name} is not readable YAML") from None
     if data is None:
         return {}
