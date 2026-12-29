@@ -133,22 +133,41 @@ def redact_by_secret_key(
 
 
 # ------------------------------------------------------------------- redirect
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+_INVALID_PORT = object()
+
+
+def _origin(url: str) -> tuple[str, str, object]:
+    """(scheme, hostname, port) с нормализацией регистра/дефолтных портов.
+
+    Невалидный/вне диапазона порт даёт уникальный sentinel: такой URL
+    никогда не считается same-origin (fail-closed, без подмены дефолтом).
+    """
+    parts = urllib.parse.urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        port = _INVALID_PORT
+    if port is None:
+        port = _DEFAULT_PORTS.get(parts.scheme.lower(), _INVALID_PORT)
+    return (parts.scheme.lower(), (parts.hostname or "").lower(), port)
+
+
 class CrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Редирект на ДРУГОЙ хост — без заголовка Authorization.
+    """Редирект на ДРУГОЙ origin — без заголовка Authorization.
 
     GitHub отдаёт zip артефакта редиректом на pre-signed S3-URL; повторная
-    отправка Bearer на тот хост ломает подпись (401). На том же хосте
-    (переименование репо внутри GitHub) токен сохраняем — там редирект
-    остаётся в пределах api.github.com.
+    отправка Bearer на тот хост ломает подпись (401). На том же origin
+    (scheme + host + port: переименование репо внутри GitHub) токен
+    сохраняем; смена схемы (включая https→http на том же хосте), хоста или
+    порта снимает Authorization.
     """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is None:
             return None
-        old_host = urllib.parse.urlsplit(req.full_url).netloc
-        new_host = urllib.parse.urlsplit(newurl).netloc
-        if new_host != old_host:
+        if _origin(newurl) != _origin(req.full_url):
             new.headers.pop("Authorization", None)
             new.headers.pop("authorization", None)
         return new
@@ -322,8 +341,12 @@ class GitHub:
             return None
         try:
             return json.loads(payload)
-        except json.JSONDecodeError as exc:
-            raise HarnessError(f"invalid JSON from {url}: {payload[:300]!r}") from exc
+        except (ValueError, RecursionError) as exc:
+            # ValueError покрывает JSONDecodeError и лимит int-цифр (>4300),
+            # RecursionError — патологически вложенный JSON: доменная ошибка.
+            raise HarnessError(
+                f"invalid JSON from {url}: {redact_text(repr(payload[:300]))}"
+            ) from exc
 
     def get(self, path: str, **kwargs: Any) -> Any:
         return self._request("GET", path, **kwargs)
