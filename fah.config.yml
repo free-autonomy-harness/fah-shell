@@ -11,6 +11,7 @@ repos:
   docs: fah-docs
   connection: fah-connection
   console: fah-console
+  proxy: fah-proxy
 
 # Декларативный конфиг fah-shell: только ИМЕНА секретов, очереди и лимиты.
 # Значений секретов здесь нет и не будет.
