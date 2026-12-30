@@ -122,6 +122,20 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
 
 
+def _parse_json_float(text: str) -> float:
+    """Разобрать JSON-float только конечным (эталон extract_lesson из PR #100).
+
+    Литерал ``1e400`` валиден по RFC 8259, но ``json.loads`` разбирает его
+    в ``inf`` мимо ``parse_constant``; затем ``inf`` уезжает в снапшот или
+    карантин литералом ``Infinity`` (не строгий JSON). Переполнение — ошибка
+    ввода (ValueError), а не non-finite float в памяти.
+    """
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text!r} is not allowed")
+    return value
+
+
 def _too_deep(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
     """True, если структура вложена глубже limit (итеративно, без рекурсии)."""
     stack: list[tuple[Any, int]] = [(value, 1)]
@@ -200,6 +214,7 @@ def load_draft(path: Path) -> list[dict[str, Any]]:
         parsed = json.loads(
             raw_bytes.decode("utf-8"),
             parse_constant=_reject_json_constant,
+            parse_float=_parse_json_float,
         )
         if _too_deep(parsed):
             raise HarnessError(
@@ -227,6 +242,7 @@ def load_snapshot(path: Path) -> dict[str, Any]:
         parsed = json.loads(
             raw_bytes.decode("utf-8"),
             parse_constant=_reject_json_constant,
+            parse_float=_parse_json_float,
         )
         if _too_deep(parsed):
             raise HarnessError(
@@ -307,8 +323,25 @@ def write_text_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def _dump_strict_json(payload: Any, *, what: str) -> str:
+    """Сериализовать строгий JSON (allow_nan=False) или HarnessError.
+
+    ValueError от allow_nan=False (в payload просочился non-finite float)
+    оборачивается в HarnessError с обезличенным сообщением: контролируемый
+    fail-closed без трейсбека и без эха данных (repr числа не печатаем).
+    """
+    try:
+        return (
+            json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+        )
+    except ValueError as exc:
+        raise HarnessError(
+            f"{what}: non-finite float in payload; refusing to write non-strict JSON"
+        ) from exc
+
+
 def write_atomic(path: Path, payload: dict[str, Any]) -> None:
-    write_text_atomic(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    write_text_atomic(path, _dump_strict_json(payload, what="write_atomic"))
 
 
 def _finite_json(value: Any) -> Any:
@@ -390,15 +423,10 @@ def quarantine(
         while target.exists():
             target = directory / f"{safe}-{counter}.json"
             counter += 1
-        target.write_text(
-            json.dumps(
-                {"lesson": safe_raw, "error": safe_error},
-                indent=2,
-                ensure_ascii=False,
-            )
-            + "\n",
-            encoding="utf-8",
+        text = _dump_strict_json(
+            {"lesson": safe_raw, "error": safe_error}, what="quarantine"
         )
+        target.write_text(text, encoding="utf-8")
         written.append(str(target))
     return written
 

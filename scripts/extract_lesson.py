@@ -1003,12 +1003,13 @@ def _load_existing_draft(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     try:
+        raw_bytes = _read_regular_bounded(path, MAX_JSON_FILE_BYTES)
         raw = json.loads(
-            path.read_text(encoding="utf-8"),
+            raw_bytes.decode("utf-8"),
             parse_constant=_reject_json_constant,
             parse_float=_parse_json_float,
         )
-    except (OSError, ValueError, RecursionError) as exc:
+    except (ExtractError, OSError, ValueError, RecursionError) as exc:
         raise ExtractError(
             f"existing draft {path} is unreadable ({exc}); use --force to overwrite"
         ) from exc
