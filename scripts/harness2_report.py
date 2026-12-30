@@ -76,6 +76,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -112,6 +113,11 @@ MAX_MISSING_CRITERIA = 20
 MAX_CRITERION_LEN = 240
 MAX_LOG_SCAN_BYTES = 4 * 1024 * 1024  # per log/trajectory file
 MAX_JSON_SCAN_BYTES = 4 * 1024 * 1024  # per JSON artifact file
+# --redact-file обрабатывает стадированные копии solver/judge/report-логов и
+# манифеста (run-derived). 8 МиБ — тот же предел, что
+# ab_benchmark.MAX_LAB_OUTPUT_BYTES для stdout/stderr lab-вызова: файл больше
+# лимита не читается целиком и не перезаписывается (fail-closed, rc 2).
+MAX_REDACT_FILE_BYTES = 8 * 1024 * 1024
 
 _SECRET_NAME_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", re.IGNORECASE)
 # Lone surrogates из JSON-escape ("\ud800") валидны для json.loads, но не
@@ -225,6 +231,44 @@ def _contains_secret(text: str, secrets: list[str]) -> bool:
     return False
 
 
+class _BoundedReadError(OSError):
+    """Bounded regular-file read refused the path (symlink/non-regular/oversize)."""
+
+
+def _read_regular_bounded(path: Path, limit: int) -> bytes:
+    """Read a regular file of at most ``limit`` bytes (fail-closed on symlink).
+
+    Mirrors extract_lesson._read_regular_bounded / candidate_report._read_bounded:
+    lstat rejects symlink/non-regular files before open; O_NOFOLLOW + O_NONBLOCK
+    close the swap race (symlink→ELOOP, FIFO does not block); fstat confirms a
+    regular descriptor; at most ``limit + 1`` bytes are requested.
+    """
+    if path.is_symlink():
+        raise _BoundedReadError(f"refusing symlink file: {path}")
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise _BoundedReadError(f"refusing symlink file: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise _BoundedReadError(f"not a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise _BoundedReadError(f"not a regular file: {path}")
+        if st.st_size > limit:
+            raise _BoundedReadError(f"file too large ({st.st_size} > {limit} bytes): {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > limit:
+        raise _BoundedReadError(f"file too large (> {limit} bytes): {path}")
+    return raw
+
+
 def redact_file(path: Path) -> int:
     """Rewrite `path` in place with secrets masked; returns number of secrets.
 
@@ -232,7 +276,7 @@ def redact_file(path: Path) -> int:
     value is an error rather than a best-effort redaction: callers use this
     function as a fail-closed gate for CI artifacts.
     """
-    raw = path.read_bytes()
+    raw = _read_regular_bounded(path, MAX_REDACT_FILE_BYTES)
     text = raw.decode("utf-8", errors="replace")
     secrets = collect_secrets()
     redacted = redact_text(text, secrets)

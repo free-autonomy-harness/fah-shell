@@ -473,6 +473,49 @@ class Harness2ReportTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     hr.redact_file(log)
 
+    def test_redact_file_oversized_fails_closed_and_leaves_file(self):
+        body = f"key is {SECRET}\n"
+        log = _write(self.root / "judge.log", body)
+        with mock.patch.dict(os.environ, {"HARNESS2_JUDGE_API_KEY": SECRET}, clear=True):
+            with mock.patch.object(hr, "MAX_REDACT_FILE_BYTES", 8):
+                with self.assertRaises(OSError):
+                    hr.redact_file(log)
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    rc = hr.main(["--redact-file", str(log)])
+        self.assertEqual(rc, 2)
+        self.assertIn("redact-file failed", err_buf.getvalue())
+        self.assertNotIn("Traceback", err_buf.getvalue())
+        # Файл не перезаписан частично отредактированным префиксом.
+        self.assertEqual(log.read_text(encoding="utf-8"), body)
+
+    def test_redact_file_rejects_symlink_without_touching_target(self):
+        target = _write(self.root / "real.log", f"key is {SECRET}\n")
+        link = self.root / "linked.log"
+        link.symlink_to(target)
+        with mock.patch.dict(os.environ, {"HARNESS2_JUDGE_API_KEY": SECRET}, clear=True):
+            with self.assertRaises(OSError):
+                hr.redact_file(link)
+        self.assertIn(SECRET, target.read_text(encoding="utf-8"))
+
+    def test_redact_file_at_limit_is_byte_identical_rewrite(self):
+        body = f"key is {SECRET}\nplain line\n"
+        log = _write(self.root / "judge.log", body)
+        size = len(body.encode("utf-8"))
+        with mock.patch.dict(os.environ, {"HARNESS2_JUDGE_API_KEY": SECRET}, clear=True):
+            with mock.patch.object(hr, "MAX_REDACT_FILE_BYTES", size):
+                hr.redact_file(log)
+        content = log.read_text(encoding="utf-8")
+        self.assertNotIn(SECRET, content)
+        self.assertIn("plain line", content)
+        # Ровно на лимите без секретов — файл не меняется побайтово.
+        clean_body = "plain line\n"
+        clean = _write(self.root / "clean.log", clean_body)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch.object(hr, "MAX_REDACT_FILE_BYTES", len(clean_body.encode("utf-8"))):
+                hr.redact_file(clean)
+        self.assertEqual(clean.read_bytes(), clean_body.encode("utf-8"))
+
     # --- wall clock -----------------------------------------------------------
     def test_wall_seconds_from_trajectory_timestamps(self):
         traj = _write(

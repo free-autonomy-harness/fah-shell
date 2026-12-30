@@ -173,6 +173,9 @@ def _parse_json_text(text: str, where: str) -> Any:
 
 MAX_INPUT_FILE_BYTES = 4 * 1024 * 1024
 
+#: Pre-existing report outputs (run-derived) cap for the rollback baseline read.
+MAX_REPORT_FILE_BYTES = 4 * 1024 * 1024
+
 
 def _read_regular_bounded(path: Path, limit: int | None = None) -> bytes:
     if limit is None:
@@ -809,6 +812,19 @@ def _restore_file(path: Path, old: bytes | None) -> None:
         pass
 
 
+def _read_old_output(path: Path) -> bytes | None:
+    """Bounded read of a pre-existing report output; None = no baseline.
+
+    Old report files are candidate/run-derived: symlink, non-regular or
+    oversized (> MAX_REPORT_FILE_BYTES) files fall into the existing "no
+    baseline" path (None) instead of crashing or comparing a prefix.
+    """
+    try:
+        return _read_regular_bounded(path, MAX_REPORT_FILE_BYTES)
+    except OSError:
+        return None
+
+
 def write_outputs(report: dict, out_dir: Path) -> tuple[Path, Path]:
     """Write both artifacts as a pair; a failure never leaves a partial pair.
 
@@ -827,8 +843,8 @@ def write_outputs(report: dict, out_dir: Path) -> tuple[Path, Path]:
         json_text = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
         markdown_text = render_markdown(report) + "\n"
         out_dir.mkdir(parents=True, exist_ok=True)
-        json_old = json_path.read_bytes() if json_path.is_file() else None
-        markdown_old = markdown_path.read_bytes() if markdown_path.is_file() else None
+        json_old = _read_old_output(json_path)
+        markdown_old = _read_old_output(markdown_path)
         json_tmp.write_text(json_text, encoding="utf-8")
         markdown_tmp.write_text(markdown_text, encoding="utf-8")
         os.replace(json_tmp, json_path)
