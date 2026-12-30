@@ -118,7 +118,9 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -129,6 +131,8 @@ if str(ROOT) not in sys.path:
 
 from scripts.ab_quality import (  # noqa: E402
     COST_UNKNOWN,
+    parse_patch_text,
+    _ENTRY_KEYS,
     _entry_from_loaded,
     bool_from_sources,
     bool_or_none,
@@ -137,10 +141,7 @@ from scripts.ab_quality import (  # noqa: E402
     int_from_sources,
     int_or_none,
     list_from_sources,
-    load_dry_run_entries,
-    load_json_any,
     patch_size_from_sources,
-    patch_stats_from_dir,
     pr_from_sources,
     regression_from,
     review_passed_from_sources,
@@ -283,12 +284,73 @@ def _is_finite_number(value: Any) -> bool:
         return False
 
 
+MAX_ARTIFACT_FILE_BYTES = 4 * 1024 * 1024
+
+
+def _read_regular_bounded(path: Path, limit: int | None = None) -> bytes:
+    if limit is None:
+        limit = MAX_ARTIFACT_FILE_BYTES
+    """Прочитать обычный файл не больше limit байт (fail-closed на symlink/FIFO).
+
+    Канон extract_lesson/_read_regular_bounded: lstat отсекает symlink и
+    не-обычные файлы до open, O_NOFOLLOW|O_NONBLOCK закрывают гонку подмены,
+    fstat подтверждает обычный файл, размер ограничен до чтения целиком.
+    """
+    if path.is_symlink():
+        raise OSError(f"refusing symlink file: {path}")
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(f"refusing symlink file: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"not a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        if st.st_size > limit:
+            raise OSError(f"file too large ({st.st_size} > {limit} bytes): {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > limit:
+        raise OSError(f"file too large (> {limit} bytes): {path}")
+    return raw
+
+
 def load_json(path: Path) -> dict[str, Any]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_regular_bounded(path).decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _load_json_any_safe(path: Path) -> Any:
+    """JSON любого типа через bounded/symlink-safe чтение; ошибка → None."""
+    try:
+        return json.loads(_read_regular_bounded(path).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return None
+
+
+def _patch_stats_from_dir_safe(run_dir: Path) -> tuple[int | None, list[str] | None]:
+    """(patch_size, patch_files) из patch.diff/patch прогона; symlink/лимит
+    отклоняются до чтения (канон patch_stats_from_dir из ab_quality)."""
+    for name in ("patch.diff", "patch"):
+        path = Path(run_dir) / name
+        try:
+            raw = _read_regular_bounded(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None, None
+        return parse_patch_text(raw.decode("utf-8", errors="replace"))
+    return None, None
 
 
 def strip_run_summary(body: str) -> str:
@@ -355,7 +417,7 @@ def load_pairs(path: Path | None, strict: bool = False) -> dict[str, str]:
             raise ValueError(f"--pairs: файл не найден: {path}")
         return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(_read_regular_bounded(path).decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         if strict:
             raise ValueError(f"--pairs: не читается JSON ({path}): {exc}") from exc
@@ -386,7 +448,7 @@ def load_batch_index(path: Path | None, strict: bool = False) -> dict[str, Any]:
             raise ValueError(f"--batch-report: файл не найден: {path}")
         return empty
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_regular_bounded(path).decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         if strict:
             raise ValueError(f"--batch-report: не читается JSON ({path}): {exc}") from exc
@@ -439,6 +501,27 @@ def load_batch_index(path: Path | None, strict: bool = False) -> dict[str, Any]:
     return index
 
 
+def _load_dry_run_entries_safe(artifact_dir: Path) -> dict[str, dict[str, Any]]:
+    """Общий dry_run_prs.json через bounded/symlink-safe чтение (как
+    load_dry_run_entries из ab_quality, но с лимитом и отказом symlink/FIFO)."""
+    candidate = artifact_dir / "dry_run_prs.json"
+    data = _load_json_any_safe(candidate)
+    entries: dict[str, dict[str, Any]] = {}
+    if isinstance(data, dict):
+        mapping = {str(k): v for k, v in data.items() if isinstance(v, dict)}
+        if mapping and len(mapping) == len(data):
+            entries = mapping
+        elif isinstance(data.get("run"), str) and any(
+            key in data for key in _ENTRY_KEYS
+        ):
+            entries[str(data["run"])] = data
+    elif isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and isinstance(item.get("run"), str) and item["run"].strip():
+                entries[item["run"]] = item
+    return entries
+
+
 def load_arms(path: Path | None, strict: bool = False) -> dict[str, list[str]]:
     """JSON ``run -> [features]`` из --arms (альтернатива --batch-report)."""
     if not path:
@@ -448,7 +531,7 @@ def load_arms(path: Path | None, strict: bool = False) -> dict[str, list[str]]:
             raise ValueError(f"--arms: файл не найден: {path}")
         return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(_read_regular_bounded(path).decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         if strict:
             raise ValueError(f"--arms: не читается JSON ({path}): {exc}") from exc
@@ -545,8 +628,12 @@ def baseline_prompt_check(
     violations: list[str] = []
     pairs = pairs or {}
     pair_prompts: dict[str, dict[str, str]] = {}  # pair_id -> {run: digest}
-    for run_dir in sorted(p for p in artifact_dir.iterdir() if p.is_dir()):
-        if not (run_dir / "meta.json").exists():
+    for run_dir in sorted(
+        p for p in artifact_dir.iterdir()
+        if p.is_dir() and not p.is_symlink()
+    ):
+        meta_path = run_dir / "meta.json"
+        if meta_path.is_symlink() or not meta_path.is_file():
             continue  # не прогон — пропускаем, как и summarize_run
         name = run_dir.name
         memory = load_json(run_dir / "memory.json")
@@ -564,13 +651,18 @@ def baseline_prompt_check(
                 f"playbook={memory.get('playbook')!r})"
             )
         prompt = run_dir / "prompt.txt"
-        if not prompt.is_file():
+        if prompt.is_symlink() or not prompt.is_file():
             violations.append(f"{name}: prompt.txt missing in artifact")
             continue
         pair_id = pairs.get(name) or pair_from_name(name)
         if not pair_id:
             continue  # baseline без пары: сверять не с чем
-        digest = hashlib.sha256(prompt.read_bytes()).hexdigest()
+        try:
+            prompt_bytes = _read_regular_bounded(prompt)
+        except OSError:
+            violations.append(f"{name}: prompt.txt unreadable in artifact")
+            continue
+        digest = hashlib.sha256(prompt_bytes).hexdigest()
         pair_prompts.setdefault(pair_id, {})[name] = digest
     for pair_id, runs in sorted(pair_prompts.items()):
         ref_digest = None
@@ -689,7 +781,7 @@ def _int_unknown(value: Any) -> int | None:
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -1023,13 +1115,13 @@ def summarize_run(
     if oc:
         sources.append(oc)
     ab_entry = _entry_from_loaded(
-        load_json_any(run_dir / "ab_report.json") if (run_dir / "ab_report.json").is_file() else None,
+        _load_json_any_safe(run_dir / "ab_report.json"),
         run_dir.name,
     )
     if ab_entry:
         sources.append(ab_entry)
     per_run_dry = _entry_from_loaded(
-        load_json_any(run_dir / "dry_run_prs.json") if (run_dir / "dry_run_prs.json").is_file() else None,
+        _load_json_any_safe(run_dir / "dry_run_prs.json"),
         run_dir.name,
     )
     if per_run_dry:
@@ -1060,7 +1152,7 @@ def summarize_run(
     ]
     verify_agent = combine_tristate(verify_values) if verify_values else None
 
-    computed_patch_size, computed_patch_files = patch_stats_from_dir(run_dir)
+    computed_patch_size, computed_patch_files = _patch_stats_from_dir_safe(run_dir)
     patch_size = (
         computed_patch_size
         if computed_patch_size is not None
@@ -1234,7 +1326,9 @@ def build_report(
                 raise ValueError(f"--outcomes: файл не найден: {outcomes_path}")
         else:
             try:
-                raw = json.loads(outcomes_path.read_text(encoding="utf-8"))
+                raw = json.loads(
+                    _read_regular_bounded(outcomes_path).decode("utf-8")
+                )
             except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
                 if strict:
                     raise ValueError(
@@ -1251,9 +1345,12 @@ def build_report(
     pairs = load_pairs(pairs_path, strict=strict)
     batch = load_batch_index(batch_report_path, strict=strict)
     arms = load_arms(arms_path, strict=strict)
-    dry_run_entries = load_dry_run_entries(artifact_dir)
+    dry_run_entries = _load_dry_run_entries_safe(artifact_dir)
     rows: list[dict[str, Any]] = []
-    for run_dir in sorted(p for p in artifact_dir.iterdir() if p.is_dir()):
+    for run_dir in sorted(
+        p for p in artifact_dir.iterdir()
+        if p.is_dir() and not p.is_symlink()
+    ):
         row = summarize_run(
             run_dir, outcomes, dry_run_entries.get(run_dir.name), batch, arms
         )

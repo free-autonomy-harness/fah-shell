@@ -86,7 +86,10 @@ def numbered_index(provider: str, name: str) -> int | None:
     match = _KEY_RE[kind].fullmatch(name or "")
     if not match:
         return None
-    index = int(match.group(1))
+    try:
+        index = int(match.group(1))
+    except ValueError:
+        return None
     return index if index >= _MIN_INDEX[kind] else None
 
 
@@ -345,9 +348,10 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         ) from None
     try:
         data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError, UnicodeDecodeError, RecursionError):
-        # Битый UTF-8 (UnicodeDecodeError) и патологически вложенный YAML
-        # (RecursionError) — та же контрактная ошибка, что и битый YAML.
+    except (OSError, yaml.YAMLError, UnicodeDecodeError, RecursionError, ValueError):
+        # Битый UTF-8 (UnicodeDecodeError), патологически вложенный YAML
+        # (RecursionError) и int-литерал >4300 цифр (ValueError от int()) —
+        # та же контрактная ошибка, что и битый YAML.
         raise KeySelectionError(f"{config_path.name} is not readable YAML") from None
     if data is None:
         return {}
@@ -378,20 +382,46 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     return {"providers": providers}
 
 
+def _safe_repr(value: Any) -> str:
+    """repr для текста ошибки, устойчивый к огромным int.
+
+    repr/str int длиннее int_max_str_digits (4300 цифр) кидают сырой
+    ValueError; контракт key_select — только KeySelectionError.
+    """
+    try:
+        return repr(value)
+    except ValueError:
+        if isinstance(value, int):
+            return f"<int ~{value.bit_length()} bits>"
+        return f"<{type(value).__name__}>"
+
+
 def _positive_int(value: Any, field: str) -> int:
     if isinstance(value, bool):
-        raise KeySelectionError(f"{field} must be a positive integer, got {value!r}")
+        raise KeySelectionError(
+            f"{field} must be a positive integer, got {_safe_repr(value)}"
+        )
     if isinstance(value, int):
         number = value
     elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
         # Только ASCII-цифры: str.isdigit()/int() принимают Unicode-цифры
         # (например «²» или арабо-индийские), что даёт ValueError вместо
-        # контрактного KeySelectionError.
-        number = int(value.strip())
+        # контрактного KeySelectionError. Строка из >4300 цифр — та же
+        # контрактная ошибка, а не сырой ValueError от CPython.
+        try:
+            number = int(value.strip())
+        except ValueError:
+            raise KeySelectionError(
+                f"{field} must be a positive integer, got {value[:32]!r}"
+            ) from None
     else:
-        raise KeySelectionError(f"{field} must be a positive integer, got {value!r}")
+        raise KeySelectionError(
+            f"{field} must be a positive integer, got {_safe_repr(value)}"
+        )
     if number < 1:
-        raise KeySelectionError(f"{field} must be a positive integer, got {number}")
+        raise KeySelectionError(
+            f"{field} must be a positive integer, got {_safe_repr(number)}"
+        )
     return number
 
 
@@ -480,19 +510,29 @@ def select_key_name(
 
 def _discriminator(value: int | str) -> int:
     if isinstance(value, bool):
-        raise KeySelectionError(f"discriminator must be an integer, got {value!r}")
+        raise KeySelectionError(
+            f"discriminator must be an integer, got {_safe_repr(value)}"
+        )
     if isinstance(value, int):
         number = value
     elif isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value.strip()):
         # ASCII-only: int() принимает Unicode-цифры (например «٢»), а «²»
-        # даёт ValueError; контракт — всегда KeySelectionError.
-        number = int(value.strip())
+        # даёт ValueError; контракт — всегда KeySelectionError. Строка из
+        # >4300 цифр — та же контрактная ошибка, а не сырой ValueError.
+        try:
+            number = int(value.strip())
+        except ValueError:
+            raise KeySelectionError(
+                f"discriminator must be an integer, got {value[:32]!r}"
+            ) from None
     else:
         raise KeySelectionError(
-            f"discriminator must be an integer, got {value!r}"
+            f"discriminator must be an integer, got {_safe_repr(value)}"
         )
     if number < 0:
-        raise KeySelectionError(f"discriminator must be >= 0, got {number}")
+        raise KeySelectionError(
+            f"discriminator must be >= 0, got {_safe_repr(number)}"
+        )
     return number
 
 

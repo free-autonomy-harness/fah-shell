@@ -119,7 +119,10 @@ def scan_runs(artifact_dir: Path) -> tuple[list[dict[str, Any]], dict[str, int]]
     """Разобрать подкаталоги прогонов: список проб + счётчики для отчёта."""
     probes: list[dict[str, Any]] = []
     stats = {"runs": 0, "runs_without_meta": 0, "non_probe_runs": 0}
-    for run_dir in sorted(p for p in artifact_dir.iterdir() if p.is_dir()):
+    for run_dir in sorted(
+        p for p in artifact_dir.iterdir()
+        if p.is_dir() and not p.is_symlink()
+    ):
         if not load_json(run_dir / "meta.json"):
             stats["runs_without_meta"] += 1
             continue

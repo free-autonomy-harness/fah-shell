@@ -37,6 +37,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import stat
 import statistics
 import sys
 from datetime import datetime, timezone
@@ -58,6 +60,44 @@ DEFAULT_MIN_PAIRS = 50
 # из канона ab_support — здесь локальных дублей regex'ов нет.
 
 
+MAX_REPORT_FILE_BYTES = 4 * 1024 * 1024
+
+
+def _read_regular_bounded(path: Path, limit: int | None = None) -> bytes:
+    if limit is None:
+        limit = MAX_REPORT_FILE_BYTES
+    """Прочитать обычный файл не больше limit байт (fail-closed на symlink/FIFO).
+
+    Канон extract_lesson/harness_bench: lstat отсекает symlink и не-обычные
+    файлы до open, O_NOFOLLOW|O_NONBLOCK закрывают гонку подмены, fstat
+    подтверждает обычный файл, размер ограничен до чтения целиком.
+    """
+    if path.is_symlink():
+        raise OSError(f"refusing symlink file: {path}")
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(f"refusing symlink file: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"not a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        if st.st_size > limit:
+            raise OSError(f"file too large ({st.st_size} > {limit} bytes): {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > limit:
+        raise OSError(f"file too large (> {limit} bytes): {path}")
+    return raw
+
+
 def redact_payload(obj: Any) -> Any:
     """Рекурсивный redaction произвольной JSON-структуры."""
     if isinstance(obj, str):
@@ -77,8 +117,12 @@ def discover_reports(paths: list[str]) -> list[Path]:
     for raw in paths:
         path = Path(raw)
         candidates: list[Path] = []
+        if path.is_symlink():
+            raise OSError(f"refusing symlink path: {path}")
         if path.is_dir():
-            candidates = sorted(path.rglob(REPORT_GLOB))
+            candidates = sorted(
+                c for c in path.rglob(REPORT_GLOB) if not c.is_symlink()
+            )
         elif path.is_file():
             candidates = [path]
         else:
@@ -95,7 +139,7 @@ def discover_reports(paths: list[str]) -> list[Path]:
 def load_report(path: Path) -> dict[str, Any] | None:
     """Прочитать отчёт; None — если это не JSON-объект с массивом pairs."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_regular_bounded(path).decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("pairs"), list):
@@ -196,6 +240,36 @@ def num(value: Any) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return parsed if math.isfinite(parsed) else None
+
+
+def _finite_sum(values: list[float]) -> float | None:
+    """Сумма конечных чисел; переполнение float → None (unknown, не inf)."""
+    if not values:
+        return None
+    try:
+        total = math.fsum(values)
+    except OverflowError:
+        return None
+    return total if math.isfinite(total) else None
+
+
+def _int_sum_or_zero(values: list[float], total: float | None) -> int | None:
+    """Целочисленная сумма: пустой список → 0 (как на базе), переполнение → None."""
+    if not values:
+        return 0
+    return int(total) if total is not None else None
+
+
+def _finite_stat(value: Any, digits: int) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return round(parsed, digits)
 
 
 def normalize_status(result: dict[str, Any] | None, entry_status: Any, report_status: Any) -> str:
@@ -303,8 +377,15 @@ def mode_stats(states: list[dict[str, Any]], mode: str, comparable: list[dict[st
         out: list[int] = []
         for result in results:
             value = int_or_none(result.get(field))
-            if value is not None:
-                out.append(value)
+            if value is None:
+                continue
+            try:
+                float(value)
+            except OverflowError:
+                # int вне диапазона float (10**400): агрегаты/JSON не обязаны
+                # падать на таком значении — это unknown, как non-finite.
+                continue
+            out.append(value)
         return out
 
     wall = values("wall_s")
@@ -347,16 +428,32 @@ def mode_stats(states: list[dict[str, Any]], mode: str, comparable: list[dict[st
     stats["comparable_pairs"] = len(comparable)
     stats["success_pr"] = sum(1 for result in results if result.get("pr") is not None)
     stats["success_pr_rate"] = round(stats["success_pr"] / len(results), 4) if results else None
-    stats["attempts_sum"] = int(sum(attempts)) if attempts else 0
-    stats["attempts_avg"] = round(sum(attempts) / len(attempts), 2) if attempts else None
-    stats["wall_s_avg"] = round(sum(wall) / len(wall), 1) if wall else None
-    stats["wall_s_median"] = round(statistics.median(wall), 1) if wall else None
+    attempts_total = _finite_sum(attempts)
+    stats["attempts_sum"] = _int_sum_or_zero(attempts, attempts_total)
+    stats["attempts_avg"] = (
+        _finite_stat(attempts_total / len(attempts), 2)
+        if attempts and attempts_total is not None else None
+    )
+    wall_total = _finite_sum(wall)
+    stats["wall_s_avg"] = (
+        _finite_stat(wall_total / len(wall), 1)
+        if wall and wall_total is not None else None
+    )
+    stats["wall_s_median"] = _finite_stat(statistics.median(wall), 1) if wall else None
     stats["wall_s_count"] = len(wall)
-    stats["cost_usd_sum"] = round(sum(cost), 6) if cost else None
-    stats["cost_usd_avg"] = round(sum(cost) / len(cost), 6) if cost else None
+    cost_total = _finite_sum(cost)
+    stats["cost_usd_sum"] = _finite_stat(cost_total, 6) if cost_total is not None else None
+    stats["cost_usd_avg"] = (
+        _finite_stat(cost_total / len(cost), 6)
+        if cost and cost_total is not None else None
+    )
     stats["cost_usd_count"] = len(cost)
-    stats["lessons_sum"] = int(sum(lessons)) if lessons else 0
-    stats["lessons_avg"] = round(sum(lessons) / len(lessons), 2) if lessons else None
+    lessons_total = _finite_sum(lessons)
+    stats["lessons_sum"] = _int_sum_or_zero(lessons, lessons_total)
+    stats["lessons_avg"] = (
+        _finite_stat(lessons_total / len(lessons), 2)
+        if lessons and lessons_total is not None else None
+    )
     stats["lessons_count"] = len(lessons)
     # Quality (#208): доли только по известным исходам; "unknown"-строки и
     # None в знаменатель не попадают (num()/bool-проверки их отсекают).
@@ -373,11 +470,14 @@ def mode_stats(states: list[dict[str, Any]], mode: str, comparable: list[dict[st
     stats["merge_rate"] = (
         round(stats["merge_count"] / len(merge_known), 4) if merge_known else None
     )
+    patch_total = _finite_sum([float(v) for v in patch_sizes])
     stats["patch_size_avg"] = (
-        round(sum(patch_sizes) / len(patch_sizes), 2) if patch_sizes else None
+        _finite_stat(patch_total / len(patch_sizes), 2)
+        if patch_sizes and patch_total is not None else None
     )
     stats["patch_size_count"] = len(patch_sizes)
-    stats["retries_sum"] = int(sum(retries)) if retries else None
+    retries_total = _finite_sum([float(v) for v in retries])
+    stats["retries_sum"] = int(retries_total) if retries_total is not None else None
     stats["retries_known"] = len(retries)
     stats["regression_files_total"] = (
         sum(len(items) for items in regression_lists) if regression_lists else None
@@ -391,7 +491,13 @@ def delta_value(retrieved: Any, baseline: Any) -> Any:
         return None
     if isinstance(retrieved, int) and isinstance(baseline, int):
         return retrieved - baseline
-    return round(float(retrieved) - float(baseline), 6)
+    try:
+        value = float(retrieved) - float(baseline)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return round(value, 6)
 
 
 def choose_winner(baseline: dict[str, Any], retrieved: dict[str, Any], comparable: int, min_pairs: int) -> tuple[str, str]:
@@ -559,14 +665,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         result = compare(args.paths, min_pairs=args.min_pairs)
-    except OSError as exc:
+        if args.format == "md":
+            text = format_md(result)
+        else:
+            text = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    except (OSError, ValueError) as exc:
         print(redact_text(f"ошибка: {exc}"), file=sys.stderr)
         return 2
-
-    if args.format == "md":
-        text = format_md(result)
-    else:
-        text = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     if args.out:
         try:
             Path(args.out).write_text(text, encoding="utf-8")

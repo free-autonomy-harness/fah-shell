@@ -60,6 +60,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -170,12 +171,52 @@ def _parse_json_text(text: str, where: str) -> Any:
         raise ReportError(f"invalid JSON in {where}: {exc}") from exc
 
 
+MAX_INPUT_FILE_BYTES = 4 * 1024 * 1024
+
+
+def _read_regular_bounded(path: Path, limit: int | None = None) -> bytes:
+    if limit is None:
+        limit = MAX_INPUT_FILE_BYTES
+    """Прочитать обычный файл не больше limit байт (fail-closed на symlink/FIFO).
+
+    Канон extract_lesson/_read_regular_bounded: lstat отсекает symlink и
+    не-обычные файлы до open, O_NOFOLLOW|O_NONBLOCK закрывают гонку подмены,
+    fstat подтверждает обычный файл, размер ограничен до чтения целиком.
+    """
+    if path.is_symlink():
+        raise OSError(f"refusing symlink file: {path}")
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(f"refusing symlink file: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"not a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        if st.st_size > limit:
+            raise OSError(f"file too large ({st.st_size} > {limit} bytes): {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > limit:
+        raise OSError(f"file too large (> {limit} bytes): {path}")
+    return raw
+
+
 def _read_json(path: Path) -> Any:
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = _read_regular_bounded(path).decode("utf-8")
     except FileNotFoundError as exc:
         raise ReportError(f"missing: {path}") from exc
-    except (OSError, UnicodeDecodeError) as exc:
+    except UnicodeDecodeError as exc:
+        raise ReportError(f"unreadable {path}: {exc}") from exc
+    except OSError as exc:
         raise ReportError(f"unreadable {path}: {exc}") from exc
     return _parse_json_text(raw, str(path))
 
