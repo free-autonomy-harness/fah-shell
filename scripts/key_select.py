@@ -382,9 +382,25 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     return {"providers": providers}
 
 
+def _safe_repr(value: Any) -> str:
+    """repr для текста ошибки, устойчивый к огромным int.
+
+    repr/str int длиннее int_max_str_digits (4300 цифр) кидают сырой
+    ValueError; контракт key_select — только KeySelectionError.
+    """
+    try:
+        return repr(value)
+    except ValueError:
+        if isinstance(value, int):
+            return f"<int ~{value.bit_length()} bits>"
+        return f"<{type(value).__name__}>"
+
+
 def _positive_int(value: Any, field: str) -> int:
     if isinstance(value, bool):
-        raise KeySelectionError(f"{field} must be a positive integer, got {value!r}")
+        raise KeySelectionError(
+            f"{field} must be a positive integer, got {_safe_repr(value)}"
+        )
     if isinstance(value, int):
         number = value
     elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
@@ -399,9 +415,13 @@ def _positive_int(value: Any, field: str) -> int:
                 f"{field} must be a positive integer, got {value[:32]!r}"
             ) from None
     else:
-        raise KeySelectionError(f"{field} must be a positive integer, got {value!r}")
+        raise KeySelectionError(
+            f"{field} must be a positive integer, got {_safe_repr(value)}"
+        )
     if number < 1:
-        raise KeySelectionError(f"{field} must be a positive integer, got {number}")
+        raise KeySelectionError(
+            f"{field} must be a positive integer, got {_safe_repr(number)}"
+        )
     return number
 
 
@@ -490,7 +510,9 @@ def select_key_name(
 
 def _discriminator(value: int | str) -> int:
     if isinstance(value, bool):
-        raise KeySelectionError(f"discriminator must be an integer, got {value!r}")
+        raise KeySelectionError(
+            f"discriminator must be an integer, got {_safe_repr(value)}"
+        )
     if isinstance(value, int):
         number = value
     elif isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value.strip()):
@@ -505,10 +527,12 @@ def _discriminator(value: int | str) -> int:
             ) from None
     else:
         raise KeySelectionError(
-            f"discriminator must be an integer, got {value!r}"
+            f"discriminator must be an integer, got {_safe_repr(value)}"
         )
     if number < 0:
-        raise KeySelectionError(f"discriminator must be >= 0, got {number}")
+        raise KeySelectionError(
+            f"discriminator must be >= 0, got {_safe_repr(number)}"
+        )
     return number
 
 

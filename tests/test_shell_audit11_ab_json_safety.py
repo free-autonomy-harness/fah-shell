@@ -206,6 +206,45 @@ class AbCompareAudit11Test(unittest.TestCase):
         self.assertIsNone(parsed["baseline"]["wall_s_avg"])
         self.assertIsNone(parsed["baseline"]["cost_usd_sum"])
 
+    def test_empty_mode_stats_sums_are_zero_like_base(self) -> None:
+        # nit: пустой список attempts/lessons на базе давал 0, а не None.
+        stats = ab_compare.mode_stats([], "baseline", [])
+        self.assertEqual(stats["attempts_sum"], 0)
+        self.assertEqual(stats["lessons_sum"], 0)
+        # Остальные поля пустого отчёта — как на базе:
+        self.assertIsNone(stats["attempts_avg"])
+        self.assertIsNone(stats["wall_s_avg"])
+        self.assertIsNone(stats["wall_s_median"])
+        self.assertEqual(stats["wall_s_count"], 0)
+        self.assertIsNone(stats["cost_usd_sum"])
+        self.assertIsNone(stats["cost_usd_avg"])
+        self.assertEqual(stats["cost_usd_count"], 0)
+        self.assertEqual(stats["lessons_count"], 0)
+        self.assertIsNone(stats["retries_sum"])
+        self.assertEqual(stats["retries_known"], 0)
+        self.assertIsNone(stats["patch_size_avg"])
+        self.assertEqual(stats["patch_size_count"], 0)
+        self.assertIsNone(stats["regression_files_total"])
+        self.assertEqual(stats["regression_files_known"], 0)
+        self.assertEqual(stats["pairs_total"], 0)
+        self.assertIsNone(stats["success_pr_rate"])
+
+    def test_empty_report_cli_success_pr_json(self) -> None:
+        path = self.dir / "empty_ab_batch_report.json"
+        path.write_text(json.dumps({
+            "finished_at": "2026-01-01T00:00:00+00:00",
+            "pairs": [],
+        }), encoding="utf-8")
+        rc, out, err = _run_module(
+            "ab_compare", [str(path), "--min-pairs", "1", "--format", "json"]
+        )
+        self.assertEqual(rc, 0, err)
+        parsed = json.loads(out)
+        self.assertEqual(parsed["baseline"]["attempts_sum"], 0)
+        self.assertEqual(parsed["baseline"]["lessons_sum"], 0)
+        self.assertEqual(parsed["retrieved"]["attempts_sum"], 0)
+        self.assertEqual(parsed["retrieved"]["lessons_sum"], 0)
+
 
 class ProbeBudgetSymlinkTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -299,8 +338,22 @@ class KeySelectIntegerBoundsTest(unittest.TestCase):
                 "nvidia", {"providers": {"nvidia": {"limit": "9" * 5000}}}
             )
 
+    def test_huge_native_int_is_contract_error_not_valueerror(self) -> None:
+        # repr(-10**5000) > 4300 цифр кидает сырой ValueError; контракт —
+        # KeySelectionError.
+        with self.assertRaises(key_select.KeySelectionError):
+            key_select._positive_int(-(10 ** 5000), "x")
+        with self.assertRaises(key_select.KeySelectionError):
+            key_select._discriminator(-(10 ** 5000))
+        # Публичный путь: discriminator как native int через select_key_name.
+        env = {"NVIDIA_API_KEY_2": "a"}
+        with self.assertRaises(key_select.KeySelectionError):
+            key_select.select_key_name(
+                "nvidia", "service", -(10 ** 5000), env,
+                {"providers": {"nvidia": {"limit": 1}}},
+            )
+
     def test_huge_yaml_limit_is_contract_error(self) -> None:
-        path = Path(self.tmp.name) / "big.yml" if hasattr(self, "tmp") else None
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "fah.config.yml"
             path.write_text(

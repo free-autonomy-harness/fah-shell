@@ -253,6 +253,13 @@ def _finite_sum(values: list[float]) -> float | None:
     return total if math.isfinite(total) else None
 
 
+def _int_sum_or_zero(values: list[float], total: float | None) -> int | None:
+    """Целочисленная сумма: пустой список → 0 (как на базе), переполнение → None."""
+    if not values:
+        return 0
+    return int(total) if total is not None else None
+
+
 def _finite_stat(value: Any, digits: int) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
@@ -422,7 +429,7 @@ def mode_stats(states: list[dict[str, Any]], mode: str, comparable: list[dict[st
     stats["success_pr"] = sum(1 for result in results if result.get("pr") is not None)
     stats["success_pr_rate"] = round(stats["success_pr"] / len(results), 4) if results else None
     attempts_total = _finite_sum(attempts)
-    stats["attempts_sum"] = int(attempts_total) if attempts_total is not None else None
+    stats["attempts_sum"] = _int_sum_or_zero(attempts, attempts_total)
     stats["attempts_avg"] = (
         _finite_stat(attempts_total / len(attempts), 2)
         if attempts and attempts_total is not None else None
@@ -442,7 +449,7 @@ def mode_stats(states: list[dict[str, Any]], mode: str, comparable: list[dict[st
     )
     stats["cost_usd_count"] = len(cost)
     lessons_total = _finite_sum(lessons)
-    stats["lessons_sum"] = int(lessons_total) if lessons_total is not None else None
+    stats["lessons_sum"] = _int_sum_or_zero(lessons, lessons_total)
     stats["lessons_avg"] = (
         _finite_stat(lessons_total / len(lessons), 2)
         if lessons and lessons_total is not None else None
