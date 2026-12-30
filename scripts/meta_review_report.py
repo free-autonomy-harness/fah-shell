@@ -510,7 +510,14 @@ def _top_pr(value: Any) -> int | None:
     if isinstance(value, int):
         pr_value = value
     elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
-        pr_value = int(value.strip())
+        try:
+            pr_value = int(value.strip())
+        except ValueError as exc:
+            # Строка из >4300 цифр: CPython int() бросает ValueError —
+            # fail-closed ReportError (exit 2), не сырой traceback.
+            raise ReportError(
+                f"result: '{KEY_PR}' is too large"
+            ) from exc
     else:
         raise ReportError(f"result: '{KEY_PR}' must be an integer")
     if pr_value < 0:

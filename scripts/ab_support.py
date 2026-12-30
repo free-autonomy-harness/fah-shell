@@ -142,9 +142,11 @@ class GitHub:
             raise HarnessError(f"invalid JSON from {url}: empty response")
         try:
             data = json.loads(payload)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
+            # ValueError покрывает JSONDecodeError и лимит int-цифр (>4300),
+            # RecursionError — патологически вложенный JSON: доменная ошибка.
             raise HarnessError(
-                f"invalid JSON from {url}: {payload[:300]!r}"
+                f"invalid JSON from {url}: {redact_text(repr(payload[:300]))}"
             ) from exc
         if not isinstance(data, dict):
             raise HarnessError(
