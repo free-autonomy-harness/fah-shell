@@ -114,6 +114,10 @@ MAX_LOG_SCAN_BYTES = 4 * 1024 * 1024  # per log/trajectory file
 MAX_JSON_SCAN_BYTES = 4 * 1024 * 1024  # per JSON artifact file
 
 _SECRET_NAME_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", re.IGNORECASE)
+# Lone surrogates из JSON-escape ("\ud800") валидны для json.loads, но не
+# кодируются в UTF-8: print/write_text падают UnicodeEncodeError. Канон
+# meta_review_report/_safe_text — заменять на U+FFFD до отдачи наружу.
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 # Multi-key: любой алиас провайдерского ключа (NVIDIA_API_KEY[_N],
 # SUBQ_API_KEY[_N]) и judge-ключ считаются секретом даже при коротком
 # значении; число ключей не хардкодится.
@@ -173,10 +177,15 @@ def collect_secrets(env: dict[str, str] | None = None) -> list[str]:
     return sorted(secrets, key=len, reverse=True)
 
 
+def _safe_text(value: str) -> str:
+    """Заменить lone surrogate на U+FFFD: строка остаётся валидным UTF-8."""
+    return _SURROGATE_RE.sub("\ufffd", value)
+
+
 def redact_text(text: str, secrets: list[str] | None = None) -> str:
     if secrets is None:
         secrets = collect_secrets()
-    out = text
+    out = _safe_text(text)
     for secret in secrets:
         if secret:
             out = out.replace(secret, "***")
@@ -193,7 +202,10 @@ def _redact_obj(obj, secrets: list[str]):
     if isinstance(obj, list):
         return [_redact_obj(item, secrets) for item in obj]
     if isinstance(obj, dict):
-        return {key: _redact_obj(value, secrets) for key, value in obj.items()}
+        return {
+            _safe_text(str(key)): _redact_obj(value, secrets)
+            for key, value in obj.items()
+        }
     return obj
 
 
@@ -886,7 +898,12 @@ def _lab_section(root: Path) -> dict | None:
     Unknown keys are dropped so the report contract cannot grow silently.
     """
     for candidate in (root.parent / "lab-manifest.json", root / "lab-manifest.json"):
-        if not candidate.is_file():
+        # Fail-closed как _iter_files: symlink (в т.ч. на файл вне root)
+        # читать нельзя — иначе внешние данные утекают в поле lab отчёта.
+        if candidate == root / "lab-manifest.json":
+            if not _is_safe_artifact(candidate, root):
+                continue
+        elif candidate.is_symlink() or not candidate.is_file():
             continue
         data, err = _read_json(candidate)
         if err or not isinstance(data, dict):
