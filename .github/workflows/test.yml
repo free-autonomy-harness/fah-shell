@@ -35,7 +35,7 @@ jobs:
   # тест сверяет sha256 scripts/structured_memory.py из checkout'а с
   # WORK_PARITY_SHA256. Ref ниже — exact commit из fah-work main (замерженный
   # канон, не head PR); отдельный шаг проверяет, что он предок origin/main.
-  # Текущий пин: fah-work main 9d53f71, sha256 49a732a5… (контент retrieval-
+  # Текущий пин: fah-work main 60bf73a, sha256 ce74e268… (контент retrieval-
   # копии; parity сравнивает схему и исходы validate_lesson, а не байты файла).
   # Процедура бампа: взять live SHA main fah-work → прогнать
   # `HARNESS_WORK_CHECKOUT=<checkout> python -m unittest
@@ -52,7 +52,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ format('{0}/fah-work', github.repository_owner) }}
-          ref: 9d53f716f1dbb699cbb8422e024ad13e63f3d2ed
+          ref: 60bf73a369efe3d98adbf89b2ffbcb7f28f9ffbf
           path: fah-work-pin
           persist-credentials: false
           fetch-depth: 0
