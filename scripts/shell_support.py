@@ -255,17 +255,35 @@ def safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path) -> list[Path]:
         resolved = target.resolve()
         if resolved != root and root not in resolved.parents:
             raise HarnessError(f"artifact entry escapes destination: {raw_name!r}")
-        if info.is_dir():
-            target.mkdir(parents=True, exist_ok=True)
-            continue
+        try:
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+        except OSError as exc:
+            # Конфликт записей zip (файл `a` и каталог `a/b`): fail-closed
+            # доменная ошибка, а не сырой FileExistsError/OSError.
+            raise HarnessError(
+                f"artifact zip contains conflicting entries: {raw_name!r}: {exc}"
+            ) from exc
         if info.file_size > MAX_EXTRACTED_FILE_BYTES:
             raise HarnessError(
                 f"artifact entry {raw_name!r} слишком велика "
                 f"({info.file_size} > {MAX_EXTRACTED_FILE_BYTES} байт)"
             )
-        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise HarnessError(
+                f"artifact zip contains conflicting entries: {raw_name!r}: {exc}"
+            ) from exc
         copied = 0
-        with zf.open(info) as src, open(target, "wb") as dst:
+        try:
+            dst_ctx = open(target, "wb")
+        except OSError as exc:
+            raise HarnessError(
+                f"artifact entry {raw_name!r} not writable (conflicting entry?): {exc}"
+            ) from exc
+        with zf.open(info) as src, dst_ctx as dst:
             while True:
                 chunk = src.read(1 << 20)
                 if not chunk:
