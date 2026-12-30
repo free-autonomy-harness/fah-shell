@@ -14,8 +14,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts import ab_report  # noqa: E402
 from scripts.ab_quality import bool_or_none  # noqa: E402
 from scripts.ab_report import (  # noqa: E402
+    load_json,
+    load_pairs,
     baseline_prompt_check,
     build_report,
     derive_mode,
@@ -1659,6 +1662,107 @@ class JsonHardeningTest(unittest.TestCase):
 
 def by_hash(report: dict, run: str) -> str:
     return next(r["issue_sha256"] for r in report["rows"] if r["run"] == run)
+
+
+class BoundedArtifactReadTest(unittest.TestCase):
+    """Bounded-чтение артефактов ab_report: oversize/symlink -> существующий
+    путь ошибки/пропуска, валидный файл на лимите читается байт-в-байт."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name) / "artifacts"
+        self.dir.mkdir()
+
+    def test_load_json_rejects_oversized_and_symlink(self) -> None:
+        from scripts.ab_report import load_json
+
+        huge = self.dir / "huge.json"
+        huge.write_bytes(b'{"a": "' + b"x" * (ab_report.MAX_ARTIFACT_FILE_BYTES + 10) + b'"}')
+        self.assertEqual(load_json(huge), {})
+        outside = self.dir / "outside.json"
+        outside.write_text('{"status": "success"}', encoding="utf-8")
+        link = self.dir / "meta.json"
+        link.symlink_to(outside)
+        self.assertEqual(load_json(link), {})
+
+    def test_load_json_at_limit_is_identical(self) -> None:
+        from scripts.ab_report import load_json
+
+        payload = {"status": "success", "pad": ""}
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        pad = ab_report.MAX_ARTIFACT_FILE_BYTES - len(raw)
+        raw = raw[:-1] + b',"pad2":"' + b"a" * (pad - len(',"pad2":""')) + b'"}'
+        self.assertEqual(len(raw), ab_report.MAX_ARTIFACT_FILE_BYTES)
+        path = self.dir / "exact.json"
+        path.write_bytes(raw)
+        loaded = load_json(path)
+        self.assertEqual(loaded["status"], "success")
+
+    def test_cli_json_files_oversized_and_symlink(self) -> None:
+        make_run(self.dir, "pair1-baseline", status="success", memory={})
+        make_run(self.dir, "pair2-baseline", status="success", memory={})
+        huge = self.dir.parent / "huge.json"
+        huge.write_bytes(b'{"a": "' + b"x" * (ab_report.MAX_ARTIFACT_FILE_BYTES + 10) + b'"}')
+        # strict=True: oversize/symlink -> существующая ValueError-ветка.
+        for loader, empty in (
+            (load_pairs, {}),
+            (load_batch_index, {"by_issue": {}, "by_run": {}, "pairs": {}}),
+            (load_arms, {}),
+        ):
+            with self.subTest(loader=loader.__name__):
+                with self.assertRaises(ValueError):
+                    loader(huge, strict=True)
+                self.assertEqual(loader(huge), empty)
+        link = self.dir.parent / "link.json"
+        link.symlink_to(huge)
+        with self.assertRaises(ValueError):
+            load_pairs(link, strict=True)
+        # outcomes strict: oversize -> ValueError "--outcomes: не читается JSON".
+        with self.assertRaises(ValueError):
+            build_report(self.dir, huge, None, strict=True)
+        # не-strict библиотечный путь мягкий (как для битого JSON).
+        report = build_report(self.dir, huge)
+        self.assertIn("rows", report)
+
+    def test_prompt_oversized_and_symlink_fail_closed(self) -> None:
+        # Oversized prompt: sha256 не считается по префиксу -> нарушение.
+        run = make_run(self.dir, "pair1-baseline", status="success", memory={})
+        (run / "prompt.txt").write_bytes(
+            b"P" * (ab_report.MAX_ARTIFACT_FILE_BYTES + 10)
+        )
+        violations = baseline_prompt_check(self.dir)
+        self.assertTrue(any("pair1-baseline" in v and "prompt.txt" in v
+                            for v in violations))
+        # Symlink prompt не читается по ссылке -> нарушение.
+        other = make_run(self.dir, "pair1-other", status="success", memory={})
+        outside = self.dir.parent / "outside-prompt.txt"
+        outside.write_text("SECRET OUTSIDE PROMPT", encoding="utf-8")
+        (other / "prompt.txt").symlink_to(outside)
+        violations = baseline_prompt_check(self.dir)
+        self.assertTrue(any("pair1-other" in v and "prompt.txt" in v
+                            for v in violations))
+        self.assertFalse(any("SECRET" in v for v in violations))
+
+    def test_prompt_at_limit_digest_is_identical(self) -> None:
+        import hashlib
+
+        payload = b"Q" * ab_report.MAX_ARTIFACT_FILE_BYTES
+        expected = hashlib.sha256(payload).hexdigest()
+        self.assertEqual(len(payload), ab_report.MAX_ARTIFACT_FILE_BYTES)
+        make_run(self.dir, "pair1-baseline", status="success", memory={})
+        make_run(self.dir, "pair1-again", status="success", memory={})
+        for name in ("pair1-baseline", "pair1-again"):
+            (self.dir / name / "prompt.txt").write_bytes(payload)
+        # Ровно на лимите оба baseline читаются целиком и хэши совпадают.
+        self.assertEqual(baseline_prompt_check(self.dir), [])
+        # А расхождение на лимите по-прежнему ловится (не «оба нечитаемы»).
+        changed = bytearray(payload)
+        changed[0] = ord("R")
+        (self.dir / "pair1-again" / "prompt.txt").write_bytes(bytes(changed))
+        violations = baseline_prompt_check(self.dir)
+        self.assertTrue(any("pair1-again" in v and expected[:12] in v
+                            for v in violations))
 
 
 if __name__ == "__main__":

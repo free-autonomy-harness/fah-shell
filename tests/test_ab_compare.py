@@ -502,5 +502,46 @@ class CompareTest(unittest.TestCase):
         self.assertIn("***", stderr.getvalue())
 
 
+class BoundedReportReadTest(unittest.TestCase):
+    """load_report: JSON-отчёт bounded (лимит ab_compare), symlink/oversize -> None."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_oversized_report_is_skipped_not_read(self) -> None:
+        path = self.root / "huge_ab_batch_report.json"
+        path.write_bytes(b'{"pairs": [], "pad": "' + b"a" * (
+            ab_compare.MAX_REPORT_FILE_BYTES + 10
+        ) + b'"}')
+        self.assertIsNone(ab_compare.load_report(path))
+        self.assertEqual(
+            ab_compare.MAX_REPORT_FILE_BYTES, 4 * 1024 * 1024
+        )
+
+    def test_symlink_report_is_rejected(self) -> None:
+        outside = self.root / "outside.json"
+        actually = write_report(outside, report(good_pairs(1)))
+        link = self.root / "link_ab_batch_report.json"
+        link.symlink_to(actually)
+        self.assertIsNone(ab_compare.load_report(link))
+
+    def test_report_at_limit_reads_identically(self) -> None:
+        data = report(good_pairs(1))
+        raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        pad = ab_compare.MAX_REPORT_FILE_BYTES - len(raw)
+        self.assertGreaterEqual(pad, 0)
+        # Добиваем ровно до лимита валидным JSON-полем.
+        exact = raw[:-1] + b',"pad":"' + b"a" * (pad - len(',"pad":""')) + b'"}'
+        self.assertEqual(len(exact), ab_compare.MAX_REPORT_FILE_BYTES)
+        path = self.root / "exact_ab_batch_report.json"
+        path.write_bytes(exact)
+        loaded = ab_compare.load_report(path)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["pairs"], data["pairs"])
+        self.assertEqual(loaded["finished_at"], data["finished_at"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1000,7 +1000,7 @@ def _load_existing_draft(path: Path) -> list[dict[str, Any]]:
     Молча перезаписывать курированный черновик нельзя, поэтому нечитаемый
     JSON или не-список уроков — ошибка с подсказкой про --force.
     """
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return []
     try:
         raw_bytes = _read_regular_bounded(path, MAX_JSON_FILE_BYTES)
