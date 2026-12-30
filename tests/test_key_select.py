@@ -274,6 +274,7 @@ class RepoConfigTest(unittest.TestCase):
                 "docs",
                 "connection",
                 "console",
+                "proxy",
             },
         )
         for repo_name in raw["repos"].values():
