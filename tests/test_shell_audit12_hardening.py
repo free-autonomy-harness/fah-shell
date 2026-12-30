@@ -82,6 +82,29 @@ class AbQualityAudit12Test(unittest.TestCase):
             (123, True),
         )
 
+    def test_pr_url_zero_is_unknown(self) -> None:
+        # /pull/0 — невалидный номер PR: unknown, а не (0, True).
+        self.assertIsNone(ab_quality._safe_pr_number("0"))
+        self.assertEqual(
+            ab_quality.pr_from_sources(
+                [{"pr_url": "https://x/o/r/pull/0"}]
+            ),
+            (None, None),
+        )
+
+    def test_too_deep_boundary_root_depth_one(self) -> None:
+        # Граница MAX_JSON_DEPTH=100: корень depth=1, скаляр внутри 99
+        # списков — depth=100 (принято), внутри 100 — depth=101 (отказ).
+        def nested_json(n: int) -> str:
+            return "[" * n + "1" + "]" * n
+
+        accepted = self.root / "depth99.json"
+        accepted.write_text(nested_json(99), encoding="utf-8")
+        self.assertIsNotNone(ab_quality.load_json_any(accepted))
+        rejected = self.root / "depth100.json"
+        rejected.write_text(nested_json(100), encoding="utf-8")
+        self.assertIsNone(ab_quality.load_json_any(rejected))
+
 
 class AbBenchmarkAudit12Test(unittest.TestCase):
     def test_lab_score_huge_int_is_benchmark_error(self) -> None:
@@ -128,6 +151,30 @@ class ShellSupportZipAudit12Test(unittest.TestCase):
                 with self.assertRaises(HarnessError):
                     shell_support.safe_extract_zip(zf, dest)
             self.assertEqual(list(dest.iterdir()), [dest / "a"])
+
+    def test_conflicting_zip_reverse_order_hits_open_branch(self) -> None:
+        # Обратный порядок записей: сначала `a/b` (создаёт каталог `a`),
+        # затем файл `a` — падает на open(target, "wb"), а не на mkdir.
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("a/b", b"nested")
+            zf.writestr("a", b"file")
+        zip_bytes = buf.getvalue()
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "out"
+            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                with self.assertRaises(HarnessError):
+                    shell_support.safe_extract_zip(zf, dest)
+            # staging-вариант: dest не создан, .tmp-* убран.
+            staged_dest = Path(tmp) / "staged"
+            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                with self.assertRaises(HarnessError):
+                    shell_support._extract_staged(zf, staged_dest)
+            self.assertFalse(staged_dest.exists())
+            self.assertEqual(
+                [p.name for p in Path(tmp).iterdir() if p.name.startswith("staged.tmp")],
+                [],
+            )
 
     def test_download_artifact_conflicting_zip_fails_closed_clean(self) -> None:
         buf = io.BytesIO()
