@@ -251,15 +251,14 @@ class RepoConfigTest(unittest.TestCase):
         path = ROOT / "fah.config.yml"
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         providers = raw["providers"]
-        self.assertEqual(set(providers), {"nvidia", "subq"})
+        # SubQ убран владельцем 31.12: в shipped-конфиге только nvidia.
+        self.assertEqual(set(providers), {"nvidia"})
         for entry in providers.values():
             self.assertLessEqual(set(entry), {"secret", "queue", "limit"})
-            self.assertRegex(entry["secret"], r"^(NVIDIA|SUBQ)_API_KEY(_[1-9][0-9]*)?$")
+            self.assertRegex(entry["secret"], r"^NVIDIA_API_KEY(_[1-9][0-9]*)?$")
         self.assertEqual(providers["nvidia"]["queue"], "service")
-        self.assertEqual(providers["subq"]["queue"], "subq")
         # Единое имя лимита: providers.<provider>.limit (источник истины).
         self.assertEqual(providers["nvidia"]["limit"], 5)
-        self.assertEqual(providers["subq"]["limit"], 5)
         # A-39: identity-карта рядом с providers (owner + роли → bare-имена).
         # Shared-секции (api_keys/model_templates) синхронизируются из
         # fah-manage-settings (scripts/config_sync.py) и здесь допустимы.
