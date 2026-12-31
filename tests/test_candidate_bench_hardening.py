@@ -41,7 +41,7 @@ from scripts.harness_bench import (  # noqa: E402
 )
 
 BASE = "60c0f5e55f74a907b1605bff9af27fdc47009bc6"
-MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 LONE_SURROGATE = "\ud800"
 
 

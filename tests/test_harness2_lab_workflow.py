@@ -889,7 +889,7 @@ class Harness2LabShellIntegrationTest(unittest.TestCase):
                     run_id,
                     extra_env={
                         "HARNESS2_JUDGE_BASE_URL": base,
-                        "HARNESS2_JUDGE_MODEL": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                        "HARNESS2_JUDGE_MODEL": "nvidia/nemotron-3-ultra-550b-a55b",
                     },
                 )
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
