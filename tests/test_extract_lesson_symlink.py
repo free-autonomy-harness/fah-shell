@@ -177,5 +177,33 @@ class BoundedArtifactFilesTest(unittest.TestCase):
         )
 
 
+class BoundedExistingDraftTest(unittest.TestCase):
+    """_load_existing_draft читает draft bounded (канон _read_regular_bounded)."""
+
+    def test_oversized_draft_is_extract_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "draft.json"
+            path.write_bytes(
+                b'{"lessons": [{"id": "x"}], "pad": "'
+                + b"a" * (extractor.MAX_JSON_FILE_BYTES + 10)
+                + b'"}'
+            )
+            with self.assertRaises(extractor.ExtractError) as raised:
+                extractor._load_existing_draft(path)
+            self.assertIn("use --force", str(raised.exception))
+            self.assertIn("too large", str(raised.exception))
+
+    def test_symlink_draft_is_extract_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside.json"
+            outside.write_text(json.dumps({"lessons": []}), encoding="utf-8")
+            link = root / "draft.json"
+            link.symlink_to(outside)
+            with self.assertRaises(extractor.ExtractError) as raised:
+                extractor._load_existing_draft(link)
+            self.assertIn("symlink", str(raised.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
