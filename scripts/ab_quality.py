@@ -13,17 +13,49 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import math
 import posixpath
 import re
 from pathlib import Path
 from typing import Any
 
 MAX_JSON_ANY_BYTES = 4 * 1024 * 1024
+MAX_JSON_DEPTH = 100
+
+
+def _reject_json_constant(token: str) -> Any:
+    """Отклонить NaN/Infinity/-Infinity: артефакты — строгий JSON."""
+    raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
+
+
+def _parse_json_float(text: str) -> float:
+    """Только конечный JSON-float (1e400 → inf → отказ)."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text!r} is not allowed")
+    return value
+
+
+def _too_deep(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
+    """True, если структура вложена глубже limit (итеративно, без рекурсии)."""
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if depth > limit:
+            return True
+        if isinstance(item, dict):
+            stack.extend((child, depth + 1) for child in item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend((child, depth + 1) for child in item)
+    return False
 
 
 def load_json_any(path: Path) -> Any:
     """JSON любого типа или None; битый/symlink/огромный файл — отсутствие
-    evidence, не crash и не чтение внешнего файла через symlink."""
+    evidence, не crash и не чтение внешнего файла через symlink.
+
+    Строгий JSON (NaN/Infinity/1e400 запрещены) и ограниченная вложенность:
+    глубокая структура иначе роняла рекурсивные потребители (patch_size)."""
     try:
         if path.is_symlink() or not path.is_file():
             return None
@@ -31,9 +63,16 @@ def load_json_any(path: Path) -> Any:
             raw = fh.read(MAX_JSON_ANY_BYTES + 1)
         if len(raw) > MAX_JSON_ANY_BYTES:
             return None
-        return json.loads(raw.decode("utf-8"))
+        data = json.loads(
+            raw.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_json_float,
+        )
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
+    if _too_deep(data):
+        return None
+    return data
 
 
 # ------------------------------------------------------------------ quality
@@ -233,9 +272,14 @@ def _tokenize_diff(text: str) -> tuple[int, list[str]]:
         if not in_hunk and line.startswith("@@"):
             match = _HUNK_HEADER_RE.match(line)
             if match:
+                try:
+                    old_left = int(match.group(1) or 1)
+                    new_left = int(match.group(2) or 1)
+                except ValueError:
+                    # Счётчик hunk'а из >4300 цифр — не валидный diff-заголовок:
+                    # строка игнорируется, а не роняет отчёт сырым ValueError.
+                    continue
                 in_hunk = True
-                old_left = int(match.group(1) or 1)
-                new_left = int(match.group(2) or 1)
             continue
         if in_hunk:
             if line.startswith("\\"):  # "\ No newline at end of file"
@@ -306,12 +350,14 @@ def _diff_text_size(text: str) -> int | None:
     return _tokenize_diff(text)[0]
 
 
-def _patch_size_value(value: Any) -> int | None:
+def _patch_size_value(value: Any, _depth: int = 0) -> int | None:
     """patch_size из числа, diff-текста, списка или diffstat-словаря.
 
     Словарь понимает `{additions, deletions}` (insertions — alias) и
-    вложенные `total_lines`/`total`/`lines`/`patch_size`.
-    """
+    вложенные `total_lines`/`total`/`lines`/`patch_size`. Глубина ограничена:
+    враждебно вложенный список/dict даёт None, а не RecursionError."""
+    if _depth > MAX_JSON_DEPTH:
+        return None
     numeric = int_or_none(value)
     if numeric is not None:
         return numeric
@@ -320,7 +366,7 @@ def _patch_size_value(value: Any) -> int | None:
     if isinstance(value, list):
         total = 0
         for item in value:
-            size = _patch_size_value(item)
+            size = _patch_size_value(item, _depth + 1)
             if size is None:
                 return None
             total += size
@@ -329,7 +375,7 @@ def _patch_size_value(value: Any) -> int | None:
         return None
     for key in ("total_lines", "total", "lines", "patch_size"):
         if key in value:
-            return _patch_size_value(value[key])
+            return _patch_size_value(value[key], _depth + 1)
     additions = first_present([value], "additions", "insertions")
     deletions = first_present([value], "deletions")
     if additions is not None and deletions is not None:
@@ -445,6 +491,15 @@ def review_passed_from_sources(sources: list[dict[str, Any]]) -> bool | None:
 _PR_URL_RE = re.compile(r"/pull/(\d+)(?:[/?#].*)?$")
 
 
+def _safe_pr_number(digits: str) -> int | None:
+    """Номер PR из цифр URL: >4300 цифр — не число PR, а unknown."""
+    try:
+        number = int(digits)
+    except ValueError:
+        return None
+    return number if number > 0 else None
+
+
 def pr_from_sources(
     sources: list[dict[str, Any]],
 ) -> tuple[int | None, bool | None]:
@@ -467,13 +522,17 @@ def pr_from_sources(
             if url_text:
                 match = _PR_URL_RE.search(url_text)
                 if match:
-                    return int(match.group(1)), True
+                    number = _safe_pr_number(match.group(1))
+                    if number is not None:
+                        return number, True
         for key in ("pr_url", "pull_url", "url"):
             url_text = str_or_none(source.get(key))
             if url_text:
                 match = _PR_URL_RE.search(url_text)
                 if match:
-                    return int(match.group(1)), True
+                    number = _safe_pr_number(match.group(1))
+                    if number is not None:
+                        return number, True
     return None, None
 
 

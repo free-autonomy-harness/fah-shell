@@ -253,11 +253,16 @@ def _avg(values: list[int | float]) -> float | None:
     if not values:
         return None
     try:
-        return round(sum(values) / len(values), 2)
+        result = sum(values) / len(values)
     except OverflowError as exc:
         # Огромное целое (attempts/retry/patch_size) не представимо float:
         # это ошибка входа отчёта, а не трейсбек.
         raise BenchmarkError("aggregate: число вне представимого диапазона float") from exc
+    if not math.isfinite(result):
+        # Сумма конечных слагаемых (1e308 + 1e308) переполняет float в inf:
+        # отчёт обязан оставаться строгим JSON, а не публиковать Infinity.
+        raise BenchmarkError("aggregate: число вне представимого диапазона float")
+    return round(result, 2)
 
 
 # --------------------------------------------------------------------------- subset
@@ -914,8 +919,13 @@ def _lab_score(value: Any, where: str) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BenchmarkError(f"{where}.score: ожидается число 0..1 или null, получено {value!r}")
-    score = float(value)
-    if not 0.0 <= score <= 1.0:
+    try:
+        score = float(value)
+    except OverflowError as exc:
+        # Целое из JSON (10**400, <=4300 цифр) не приводится к float:
+        # контролируемая ошибка входа, а не сырой OverflowError/трейсбек.
+        raise BenchmarkError(f"{where}.score: число вне представимого диапазона float") from exc
+    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
         raise BenchmarkError(f"{where}.score: значение вне 0..1: {value!r}")
     return score
 
