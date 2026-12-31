@@ -261,7 +261,13 @@ class RepoConfigTest(unittest.TestCase):
         self.assertEqual(providers["nvidia"]["limit"], 5)
         self.assertEqual(providers["subq"]["limit"], 5)
         # A-39: identity-карта рядом с providers (owner + роли → bare-имена).
-        self.assertEqual(set(raw), {"providers", "owner", "repos"})
+        # Shared-секции (api_keys/model_templates) синхронизируются из
+        # fah-manage-settings (scripts/config_sync.py) и здесь допустимы.
+        self.assertLessEqual(
+            set(raw),
+            {"providers", "owner", "repos", "api_keys", "model_templates"},
+        )
+        self.assertLessEqual({"providers", "owner", "repos"}, set(raw))
         self.assertEqual(raw["owner"], "free-autonomy-harness")
         self.assertEqual(
             set(raw["repos"]),
