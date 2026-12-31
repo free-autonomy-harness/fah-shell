@@ -507,6 +507,37 @@ class MetaReviewReportTest(unittest.TestCase):
         self.assertNotIn("Traceback", stderr)
         self.assertFalse(self.out.exists())
 
+    def test_oversized_result_fails_closed_via_unreadable_path(self):
+        self.write_result(_result())
+        size = self.result_path.stat().st_size
+        with mock.patch.object(mrr, "MAX_INPUT_FILE_BYTES", size - 1):
+            rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("unreadable", stderr)
+        self.assertIn("too large", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_result_at_limit_is_byte_identical(self):
+        self.write_result(_result())
+        size = self.result_path.stat().st_size
+        with mock.patch.object(mrr, "MAX_INPUT_FILE_BYTES", size):
+            rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        report = self.load_json()
+        self.assertEqual(report["harness2"]["agreement"], "unanimous")
+
+    def test_symlinked_result_is_rejected_not_followed(self):
+        real = self.base / "real-result.json"
+        real.write_text(json.dumps(_result()), encoding="utf-8")
+        self.result_path.symlink_to(real)
+        rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("unreadable", stderr)
+        self.assertIn("symlink", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertFalse(self.out.exists())
+
     def test_stdin_result(self):
         payload = json.dumps(_result())
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -786,6 +817,70 @@ class ShellAudit4MetaReviewTest(unittest.TestCase):
         self.assertEqual(names, sorted([mrr.JSON_NAME, mrr.MARKDOWN_NAME]))
         report = json.loads((self.out / mrr.JSON_NAME).read_text(encoding="utf-8"))
         self.assertIn("\ufffd", report["harness2"]["candidates"][0]["model"])
+
+    def test_oversized_old_report_falls_into_no_baseline_path(self):
+        self.out.mkdir()
+        old_json = b'{"old": "' + b"x" * 128 + b'"}\n'
+        old_md = b"# old markdown " + b"y" * 128 + b"\n"
+        (self.out / mrr.JSON_NAME).write_bytes(old_json)
+        (self.out / mrr.MARKDOWN_NAME).write_bytes(old_md)
+        self.write_raw(json.dumps(_result()))
+        calls = {"n": 0}
+        real_replace = os.replace
+
+        def flaky_replace(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("second replace failed")
+            return real_replace(src, dst)
+
+        with mock.patch.object(mrr, "MAX_REPORT_FILE_BYTES", 32):
+            with mock.patch.object(mrr.os, "replace", side_effect=flaky_replace):
+                rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot write output", stderr)
+        self.assertNotIn("Traceback", stderr)
+        # Oversize old JSON treated as no baseline: replaced JSON is rolled back
+        # (removed), never restored from a prefix; untouched markdown stays as-is.
+        self.assertFalse((self.out / mrr.JSON_NAME).exists())
+        self.assertEqual((self.out / mrr.MARKDOWN_NAME).read_bytes(), old_md)
+        self.assertEqual(
+            sorted(p.name for p in self.out.iterdir()), [mrr.MARKDOWN_NAME]
+        )
+        # Successful write over an oversized old pair still replaces both cleanly.
+        (self.out / mrr.JSON_NAME).write_bytes(old_json)
+        (self.out / mrr.JSON_NAME).write_bytes(old_json)
+        (self.out / mrr.MARKDOWN_NAME).write_bytes(old_md)
+        with mock.patch.object(mrr, "MAX_REPORT_FILE_BYTES", 32):
+            rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 0, stderr)
+        report = json.loads(
+            (self.out / mrr.JSON_NAME).read_text(encoding="utf-8")
+        )
+        self.assertEqual(report["result"]["verdict"], "approve")
+
+    def test_symlinked_old_report_is_not_followed(self):
+        self.out.mkdir()
+        outside = self.base / "outside-report.json"
+        outside.write_bytes(b'{"outside": true}\n')
+        (self.out / mrr.JSON_NAME).symlink_to(outside)
+        self.write_raw(json.dumps(_result()))
+        calls = {"n": 0}
+        real_replace = os.replace
+
+        def flaky_replace(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("second replace failed")
+            return real_replace(src, dst)
+
+        with mock.patch.object(mrr.os, "replace", side_effect=flaky_replace):
+            rc, _, stderr = self.run_cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot write output", stderr)
+        # Symlink target never read/restored; rollback removes the replaced link.
+        self.assertEqual(outside.read_bytes(), b'{"outside": true}\n')
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), [])
 
     def test_unwritable_second_file_failure_removes_tmp(self):
         self.out.mkdir()
