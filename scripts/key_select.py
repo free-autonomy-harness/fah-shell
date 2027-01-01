@@ -35,12 +35,14 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH = ROOT / "fah.config.yml"
+MAX_CONFIG_BYTES = 256 * 1024
 
 PROVIDERS = ("nvidia", "subq")
 QUEUE_ISSUE = "issue"      # Q1
@@ -339,8 +341,16 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     попадает).
     """
     config_path = Path(path) if path is not None else DEFAULT_CONFIG_PATH
-    if not config_path.exists():
+    try:
+        st = config_path.lstat()
+    except FileNotFoundError:
         return {}
+    except OSError:
+        raise KeySelectionError(f"{config_path.name} is not readable YAML") from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise KeySelectionError(f"{config_path.name} is not a regular file")
+    if st.st_size > MAX_CONFIG_BYTES:
+        raise KeySelectionError(f"{config_path.name} exceeds size limit")
     try:
         import yaml  # PyYAML: обязательная зависимость репо, но не рантайма CLI
     except ImportError:  # pragma: no cover - requirements.txt всегда ставит yaml
@@ -348,7 +358,27 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
             f"cannot read {config_path.name}: PyYAML is required to parse it"
         ) from None
     try:
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(config_path, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size > MAX_CONFIG_BYTES:
+                raise KeySelectionError(f"{config_path.name} is not readable YAML")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw = fh.read(MAX_CONFIG_BYTES + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(raw) > MAX_CONFIG_BYTES:
+            raise KeySelectionError(f"{config_path.name} exceeds size limit")
+        data = yaml.safe_load(raw.decode("utf-8"))
+    except KeySelectionError:
+        raise
     except (OSError, yaml.YAMLError, UnicodeDecodeError, RecursionError, ValueError):
         # Битый UTF-8 (UnicodeDecodeError), патологически вложенный YAML
         # (RecursionError) и int-литерал >4300 цифр (ValueError от int()) —

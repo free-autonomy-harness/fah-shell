@@ -235,7 +235,9 @@ class _BoundedReadError(OSError):
     """Bounded regular-file read refused the path (symlink/non-regular/oversize)."""
 
 
-def _read_regular_bounded(path: Path, limit: int) -> bytes:
+def _read_regular_bounded(
+    path: Path, limit: int, *, truncate: bool = False
+) -> bytes:
     """Read a regular file of at most ``limit`` bytes (fail-closed on symlink).
 
     Mirrors extract_lesson._read_regular_bounded / candidate_report._read_bounded:
@@ -256,15 +258,15 @@ def _read_regular_bounded(path: Path, limit: int) -> bytes:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise _BoundedReadError(f"not a regular file: {path}")
-        if st.st_size > limit:
+        if not truncate and st.st_size > limit:
             raise _BoundedReadError(f"file too large ({st.st_size} > {limit} bytes): {path}")
         with os.fdopen(fd, "rb") as fh:
             fd = -1
-            raw = fh.read(limit + 1)
+            raw = fh.read(limit if truncate else limit + 1)
     finally:
         if fd >= 0:
             os.close(fd)
-    if len(raw) > limit:
+    if not truncate and len(raw) > limit:
         raise _BoundedReadError(f"file too large (> {limit} bytes): {path}")
     return raw
 
@@ -290,14 +292,15 @@ def redact_file(path: Path) -> int:
 # --------------------------------------------------------------------------- helpers
 def _read_json(path: Path):
     try:
-        with path.open("rb") as fh:
-            raw = fh.read(MAX_JSON_SCAN_BYTES + 1)
+        raw = _read_regular_bounded(path, MAX_JSON_SCAN_BYTES)
     except FileNotFoundError:
         return None, f"missing: {path}"
+    except _BoundedReadError as exc:
+        if "file too large" in str(exc):
+            return None, f"unreadable JSON {path}: file exceeds {MAX_JSON_SCAN_BYTES} bytes"
+        return None, f"unreadable {path}: {exc}"
     except OSError as exc:
         return None, f"unreadable {path}: {exc}"
-    if len(raw) > MAX_JSON_SCAN_BYTES:
-        return None, f"unreadable JSON {path}: file exceeds {MAX_JSON_SCAN_BYTES} bytes"
     try:
         return json.loads(raw.decode("utf-8")), None
     except json.JSONDecodeError as exc:
@@ -311,8 +314,7 @@ def _read_json(path: Path):
 
 def _read_log(path: Path) -> str:
     try:
-        with path.open("rb") as fh:
-            data = fh.read(MAX_LOG_SCAN_BYTES)
+        data = _read_regular_bounded(path, MAX_LOG_SCAN_BYTES, truncate=True)
         return data.decode("utf-8", errors="replace")
     except OSError:
         return ""
@@ -982,8 +984,7 @@ def _wall_seconds(root: Path, artifacts: dict) -> float | None:
     lo = hi = None
     for path in artifacts["trajectories"]:
         try:
-            with path.open("rb") as fh:
-                raw = fh.read(MAX_LOG_SCAN_BYTES)
+            raw = _read_regular_bounded(path, MAX_LOG_SCAN_BYTES, truncate=True)
             text = raw.decode("utf-8", errors="replace")
         except OSError:
             continue

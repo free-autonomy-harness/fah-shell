@@ -374,7 +374,10 @@ def load_snapshot(
     пишется в ``report["skipped_invalid"]``, если report передан.
     """
     data = _read_regular_bounded(path, SNAPSHOT_MAX_BYTES)
-    raw = json.loads(data.decode("utf-8"))
+    try:
+        raw = json.loads(data.decode("utf-8"))
+    except RecursionError as exc:
+        raise ValueError("memory snapshot JSON nested too deeply") from exc
     if not isinstance(raw, dict) or not isinstance(raw.get("lessons"), list):
         raise ValueError("memory snapshot must contain lessons list")
     version = str(raw.get("version") or "").strip()
@@ -389,9 +392,12 @@ def load_snapshot(
             skipped += 1
     if report is not None:
         report["skipped_invalid"] = skipped
-    digest = hashlib.sha256(
-        json.dumps(raw, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    ).hexdigest()
+    try:
+        digest = hashlib.sha256(
+            json.dumps(raw, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+    except RecursionError as exc:
+        raise ValueError("memory snapshot JSON nested too deeply") from exc
     return digest, lessons
 
 

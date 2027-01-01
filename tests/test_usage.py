@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import stat
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -613,13 +615,14 @@ class FailClosedAndSizeCapTests(unittest.TestCase):
                                  {"api_calls": 3})
 
     def test_growing_file_past_cap_is_rejected(self) -> None:
-        # Файл вырос между stat и read: лишний байт сверх капа отсекает чтение.
+        # Файл вырос между lstat/fstat и read: лишний байт сверх капа отсекает чтение.
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "usage.json"
             path.write_text(json.dumps({"api_calls": 1}), encoding="utf-8")
-            fake_stat = mock.Mock(st_size=1)
+            fake_stat = mock.Mock(st_size=1, st_mode=stat.S_IFREG | 0o644)
             with mock.patch.object(usage, "MAX_USAGE_FILE_BYTES", 4), \
-                    mock.patch.object(Path, "stat", return_value=fake_stat):
+                    mock.patch.object(Path, "lstat", return_value=fake_stat), \
+                    mock.patch.object(os, "fstat", return_value=fake_stat):
                 self.assertEqual(usage.load_usage(path), {})
 
     def test_normal_path_byte_for_byte(self) -> None:

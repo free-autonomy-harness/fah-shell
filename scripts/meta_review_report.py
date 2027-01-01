@@ -229,9 +229,16 @@ def load_result(path: str | Path | None) -> tuple[Any, str]:
     label_path = "-" if path is None else str(path)
     if label_path == "-":
         try:
-            raw = sys.stdin.read()
+            raw = sys.stdin.read(MAX_INPUT_FILE_BYTES + 1)
         except (OSError, UnicodeDecodeError) as exc:
             raise ReportError(f"unreadable stdin: {exc}") from exc
+        if (
+            len(raw) > MAX_INPUT_FILE_BYTES
+            or len(raw.encode("utf-8", "surrogateescape")) > MAX_INPUT_FILE_BYTES
+        ):
+            raise ReportError(
+                f"unreadable stdin: input exceeds {MAX_INPUT_FILE_BYTES} bytes"
+            )
         return _parse_json_text(raw, "stdin"), "stdin"
     file_path = Path(label_path)
     return _read_json(file_path), str(file_path)

@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -57,12 +59,29 @@ def _finite_json(value: Any) -> Any:
 
 def load_usage(path: Path) -> dict[str, Any]:
     try:
-        if path.stat().st_size > MAX_USAGE_FILE_BYTES:
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             return {}
-        # Чтение ограничено капом (плюс один байт для детекта гонки роста
-        # файла после stat): огромный файл не читается целиком.
-        with path.open("rb") as fh:
-            raw = fh.read(MAX_USAGE_FILE_BYTES + 1)
+        if st.st_size > MAX_USAGE_FILE_BYTES:
+            return {}
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(path, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size > MAX_USAGE_FILE_BYTES:
+                return {}
+            # Чтение ограничено капом (плюс один байт для детекта гонки роста
+            # файла после fstat): огромный файл не читается целиком.
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw = fh.read(MAX_USAGE_FILE_BYTES + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
     except (OSError, ValueError, RecursionError):
         return {}
     if len(raw) > MAX_USAGE_FILE_BYTES:
