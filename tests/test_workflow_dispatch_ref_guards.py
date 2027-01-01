@@ -18,7 +18,12 @@ memory-publish: `environment: memory-publish`).
   (с учётом workflow-level env), имеет ref-guard на полный `refs/heads/main`
   (memory-publish уже был защищён — не ослаблен);
 - шаги `actions/create-github-app-token` лежат внутри защищённого job;
-- guard стоит на job, а не на отдельном step.
+- guard стоит на job, а не на отдельном step;
+- исключение (PR-только wake merge-train в test.yml): job, достижимый
+  ТОЛЬКО на `pull_request` (guard требует `github.event_name ==
+  'pull_request'`), недоступен через workflow_dispatch ни с какого ref;
+  для него проверяется точный PR-guard (same-repo + always()), а не
+  refs/heads/main.
 """
 from __future__ import annotations
 
@@ -38,6 +43,15 @@ GUARD = "github.ref == 'refs/heads/main'"
 NEEDS_GUARD = {
     "harness2-lab.yml": "lab",
     "memory-facts.yml": "facts",
+}
+
+# PR-только job'ы с секретами: недостижимы через workflow_dispatch, поэтому
+# вместо ref-guard'а на main проверяется точный guard (same-repo PR + always).
+PR_ONLY_SECRET_JOBS = {
+    ("test.yml", "wake"): (
+        "always() && github.event_name == 'pull_request' && "
+        "github.event.pull_request.head.repo.full_name == github.repository"
+    ),
 }
 
 
@@ -91,6 +105,12 @@ class WorkflowDispatchRefGuardTest(unittest.TestCase):
                 checked += 1
                 with self.subTest(workflow=path.name, job=job_name):
                     guard = job.get("if") or ""
+                    pr_only = PR_ONLY_SECRET_JOBS.get((path.name, job_name))
+                    if pr_only is not None:
+                        # PR-только job: workflow_dispatch его не запускает;
+                        # точный guard проверяется, чтобы его нельзя было снять.
+                        self.assertEqual(guard, pr_only)
+                        continue
                     self.assertIn(GUARD, guard)
                     # Нельзя полагаться на github.ref_name вместо полного ref.
                     self.assertNotIn("ref_name", guard)
@@ -109,6 +129,10 @@ class WorkflowDispatchRefGuardTest(unittest.TestCase):
                     found += 1
                     with self.subTest(workflow=path.name, job=job_name):
                         guard = job.get("if") or ""
+                        pr_only = PR_ONLY_SECRET_JOBS.get((path.name, job_name))
+                        if pr_only is not None:
+                            self.assertEqual(guard, pr_only)
+                            continue
                         self.assertIn(GUARD, guard)
         self.assertGreaterEqual(found, 2)  # memory-facts + memory-publish
 
