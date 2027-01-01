@@ -14,8 +14,10 @@ from __future__ import annotations
 import fnmatch
 import json
 import math
+import os
 import posixpath
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +52,34 @@ def _too_deep(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
     return False
 
 
+def _read_regular_bounded(path: Path, limit: int) -> bytes | None:
+    """Прочитать обычный файл не больше limit байт без следования symlink/FIFO."""
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    if st.st_size > limit:
+        return None
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > limit:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > limit:
+        return None
+    return raw
+
+
 def load_json_any(path: Path) -> Any:
     """JSON любого типа или None; битый/symlink/огромный файл — отсутствие
     evidence, не crash и не чтение внешнего файла через symlink.
@@ -57,11 +87,8 @@ def load_json_any(path: Path) -> Any:
     Строгий JSON (NaN/Infinity/1e400 запрещены) и ограниченная вложенность:
     глубокая структура иначе роняла рекурсивные потребители (patch_size)."""
     try:
-        if path.is_symlink() or not path.is_file():
-            return None
-        with path.open("rb") as fh:
-            raw = fh.read(MAX_JSON_ANY_BYTES + 1)
-        if len(raw) > MAX_JSON_ANY_BYTES:
+        raw = _read_regular_bounded(path, MAX_JSON_ANY_BYTES)
+        if raw is None:
             return None
         data = json.loads(
             raw.decode("utf-8"),
@@ -320,15 +347,12 @@ def patch_stats_from_dir(run_dir: Path) -> tuple[int | None, list[str] | None]:
     если файла патча нет. Пустой файл — известное (0, []), как в load_patch."""
     for name in ("patch.diff", "patch"):
         path = Path(run_dir) / name
-        if path.is_symlink() or not path.is_file():
-            continue
         try:
-            with path.open("rb") as fh:
-                raw = fh.read(MAX_JSON_ANY_BYTES + 1)
+            raw = _read_regular_bounded(path, MAX_JSON_ANY_BYTES)
         except OSError:
             return None, None
-        if len(raw) > MAX_JSON_ANY_BYTES:
-            return None, None
+        if raw is None:
+            continue
         return parse_patch_text(raw.decode("utf-8", errors="replace"))
     return None, None
 
