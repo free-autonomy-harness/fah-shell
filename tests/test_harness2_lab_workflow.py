@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -594,7 +595,8 @@ class Harness2LabRedactionBoundaryTest(unittest.TestCase):
 
 
 class NativeCiWorkflowTest(unittest.TestCase):
-    """PR/main CI остаётся полностью no-model и без secrets."""
+    """PR/main CI остаётся полностью no-model; из секретов — только App
+    для wake merge-train (APP_ID/APP_PRIVATE_KEY, job wake)."""
 
     def test_native_test_ci_has_no_model_secret(self) -> None:
         text = CI_WF.read_text(encoding="utf-8")
@@ -603,9 +605,13 @@ class NativeCiWorkflowTest(unittest.TestCase):
         self.assertIn("pull_request", on)
         self.assertIn("push", on)
         self.assertEqual(doc["permissions"]["contents"], "read")
-        self.assertNotIn("secrets.", text)
         self.assertNotIn("NVIDIA_API_KEY", text)
         self.assertNotIn("HARNESS2_JUDGE_API_KEY", text)
+        # Единственные secrets в test.yml — App-ключи job'а wake
+        # (dispatch в manage); model-секретов и GITHUB_TOKEN нет.
+        secret_names = set(re.findall(r"secrets\.([A-Za-z0-9_]+)", text))
+        self.assertEqual(secret_names, {"APP_ID", "APP_PRIVATE_KEY"})
+        self.assertNotIn("secrets.GITHUB_TOKEN", text)
         self.assertIn("python -m unittest discover -s tests -v", text)
         self.assertIn("bash -n scripts/harness2_lab.sh", text)
         self.assertIn("bash scripts/harness2_lab.sh path", text)
