@@ -108,10 +108,17 @@ class Audit13HardeningTest(unittest.TestCase):
 
     def test_structured_memory_load_snapshot_deep_json_raises_value_error(self) -> None:
         snap = self.root / "deep.json"
-        depth = 2000
-        snap.write_text("[" * depth + "1" + "]" * depth, encoding="utf-8")
-        with self.assertRaises(ValueError):
-            structured_memory.load_snapshot(snap)
+        snap.write_text('{"version": "1", "lessons": []}', encoding="utf-8")
+        with mock.patch.object(
+            structured_memory.json, "loads", side_effect=RecursionError("deep")
+        ):
+            with self.assertRaises(ValueError):
+                structured_memory.load_snapshot(snap)
+        with mock.patch.object(
+            structured_memory.json, "dumps", side_effect=RecursionError("deep")
+        ):
+            with self.assertRaises(ValueError):
+                structured_memory.load_snapshot(snap)
 
     def test_wake_train_read_config_rejects_symlink_fifo_and_oversized(self) -> None:
         target = self.root / "fah.config.yml"
