@@ -153,7 +153,9 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertEqual(self.job["environment"], "memory-publish")
 
     def test_checkouts_without_persisted_credentials(self) -> None:
-        checkouts = [s for s in self.steps if s.get("uses") == "actions/checkout@v4"]
+        checkouts = [
+            s for s in self.steps if (s.get("uses") or "").startswith("actions/checkout@")
+        ]
         self.assertEqual(len(checkouts), 2)
         for checkout in checkouts:
             self.assertEqual(checkout["with"]["persist-credentials"], False)
@@ -166,7 +168,7 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         self.assertEqual(local.get("if"), "steps.draft.outputs.mode != 'artifact'")
         self.assertEqual(artifact.get("if"), "steps.draft.outputs.mode == 'artifact'")
         for step in (local, artifact):
-            self.assertEqual(step["uses"], "actions/create-github-app-token@v2")
+            self.assertRegex(step["uses"], r"^actions/create-github-app-token@[0-9a-f]{40}$")
             self.assertEqual(step["with"]["app-id"], "${{ secrets.APP_ID }}")
             self.assertEqual(step["with"]["private-key"], "${{ secrets.APP_PRIVATE_KEY }}")
             self.assertEqual(step["with"]["owner"], "${{ github.repository_owner }}")
@@ -191,7 +193,7 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
         ]
         self.assertEqual(len(work_checkouts), 1)
         checkout = work_checkouts[0]
-        self.assertEqual(checkout["uses"], "actions/checkout@v4")
+        self.assertRegex(checkout["uses"], r"^actions/checkout@[0-9a-f]{40}$")
         self.assertEqual(
             checkout["with"],
             {
@@ -205,7 +207,7 @@ class MemoryPublishWorkflowTest(unittest.TestCase):
     def test_artifact_mode_downloads_draft_from_work_run(self) -> None:
         step = self._step("Download draft artifact")
         self.assertEqual(step.get("if"), "steps.draft.outputs.mode == 'artifact'")
-        self.assertEqual(step["uses"], "actions/download-artifact@v4")
+        self.assertRegex(step["uses"], r"^actions/download-artifact@[0-9a-f]{40}$")
         self.assertEqual(
             step["with"],
             {
@@ -873,7 +875,7 @@ exit 0
 
     def test_upload_contains_only_report_and_quarantine_retention_30(self) -> None:
         upload = self._step("Upload publish report and quarantine artifacts")
-        self.assertEqual(upload["uses"], "actions/upload-artifact@v4")
+        self.assertRegex(upload["uses"], r"^actions/upload-artifact@[0-9a-f]{40}$")
         self.assertEqual(upload.get("if"), "${{ always() }}")
         paths = [
             line.strip() for line in upload["with"]["path"].splitlines() if line.strip()

@@ -721,7 +721,7 @@ class WorkflowM1Test(unittest.TestCase):
 
     def test_demo_upload_contains_only_sanitized_files(self):
         upload = self._step("Upload sanitized demo artifacts")
-        self.assertEqual(upload["uses"], "actions/upload-artifact@v4")
+        self.assertRegex(upload["uses"], r"^actions/upload-artifact@[0-9a-f]{40}$")
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
         paths = [line.strip() for line in upload["with"]["path"].splitlines() if line.strip()]
         self.assertEqual(len(paths), 2)

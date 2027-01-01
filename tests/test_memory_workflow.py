@@ -149,13 +149,15 @@ class MemoryFactsWorkflowTest(unittest.TestCase):
         self.assertNotIn("${{ github.token }}", self.text)
 
     def test_checkout_without_persisted_credentials(self) -> None:
-        checkouts = [s for s in self.steps if s.get("uses") == "actions/checkout@v4"]
+        checkouts = [
+            s for s in self.steps if (s.get("uses") or "").startswith("actions/checkout@")
+        ]
         self.assertEqual(len(checkouts), 1)
         self.assertEqual(checkouts[0]["with"]["persist-credentials"], False)
 
     def test_app_token_is_read_only_existing_pattern(self) -> None:
         token = self._step("Work read token")
-        self.assertEqual(token["uses"], "actions/create-github-app-token@v2")
+        self.assertRegex(token["uses"], r"^actions/create-github-app-token@[0-9a-f]{40}$")
         self.assertEqual(
             token["with"],
             {
@@ -343,7 +345,7 @@ class MemoryFactsWorkflowTest(unittest.TestCase):
 
     def test_upload_contains_only_redacted_facts_and_reports(self) -> None:
         upload = self._step("Upload redacted facts/report artifacts")
-        self.assertEqual(upload["uses"], "actions/upload-artifact@v4")
+        self.assertRegex(upload["uses"], r"^actions/upload-artifact@[0-9a-f]{40}$")
         paths = [
             line.strip() for line in upload["with"]["path"].splitlines() if line.strip()
         ]
